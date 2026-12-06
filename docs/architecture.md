@@ -64,8 +64,12 @@ Three things this is, and is not:
    ambient cwd: the kernel keeps no directory per process. A shell keeps its own,
    and at each spawn hands the child the directory it is in at that moment as a
    segment at fd 10 (`sys.DIR_FD`), which `prog.abspath` resolves relative paths
-   against; a later `cd` does not move a program already started. There is no
-   `/dev` tree, and `argv` is data the kernel never resolves.
+   against; a later `cd` does not move a program already started. The `/dev` tree
+   exists and is a mount like any other (`kernel/fs/devfs.cst`): it holds the nodes
+   the kernel itself publishes — `null` today — and `open("/dev/null")` resolves
+   against it. What `open` on a node gives you is a key to that node, not a path to
+   a driver: a device is still acquired by class (§6). `argv` is data the kernel
+   never resolves.
 
    Granted, per-process namespaces — where even that first `open` resolves through a
    root you were handed — remain the direction. They are not built, and until they
@@ -195,7 +199,10 @@ shell↔terminal, and all future IPC fall out of it.
   `dev_open` is a query over the instances drivers declared. A boot-provided pseudo-
   device (the Limine framebuffer) registers the same way at init. New device = one more
   declaration, no syscall-layer edit.
-- **Not a `/dev` path** (that is a Unix reflex — an ambient global namespace). **Not
+- **Not by path** — `dev_open` takes a class, and the class is a fact a driver
+  declared, not a name in a tree. The `/dev` tree is not the acquisition path: it
+  carries the kernel's own nodes (`/dev/null`, `kernel/fs/devfs.cst`), and opening
+  one of those is `open` through devfs, never `dev_open`. **Not
   capability-monopoly** (no "only the root/compositor may acquire"). **Any program may
   `dev_open` any device.**
 - **Exclusive ownership, but preemptible.** One holder per physical device at a time

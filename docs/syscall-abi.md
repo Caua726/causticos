@@ -169,7 +169,9 @@ Per-call notes:
 - **`WAIT`** (15): `pid > 0` waits that child; reaps it; returns its exit code
   (also written to `status_ptr` as i64 if non-zero). `E_AGAIN` if none exits
   in the window.
-- **`DEV_OPEN`** (22): acquire a device *by class* (§5). No `/dev` path, no
+- **`DEV_OPEN`** (22): acquire a device *by class* (§5) — never by path. The
+  `/dev` tree exists, but it is not this call: it holds the kernel's own nodes
+  (`null`) and opening one goes through `open`/devfs, not `DEV_OPEN`. No
   permission gate — any program may ask. `index` selects the *index-th*
   instance of the class and is **real**: `DEV_OPEN(DEV_KEYBOARD, 1)` with one
   keyboard is `E_NOENT`, never a silent alias of instance 0. `flags` is 0 in
