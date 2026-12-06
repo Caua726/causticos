@@ -241,7 +241,7 @@ Directives:
 |---|---|
 | `include <profile>` | splice another profile in here |
 | `bin <target> [as <guestpath>]` | ship `userspace/build/<target>.cse` |
-| `init <target>` | ship it as `/init.cse` — what the kernel launches — and write its name to `/etc/init`, the label `ps` gives the first process |
+| `init <target>` | ship it as `/init.cse` — what the kernel launches — and name the first process with `<target>` in `ps` (the ISO build carries the name on the command line as `initname=`) |
 | `file <hostpath> <guestpath>` | copy a host file |
 | `text <guestpath> <content>` | literal content (`\n`, `\t` honoured) |
 | `dir <guestpath>` | an empty directory |
@@ -368,9 +368,10 @@ refuses them, as GNU does.
 `ps`, `htop`, and `btop` represent the kernel once, as PID 0, with the kernel's
 own threads; each user thread is counted on its process's row only. The first
 actual user program is PID 1, with its own threads and resident memory; there is no
-empty synthetic `init` process. The first process is labelled with the program
-`/etc/init` names (`compositor` on the desktop, `shell` in the shell profile),
-or `init` on a root that does not say. Children whose parent exits are adopted by the
+empty synthetic `init` process. The first process is labelled with the name the
+boot command line carries (`initname=`, which the ISO build takes from the
+profile's `init` line: `compositor` on the desktop, `shell` in the shell profile),
+or `init` when boot does not say. Children whose parent exits are adopted by the
 kernel root (PPID 0), and the orphan reaper collects them after they exit.
 The fullscreen shell starts boot services only when it is PID 1. Other shells,
 including orphans with PPID 0, use inherited service channels when available
@@ -585,6 +586,7 @@ a *different binary* from the one that shipped.
 | `smoke` | run the in-kernel smoke gauntlet + VFS self-test **instead of** `/init` |
 | `selftest` | also run the FAT32 read/write gauntlet against the root. It writes, so it is opt-in |
 | `root=<name>` | mount that named device (`ram0`, `ahci-p0`) rather than letting priority decide |
+| `initname=<name>` | the label `ps` gives the first process. `mkiso.sh` fills it from the profile's `init` line; without it, `init` |
 
 ## CSVI — the sparse container, v1
 

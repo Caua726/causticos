@@ -231,13 +231,11 @@ class Resolver:
 
         if word == "init":
             self.init_name = rest
-            before = len(self.skipped)
             self._bin(rest, "/init.cse", optional)
-            # /etc/init names the program /init.cse is: the kernel labels the
-            # first process with it, so ps shows "shell" or "compositor"
-            # rather than one fixed name whatever the profile booted.
-            if len(self.skipped) == before:
-                self._put(Item("file", "/etc/init", "<init>", (rest + "\n").encode("utf-8")))
+            # The label ps gives the first process travels on the boot command
+            # line (`initname=`, put there by mkiso from this same name), not as
+            # a file on the root: the kernel does not read userspace
+            # configuration (bugs.md N131).
             return
 
         if word == "bin":
@@ -413,6 +411,9 @@ def main():
                     help="resolve and print what would ship, build nothing")
     ap.add_argument("--tools", action="store_true",
                     help="print the top-Causticfile targets the profile ships, one per line")
+    ap.add_argument("--print-init", action="store_true",
+                    help="print the profile's init label and exit — what the boot "
+                         "command line carries as initname= (scripts/mkiso.sh)")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args()
     if a.compress and not a.csvi:
@@ -443,6 +444,13 @@ def main():
             r._directive("init " + a.init, ())
     except ValueError as e:
         sys.exit("mkroot: {}".format(e))
+
+    if a.print_init:
+        # The profile's `init` name, resolved through includes: what the kernel
+        # will label PID 1 with, and what mkiso puts on the command line.
+        if r.init_name:
+            print(r.init_name)
+        return 0
 
     if a.tools:
         for name in r.tool_names:

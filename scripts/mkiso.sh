@@ -18,6 +18,7 @@ LIMINE_DIR="${LIMINE_DIR:-/usr/share/limine}"
 OUT="build/causticos.iso"
 CMDLINE=""
 ROOT_ARGS=()
+INIT_OVERRIDE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -31,7 +32,7 @@ while [ $# -gt 0 ]; do
         # init, which is one ISO rather than a disk to attach — and since the
         # live root outranks a disk, attaching one would not even be read.
         # The live root may use raw DEFLATE; mkroot owns the CSVI packing path.
-        --init) ROOT_ARGS+=(--init "$2"); shift 2 ;;
+        --init) ROOT_ARGS+=(--init "$2"); INIT_OVERRIDE="$2"; shift 2 ;;
         --add) ROOT_ARGS+=(--add "$2"); shift 2 ;;
         --size) ROOT_ARGS+=(--size "$2"); shift 2 ;;
         --compress) ROOT_ARGS+=(--compress); shift ;;
@@ -40,6 +41,18 @@ while [ $# -gt 0 ]; do
 done
 
 [ -f build/kernel.elf ] || { echo "mkiso: build/kernel.elf missing — run 'caustic-mk build kernel'" >&2; exit 1; }
+
+# The label ps gives the first process (bugs.md N131). It travels on the boot
+# command line, which is where every other boot-time parameter lives, instead of
+# a file on the root: the kernel does not read userspace configuration. The name
+# is the profile's own `init` line, resolved through its includes — the same
+# resolution the root build does, so the two cannot drift.
+INIT_PRINT=(--profile "$PROFILE" --print-init)
+if [ -n "$INIT_OVERRIDE" ]; then INIT_PRINT+=(--init "$INIT_OVERRIDE"); fi
+INITNAME="$("$PY" scripts/mkroot.py "${INIT_PRINT[@]}")"
+if [ -n "$INITNAME" ]; then
+    CMDLINE="${CMDLINE:+$CMDLINE }initname=$INITNAME"
+fi
 # The symbol table comes from the map the same link wrote. One older than the
 # kernel describes a different kernel; the kernel would refuse it at boot, but a
 # build that ships it has already gone wrong, so say so here.
