@@ -118,6 +118,11 @@ Per-call notes:
   mapping (a surface's backbuffer) and `len` is ignored — the object decides
   the size. `hint = 0` lets the kernel pick the VA; non-zero is honoured
   exactly (fail on overlap). Pages are mapped eagerly (no demand paging yet).
+  **W^X:** `MMAP_PROT_WRITE | MMAP_PROT_EXEC` is `E_INVAL`, here and in
+  `COMMIT` — no page is ever both writable and executable. A program that needs
+  both maps the range twice.
+- **`COMMIT`** (27): back a reserved range with frames, with the same `prot`
+  bits and the same W^X refusal.
 - **`READ`/`WRITE`** (10/11) work on **any fd kind**: a file, a channel
   endpoint, a keyboard device. They block where the object blocks (a channel
   read waits for bytes; a keyboard read waits for events; `0` from a channel
@@ -215,6 +220,7 @@ Per-call notes:
 ```
 MMAP_PROT_READ  = 1     MMAP_PROT_WRITE = 2     MMAP_PROT_EXEC = 4
 MMAP_FD         = 0x10   # OR into prot → r10 is an fd-backed mapping
+# WRITE | EXEC together is E_INVAL (W^X); map the range twice instead.
 
 O_RDONLY = 0x0000   O_WRONLY = 0x0001   O_RDWR  = 0x0002
 O_CREAT  = 0x0040   O_EXCL   = 0x0080   O_TRUNC = 0x0200   O_APPEND = 0x0400
