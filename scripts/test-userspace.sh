@@ -186,6 +186,7 @@ DRIVEN=(
     "cseforms|scripts/test-cse-forms.sh|pure, compat and bundle run and print"
     "shellnet|scripts/test-shell-net.sh|wget typed at the prompt"
     "runallwait|scripts/test-runall.sh|delayed nonzero verdict"
+    "ahcitwo|scripts/test-ahci-two.sh|both ports of one controller, and a second controller"
 )
 # The one that needs the internet, only when asked for: a default run has to
 # give the same answer on a machine with no route out.

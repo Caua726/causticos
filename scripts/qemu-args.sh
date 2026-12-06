@@ -162,6 +162,24 @@ if [ -n "$QEMU_DISK" ]; then
     )
 fi
 
+# A second disk, for the tests about every port being probed rather than only
+# the first (bugs.md N17). It sits on the next port of the same controller.
+# QEMU_HBA2 is the other case the driver used to refuse outright: a second
+# CONTROLLER, with its own disk.
+if [ -n "${QEMU_DISK2:-}" ]; then
+    QEMU_ARGS+=(
+        -drive "id=disk2,file=$QEMU_DISK2,if=none,format=raw"
+        -device ide-hd,drive=disk2,bus=ahci.1
+    )
+fi
+if [ -n "${QEMU_HBA2:-}" ]; then
+    QEMU_ARGS+=(
+        -device ahci,id=ahci2
+        -drive "id=disk3,file=$QEMU_HBA2,if=none,format=raw"
+        -device ide-hd,drive=disk3,bus=ahci2.0
+    )
+fi
+
 # The accelerator by name — kvm on Linux, whpx on Windows, hvf on macOS, tcg
 # anywhere. -enable-kvm is not a portable spelling of "go fast": on a host
 # without KVM it is a startup error, not a fallback.
