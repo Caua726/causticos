@@ -122,6 +122,12 @@ as the clipboard. Include `.cse`; do not use title packing or shell quoting.
 The WM passes the selected image path literally, including spaces, apostrophes
 and dollar signs. The 16-byte title field limits presentation, not file selection.
 
+The clipboard is the WM's. `wmp.clip_set(text, n)` replaces it; `wmp.clip_get()`
+asks for it, and `MSG_CLIP_DATA` answers with `a` = the text's length and the
+text in a segment sent just before (`wmp.clip_take()`). Only the focused window
+is given the text, so ask when the user pastes: a window without the focus is
+answered as if the clipboard were empty.
+
 The launcher runs console applications inside `wterm` and passes the selected
 image path literally. This gives `newterm` the terminal control channel it needs
 to request another terminal; window applications are started directly.
