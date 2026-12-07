@@ -173,11 +173,14 @@ Per-call notes:
   two separate explicit channels, nothing inherited.
 - **`WAIT`** (15): `pid > 0` waits that child; reaps it; returns its exit code
   (also written to `status_ptr` as i64 if non-zero). The third argument is how
-  long to wait, in ns: **0 answers at once** (`E_AGAIN` while the child runs),
-  **positive** is a window of that length, **negative waits until it exits**. A
-  kill interrupts any of them with `E_INTR`; a pid that is not your child is
-  `E_NOENT`. The fixed five seconds this used to have made `E_AGAIN` easy to
-  read as "it exited" — see `SYS_PROC_WAIT_INFO`, which takes the same argument.
+  long to wait, in ns, and it is read **only when bit 62 of `pid` is set**
+  (`WAIT_HAS_TIMEOUT`) — a caller that does not set it gets the old five-second
+  window, so a program that never heard of this argument (the kernel's own
+  embedded smoke CSE among them) keeps working. With the bit: **0 answers at
+  once** (`E_AGAIN` while the child runs), **positive** is a window of that
+  length, **negative waits until it exits**. A kill interrupts any of them with
+  `E_INTR`; a pid that is not your child is `E_NOENT`. See
+  `SYS_PROC_WAIT_INFO`, which takes the same argument.
 - **`DEV_OPEN`** (22): acquire a device *by class* (§5) — never by path. The
   `/dev` tree exists, but it is not this call: it holds the kernel's own nodes
   (`null`) and opening one goes through `open`/devfs, not `DEV_OPEN`. No
