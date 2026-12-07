@@ -90,9 +90,9 @@ whatever struct it fills.
 | 40 | `TIME_WALL` | out | 0; raw RTC `[year,month,day,hour,min,sec]` |
 | 41 | `POWEROFF` | | does not return — ACPI S5 |
 | 42 | `REBOOT` | | does not return |
-| 43 | `POWER_PENDING` | | what is asked of the power: 0, `POWER_OFF` (1), `POWER_REBOOT` (2); polling it is the desktop listening |
+| 43 | `POWER_PENDING` | | what is asked of the power: 0, `POWER_OFF` (1), `POWER_REBOOT` (2); reading it does not make the caller a listener (`EVENT_POWER` does) |
 | 44 | `STATX` | path, len, out | 0 \| errno — `stat` plus mtime |
-| 45 | `EVENT_SUBSCRIBE` | pid, mask | fd \| errno — the signal replacement |
+| 45 | `EVENT_SUBSCRIBE` | pid, mask | fd \| errno — the signal replacement; records are `{pid, kind, code}`: `EVENT_EXIT` (1) for a child's exit, `EVENT_POWER` (2, pid 0, code = the `POWER_*` asked) for a power request. mask 0 = `EVENT_EXIT`; `EVENT_POWER` only when named |
 | 46 | `THREAD_SPAWN` | entry, arg, stack_top, block | tid \| errno (same aspace); `block` is its thread block, its fs base (0 = none) |
 | 47 | `THREAD_EXIT` | code | does not return |
 | 48 | `QUERY_DEVS` | out, max | total device count |
@@ -102,7 +102,7 @@ whatever struct it fills.
 | 52 | `RANDOM_QUALITY` | | `RANDOM_*` — says when the machine has no real entropy |
 | 53 | `AUDIO_INFO` | audio_fd, out | 0 \| errno — the geometry the stream opened with |
 | 54 | `CHAN_INFO` | chan_fd, out | 0 \| errno |
-| 55 | `POWER_REQUEST` | kind | 0 \| `E_INVAL` — asks for `POWER_OFF`/`POWER_REBOOT` the way the power button does: a listening desktop closes its windows first; with none, or asked twice, the kernel acts at once |
+| 55 | `POWER_REQUEST` | kind | 0 \| `E_INVAL` — asks for `POWER_OFF`/`POWER_REBOOT` the way the power button does: whoever holds an `EVENT_POWER` queue is sent a record and closes its windows first; with none, or asked twice, the kernel acts at once |
 | 56 | `POWER_CANCEL` | | 0 — the pending request is dropped (a window would not close) |
 | 57 | `PROC_WAIT_INFO` | pid, out | as `WAIT` (15), and fills `[code, crashed, vector, error_code, rip, addr, name[16]]` — how the child ended, read as it is collected |
 | 58 | `WATCH` | path, len | fd \| `E_INVAL` (not absolute, or too long) — the fd polls READABLE once the path, or for a directory an entry directly in it, has changed: a file opened for writing closed, a name created, removed or renamed. A read takes one i64, the changes since the last read, and never blocks (0 bytes when none). The path need not exist; names compare normalised and without regard to case |
@@ -237,7 +237,7 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
 
-ABI_MAJOR = 0   ABI_MINOR = 1   KERN_INFO_SIZE = 48
+ABI_MAJOR = 0   ABI_MINOR = 7   KERN_INFO_SIZE = 48
 ```
 
 ---

@@ -1,8 +1,11 @@
 // eventfd.cst — KOBJ_EVENT: a readable/pollable queue of lifecycle event
 // records, the kernel's signal replacement (docs/architecture.md §317). A
 // process subscribes (SYS_EVENT_SUBSCRIBE) and reads {pid, kind, code}
-// records; today the sole producer is the exit path — process.zombify posts
-// a child-exit record to the parent's subscribed queues.
+// records. Two producers: the exit path — process.zombify posts a child-exit
+// record to the parent's subscribed queues — and a request for the power to
+// go, broadcast to every queue that names EVENT_POWER (event_broadcast). The
+// number of those queues is how the kernel knows whether anyone will take the
+// machine down gracefully (listeners).
 //
 // Self-contained: a global singly-linked registry of live queues keyed by
 // owner pid. process.cst posts through a wired fn-pointer (event_post_fn), so
@@ -56,42 +59,79 @@ fn init() as void {
 }
 
 // ============================================================
-// Producer side — called (via the wired fn-pointer) from process.zombify.
-// Enqueue {ev_pid, kind, code} into every open queue whose owner matches
-// and whose mask selects the kind. Drops the oldest record on overflow
-// (newest lifecycle events are the ones a shell must not miss).
+// Producer side. One record into one queue, under g_lock. Drops the oldest
+// record on overflow (newest lifecycle events are the ones a shell must not
+// miss).
 // ============================================================
 
+fn _enqueue(cur as i64, ev_pid as i64, kind as i64, code as i64) as void {
+    let is *EventQueue as eq = cast(*EventQueue, cur);
+    if (eq.count >= EV_CAP) {
+        eq.head = (eq.head + 1) & EV_MASK;   // drop oldest
+        eq.count = eq.count - 1;
+    }
+    let is *i64 as r = cast(*i64, cast(i64, &eq.ring[0]));
+    let is i64 as t = eq.tail * EV_WORDS;
+    r[t + 0] = ev_pid;
+    r[t + 1] = kind;
+    r[t + 2] = code;
+    eq.tail = (eq.tail + 1) & EV_MASK;
+    eq.count = eq.count + 1;
+    // An event is exactly the kind of thing a subscriber is parked on: wake
+    // this queue's waiters, and only theirs. Under g_lock is fine — nothing
+    // takes g_lock while holding a sched_lock, so the nesting has one order.
+    sched.poll_wake_key(cur);
+    return;
+}
+
+// Called (via the wired fn-pointer) from process.zombify: {ev_pid, kind, code}
+// into every open queue whose owner matches and whose mask selects the kind.
 fn event_post(owner_pid as i64, ev_pid as i64, kind as i64, code as i64) as void {
     let is i64 as fl = lock.acquire_irq(&g_lock);
     let is i64 as cur with mut = g_head;
     while (cur != 0) {
         let is *EventQueue as eq = cast(*EventQueue, cur);
-        if (eq.owner_pid == owner_pid) {
-            if (eq.closed == 0) {
-                if ((eq.mask & kind) != 0) {
-                    if (eq.count >= EV_CAP) {
-                        eq.head = (eq.head + 1) & EV_MASK;   // drop oldest
-                        eq.count = eq.count - 1;
-                    }
-                    let is *i64 as r = cast(*i64, cast(i64, &eq.ring[0]));
-                    let is i64 as t = eq.tail * EV_WORDS;
-                    r[t + 0] = ev_pid;
-                    r[t + 1] = kind;
-                    r[t + 2] = code;
-                    eq.tail = (eq.tail + 1) & EV_MASK;
-                    eq.count = eq.count + 1;
-                    // A child exiting is exactly the kind of thing a shell is
-                    // parked on: wake this queue's waiters, and only theirs.
-                    // Under g_lock is fine — nothing takes g_lock while holding
-                    // a sched_lock, so the nesting has one order.
-                    sched.poll_wake_key(cur);
-                }
-            }
+        if (eq.owner_pid == owner_pid && eq.closed == 0 && (eq.mask & kind) != 0) {
+            _enqueue(cur, ev_pid, kind, code);
         }
         cur = eq.g_next;
     }
     lock.release_irq(&g_lock, fl);
+}
+
+// {0, kind, code} into every open queue whose mask selects the kind, whoever
+// owns it: an event about the machine rather than about a child. Returns how
+// many queues it went to.
+fn event_broadcast(kind as i64, code as i64) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as fl = lock.acquire_irq(&g_lock);
+    let is i64 as cur with mut = g_head;
+    while (cur != 0) {
+        let is *EventQueue as eq = cast(*EventQueue, cur);
+        if (eq.closed == 0 && (eq.mask & kind) != 0) {
+            _enqueue(cur, 0, kind, code);
+            n = n + 1;
+        }
+        cur = eq.g_next;
+    }
+    lock.release_irq(&g_lock, fl);
+    return n;
+}
+
+// How many open queues select `kind`. A queue leaves the registry when its fd
+// is closed, and a process's fds are closed when it ends, so a subscriber that
+// died is not counted.
+fn listeners(kind as i64) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as fl = lock.acquire_irq(&g_lock);
+    let is i64 as cur with mut = g_head;
+    while (cur != 0) {
+        let is *EventQueue as eq = cast(*EventQueue, cur);
+        if (eq.closed == 0 && (eq.mask & kind) != 0) { n = n + 1; }
+        cur = eq.g_next;
+    }
+    lock.release_irq(&g_lock, fl);
+    return n;
 }
 
 // ============================================================
@@ -201,8 +241,8 @@ fn smoke() as void {
     let is i64 as priv = kobject.ko_priv(ko);
 
     // A record whose kind is not in the mask must be dropped. Kinds are bit
-    // flags (EVENT_EXIT = bit 0); kind 2 (bit 1) is outside mask = EVENT_EXIT.
-    event_post(42, 7, 2, 0);                // kind 2 not in mask -> ignored
+    // flags (EVENT_EXIT = bit 0); EVENT_POWER (bit 1) is outside mask = EVENT_EXIT.
+    event_post(42, 7, abi.EVENT_POWER, 0);  // kind not in mask -> ignored
     event_post(42, 7, abi.EVENT_EXIT, 3);   // child pid 7 exit code 3
     event_post(42, 9, abi.EVENT_EXIT, 137); // child pid 9 killed (137)
     event_post(99, 5, abi.EVENT_EXIT, 0);   // wrong owner -> ignored
@@ -219,6 +259,20 @@ fn smoke() as void {
     // queue now empty
     if (ev_read(priv, cast(i64, &got[0]), 48) != 0) { ok = 0; }
     if ((ev_poll(priv) & abi.POLL_READABLE) != 0)   { ok = 0; }
+
+    // A power request goes to every queue that names EVENT_POWER, whoever owns
+    // it, and to no other: the exit-only queue above gets nothing. It runs
+    // before userspace, so this queue is the only listener there is.
+    let is i64 as pko = event_create(43, abi.EVENT_POWER);
+    if (pko == 0) { pmm.panic("eventfd_smoke: create FAIL", 26); }
+    let is i64 as ppriv = kobject.ko_priv(pko);
+    if (listeners(abi.EVENT_POWER) != 1) { ok = 0; }
+    if (event_broadcast(abi.EVENT_POWER, abi.POWER_OFF) != 1) { ok = 0; }
+    if (ev_read(ppriv, cast(i64, &got[0]), 48) != 24) { ok = 0; }
+    if (got[0] != 0 || got[1] != abi.EVENT_POWER || got[2] != abi.POWER_OFF) { ok = 0; }
+    if (ev_read(priv, cast(i64, &got[0]), 48) != 0) { ok = 0; }
+    kobject.ko_unref(pko);
+    if (listeners(abi.EVENT_POWER) != 0) { ok = 0; }   // a closed queue listens to nothing
 
     kobject.ko_unref(ko);                    // runs ev_close, unlinks + frees
 

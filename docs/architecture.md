@@ -154,7 +154,9 @@ yielding raw event streams. The set stays small on purpose: one new concept, the
   child exits. `SYS_THREAD_SPAWN`/`SYS_THREAD_EXIT`
   add threads over a shared aspace — each with its own stack and its own thread
   block at its fs base, which is how a thread's stack grows; `SYS_EVENT_SUBSCRIBE`
-  delivers child-exit events.
+  delivers child-exit events and, to a queue that names `EVENT_POWER`, requests for
+  the power to go: holding such a queue is what makes a process (the desktop, the
+  boot shell) the one that takes the machine down gracefully.
 
 ---
 

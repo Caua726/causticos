@@ -188,6 +188,7 @@ DRIVEN=(
     "runallwait|scripts/test-runall.sh|delayed nonzero verdict"
     "ahcitwo|scripts/test-ahci-two.sh|both ports of one controller, and a second controller"
     "clipfocus|scripts/test-clip-focus.sh|a window in the background asks for the clipboard"
+    "powerbtn|scripts/test-power-button.sh|the button, with the desktop, the boot shell and nobody listening"
 )
 # The one that needs the internet, only when asked for: a default run has to
 # give the same answer on a machine with no route out.
