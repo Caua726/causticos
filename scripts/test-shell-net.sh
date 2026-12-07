@@ -65,9 +65,9 @@ QEMU_KVM=1
 # is what says "mount THIS one", and it is why the disk is still a disk: the
 # host reads results back out of it after the boot, which a volatile RAM root
 # cannot offer.
-# ROOTED_ISO lets a caller hand us one that is already built. mkiso stages
-# through a single build/iso directory, so eight of these running at once —
-# which is how test-userspace.sh drives them — would tread on each other.
+# ROOTED_ISO lets a caller hand us one that is already built: test-userspace.sh
+# builds one for every test it runs at once, rather than each of them building
+# the same ISO again.
 if [ -n "${ROOTED_ISO:-}" ]; then
     QEMU_ISO="$ROOTED_ISO"
 else

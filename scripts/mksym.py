@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mksym.py — the kernel's symbol table, as a boot module.
 
-    scripts/mksym.py build/kernel.elf.map build/iso/boot/kernel.sym
+    scripts/mksym.py build/kernel.elf.map <iso staging dir>/boot/kernel.sym
 
 The kernel is linked stripped (Limine mishandles an embedded symtab — see the
 Causticfile), so on its own it knows the names of only the handful of driver

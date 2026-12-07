@@ -216,10 +216,10 @@ TIMED=(
 # did not finish: the driven set took longer under it than run one at a time,
 # for reasons not worth chasing when the tool that does this correctly has
 # been in every unix for thirty years.
-# One rooted ISO for the whole fan-out, built HERE because mkiso stages through
-# a single build/iso directory and these run at the same time. The disk each of
-# them seeds is what the kernel must mount, and root= is what says so — the live
-# root inside the ISO outranks a disk otherwise.
+# One rooted ISO for the whole fan-out, built once HERE rather than by each test
+# that runs at the same time. The disk each of them seeds is what the kernel
+# must mount, and root= is what says so — the live root inside the ISO outranks
+# a disk otherwise.
 ROOTED_ISO=build/rooted.iso
 bash scripts/mkiso.sh --cmdline "root=ahci-p0" --out "$ROOTED_ISO" >/dev/null
 export ROOTED_ISO

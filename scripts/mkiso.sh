@@ -66,15 +66,19 @@ for f in limine-bios.sys limine-bios-cd.bin limine-uefi-cd.bin BOOTX64.EFI; do
     [ -f "$LIMINE_DIR/$f" ] || { echo "mkiso: $LIMINE_DIR/$f missing — install limine, or set LIMINE_DIR" >&2; exit 1; }
 done
 
-rm -rf build/iso
-mkdir -p build/iso/boot/limine build/iso/EFI/BOOT "$(dirname "$OUT")"
-cp build/kernel.elf build/iso/boot/
+# Staged in a directory of its own rather than a fixed build/iso: several ISOs
+# are built at once (test scripts, hand runs), and with one shared directory a
+# build deleted the other's files under xorriso.
+STAGE=$(mktemp -d build/iso.XXXXXX)
+trap 'rm -rf "$STAGE" "$STAGE.err"' EXIT
+mkdir -p "$STAGE/boot/limine" "$STAGE/EFI/BOOT" "$(dirname "$OUT")"
+cp build/kernel.elf "$STAGE/boot/"
 # Every function's name, for the panic path's backtrace (scripts/mksym.py).
-"$PY" scripts/mksym.py build/kernel.elf.map build/iso/boot/kernel.sym
-cp "$LIMINE_DIR/limine-bios.sys"     build/iso/boot/limine/
-cp "$LIMINE_DIR/limine-bios-cd.bin"  build/iso/boot/limine/
-cp "$LIMINE_DIR/limine-uefi-cd.bin"  build/iso/boot/limine/
-cp "$LIMINE_DIR/BOOTX64.EFI"         build/iso/EFI/BOOT/
+"$PY" scripts/mksym.py build/kernel.elf.map "$STAGE/boot/kernel.sym"
+cp "$LIMINE_DIR/limine-bios.sys"     "$STAGE/boot/limine/"
+cp "$LIMINE_DIR/limine-bios-cd.bin"  "$STAGE/boot/limine/"
+cp "$LIMINE_DIR/limine-uefi-cd.bin"  "$STAGE/boot/limine/"
+cp "$LIMINE_DIR/BOOTX64.EFI"         "$STAGE/EFI/BOOT/"
 
 # The live root. Built fresh here rather than reused: the ISO and the root it
 # carries have to describe the same system, and a stale container is the kind of
@@ -82,8 +86,7 @@ cp "$LIMINE_DIR/BOOTX64.EFI"         build/iso/EFI/BOOT/
 MODULE_LINE=""
 if [ "$LIVE" = 1 ]; then
     "$PY" scripts/mkroot.py --profile "$PROFILE" \
-        ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} --csvi build/iso/boot/rootfs.csvi -q
-    ROOT_CSVI="build/iso/boot/rootfs.csvi"
+        ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} --csvi "$STAGE/boot/rootfs.csvi" -q
     MODULE_LINE="    module_path: boot():/boot/rootfs.csvi"
 fi
 
@@ -115,20 +118,31 @@ fi
     # The resolution is a preference — fb.cst reads width/height/pitch/bpp back
     # from whatever Limine actually got.
     echo "    resolution: 1280x720x32"
-} > build/iso/boot/limine/limine.conf
+} > "$STAGE/boot/limine/limine.conf"
 
-xorriso -as mkisofs \
+# Both tools talk on stderr on every run, so it is kept aside and shown only
+# when one of them fails: thrown away, a full /tmp or a vanished file came out
+# as an exit code (32) and nothing else.
+if ! xorriso -as mkisofs \
     -b boot/limine/limine-bios-cd.bin -no-emul-boot \
     -boot-load-size 4 -boot-info-table \
     --efi-boot boot/limine/limine-uefi-cd.bin \
     -efi-boot-part --efi-boot-image --protective-msdos-label \
-    build/iso -o "$OUT" 2>/dev/null
+    "$STAGE" -o "$OUT" 2>"$STAGE.err"; then
+    echo "mkiso: xorriso could not write $OUT:" >&2
+    grep -E 'FAILURE|SORRY|FATAL|ABORT' "$STAGE.err" >&2 || tail -5 "$STAGE.err" >&2
+    exit 1
+fi
 
-limine bios-install "$OUT" 2>/dev/null
+if ! limine bios-install "$OUT" 2>"$STAGE.err"; then
+    echo "mkiso: limine bios-install failed on $OUT:" >&2
+    tail -5 "$STAGE.err" >&2
+    exit 1
+fi
 
 ISO_BYTES=$(stat -c%s "$OUT")
 if [ "$LIVE" = 1 ]; then
-    ROOT_BYTES=$(stat -c%s build/iso/boot/rootfs.csvi)
+    ROOT_BYTES=$(stat -c%s "$STAGE/boot/rootfs.csvi")
     LC_ALL=C printf 'iso: %s  %s bytes (%.1f MiB) — live, profile %s (root %s bytes)%s\n' \
         "$OUT" "$ISO_BYTES" "$(echo "$ISO_BYTES/1048576" | bc -l)" "$PROFILE" "$ROOT_BYTES" "${CMDLINE:+, cmdline \"$CMDLINE\"}"
 else
