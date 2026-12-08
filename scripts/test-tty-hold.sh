@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A program that stops reading its terminal does not stop the terminal.
 #
-# The terminal used to write into a job's stdin and its TTY_FD channel with
+# The terminal used to write into a job's stdin and its KEY_TTY channel with
 # writes that wait for room, so once a program that read neither had a full
 # channel, the terminal waited inside that write for good: no key reached
 # anything after it, Ctrl+C and Ctrl+\ included, and the window took no more

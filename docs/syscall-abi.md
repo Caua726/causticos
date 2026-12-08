@@ -8,10 +8,10 @@ syscall lib) needs to talk to the kernel. Pairs with
 > Status: **v0, provisional** — numbers/layouts may still change until
 > self-host (then `ABI_MAJOR` gates incompatible changes). Source of truth:
 > `kernel/abi.cst` + the handlers in `kernel/sys/syshandlers.cst`.
-> **`SYS_COUNT = 55`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
+> **`SYS_COUNT = 61`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
 > `KERN_INFO`).
 >
-> All 55 are listed. §2 covers 0–26, §2b covers 27–54.
+> All 61 are listed. §2 covers 0–26, §2b covers 27–60.
 
 ---
 
@@ -106,6 +106,8 @@ whatever struct it fills.
 | 56 | `POWER_CANCEL` | | 0 — the pending request is dropped (a window would not close) |
 | 57 | `PROC_WAIT_INFO` | pid, out | as `WAIT` (15), and fills `[code, crashed, vector, error_code, rip, addr, name[16]]` — how the child ended, read as it is collected |
 | 58 | `WATCH` | path, len | fd \| `E_INVAL` (not absolute, or too long) — the fd polls READABLE once the path, or for a directory an entry directly in it, has changed: a file opened for writing closed, a name created, removed or renamed. A read takes one i64, the changes since the last read, and never blocks (0 bytes when none). The path need not exist; names compare normalised and without regard to case |
+| 59 | `PROC_EXIT_REASON` | code, reason | never returns — `PROC_EXIT` with the reason its code alone cannot carry (`END_REASON_*`, e.g. `END_REASON_OUTPUT_CLOSED`); the collector reads both out of `PROC_WAIT_INFO` |
+| 60 | `KEY` | label, mask, out | fd \| `E_NOENT` — the key this process was handed at spawn whose label, under `mask`, equals `label` under it (`-1` compares the whole label); its whole label is written to `out` when that is not 0. `E_NOENT`: the spawner gave no such key, or it was closed |
 
 **Pointers are user virtual addresses**; the kernel copies in/out and
 validates them (bad pointer → `E_FAULT`). All sizes/counts are bytes unless
@@ -142,13 +144,16 @@ Per-call notes:
   rewrites preserve the creation fields; existing entries are not backfilled.
 - **`SPAWN`** (14): takes ONE pointer, to a `SpawnParams` (§5). Only a Process
   may spawn (`E_PERM` otherwise). The child's fd table starts **empty**; `fdacts`
-  (a `[{child_fd, src_fd}]` array, `n_acts ≤ 16`) is the *only* way it gets
-  keys — see §6. fds **0–9 are the key slots** (stdio, the WM's and the
-  compositor's channels, netd's gate at 6, soundd's at 7, the terminal's at 8,
-  the stderr-terminal marker at 9): only `fdacts` fills them. Every fd the
-  kernel hands out on its own — `OPEN`, `CHANNEL_CREATE`, `FD_RECV`, … — is 10
-  or above, so a program that looks for a key at its number finds the key or
-  nothing, never one of its own descriptors.
+  (a `[{label, src_fd}]` array, `n_acts ≤ 16`) is the *only* way it gets
+  keys — see §6. The kernel picks each key's fd (the lowest free one) and the
+  child finds it by its label with `KEY` (60): a key is found by what it is
+  for, never by an agreed number. A label is opaque to the kernel — nonzero,
+  and given once per spawn (`E_INVAL` otherwise); the std names them
+  (`sys.KEY_STDIN`, `KEY_STDOUT`, `KEY_STDERR`, `KEY_DIR`, `KEY_TTY`,
+  `KEY_WM`, `KEY_NET`, `KEY_SOUND`, … in `std/os/causticos.cst`). **No fd the
+  kernel hands out is ever 0, 1 or 2**: the std reads those three as the
+  stdio keys wherever they landed, so portable code that writes to 1 and 2
+  reaches stdout and stderr and never one of its own descriptors.
 
   A spawn **names its source**; it does not carry the image. `src_kind` selects
   either a path the kernel opens (`SPAWN_SRC_PATH`) or an fd you already hold
@@ -237,7 +242,7 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
 
-ABI_MAJOR = 0   ABI_MINOR = 7   KERN_INFO_SIZE = 48
+ABI_MAJOR = 0   ABI_MINOR = 9   KERN_INFO_SIZE = 48
 ```
 
 ---
@@ -264,12 +269,13 @@ reach this ABI; an empty directory is not an invalid-argument failure.
 `src_kind, src_fd, path_uptr, path_len, fdacts_uptr, n_acts, argv_uptr, argc,
 budget`. `src_kind` is `SPAWN_SRC_PATH (0)` or `SPAWN_SRC_FD (1)`; anything else
 is `E_INVAL`, because a source is named explicitly rather than inferred from
-whichever field happens to be non-zero (fd 0 is a real fd). `budget` 0 = no
+whichever field happens to be non-zero. `budget` 0 = no
 ceiling; > 0 caps the child's `committed_bytes`.
 
 **`FdAction`** (16 B; `SPAWN`'s `fdacts` is an array of these): two i64 —
-`child_fd, src_fd`. Installs the KObject the parent holds at `src_fd` into the
-child's table at `child_fd`.
+`label, src_fd`. Hands the child the KObject the parent holds at `src_fd`
+(the parent keeps its own) as the key labelled `label`, at an fd the kernel
+picks. A `src_fd` the parent does not hold gives nothing.
 
 **Thread block** (64 B, at a thread's fs base — ring 3 reads it as `fs:[off]`):
 three i64, then zeros reserved for later words —
@@ -315,11 +321,11 @@ WRITE(kfd, &leds, 1)     # light CapsLock/NumLock when they change (lib/keymap l
 **IPC / give a child its console (the founding pattern):**
 ```
 CHANNEL_CREATE(&fds)                 # fds[0]=fd_a (keep), fds[1]=fd_b (hand off)
-acts = [ {child_fd: 0, src_fd: fd_b} ]
+acts = [ {label: KEY_STDIN, src_fd: fd_b} ]
 sp   = { src_kind: SPAWN_SRC_PATH, path: "/cat.cse", path_len: 8,
          fdacts: acts, n_acts: 1 }
-pid  = SPAWN(&sp)                       # child gets the endpoint as its fd 0
-WRITE(fd_a, buf, n)  /  READ(fd_a, buf, n)   # talk to the child; child uses fd 0
+pid  = SPAWN(&sp)                       # child gets the endpoint as its stdin key
+WRITE(fd_a, buf, n)  /  READ(fd_a, buf, n)   # talk to the child; child reads KEY(KEY_STDIN)
 WAIT(pid, &status)
 ```
 A console **is** a channel: the terminal keeps one end (renders the bytes the

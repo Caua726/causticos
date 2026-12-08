@@ -67,7 +67,8 @@ A graphical program is a **client of the compositor**. It does not touch the
 framebuffer: it asks for a shared memory segment, draws pixels into it, and
 tells the window manager which rectangle changed. The compositor composites.
 
-The conversation is 32-byte messages on `wmproto.WM_FD`, in this order:
+The conversation is 32-byte messages on the channel the WM handed you as the
+key `sys.KEY_WM` — `wmp.wm_fd()` finds it — in this order:
 
 ```caustic
 use "../../lib/wmproto/wmproto.cst" as wmp;
@@ -78,7 +79,7 @@ use "std/os/causticos.cst" as sys;
 let is [4]i64 as m;
 let is [32]u8 as acc;
 let is i64 as fill with mut = 0;
-while (wmp.msg_read(wmp.WM_FD, &fill, cast(*u8, &acc[0]), &m[0]) != 1) { }
+while (wmp.msg_read(wmp.wm_fd(), &fill, cast(*u8, &acc[0]), &m[0]) != 1) { }
 
 // 2. Make a pixel buffer big enough for the whole screen, once. A resize
 //    changes which sub-rectangle you use, not the allocation.
@@ -88,8 +89,8 @@ let is i64 as va  = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg);
 
 // 3. Send the FD FIRST, then the message announcing it. FD_SEND has a single
 //    slot, so the order matters.
-sys.fd_send(wmp.WM_FD, seg);
-wmp.msg_send(wmp.WM_FD, wmp.MSG_HELLO, npages, m[1] * 4, wmp.PROTO_VER);
+sys.fd_send(wmp.wm_fd(), seg);
+wmp.msg_send(wmp.wm_fd(), wmp.MSG_HELLO, npages, m[1] * 4, wmp.PROTO_VER);
 ```
 
 After that it is a loop: write 32-bit pixels into the mapping, send
@@ -154,7 +155,7 @@ it is why a terminal costs a few hundred KB instead of a full framebuffer.
 The network stack lives in **ring 3**, in `netd`. A program does not speak to
 the NIC; it becomes a client of netd. netd is started by the compositor (it is
 `/init`, so it is the one process allowed to), and every program below it is
-handed netd's **gate** at fd 6: `lib/netcli/netsvc`'s `adopt()` makes the
+handed netd's **gate** as the key `sys.KEY_NET`: `lib/netcli/netsvc`'s `adopt()` makes the
 program a client through it the first time it needs the network, and `gate()`
 is what a spawner passes to its children. Handing the gate on costs netd
 nothing, so a program that never opens a socket is never a client.
@@ -212,7 +213,7 @@ guest's `httpd`.
 Two ways in, and the difference is whether you want to share.
 
 **Through `soundd`** — the userspace mixer. More than one program can be audible
-at once. The spawning process passes soundd's gate at fd 7; `lib/sndcli`'s
+at once. The spawning process hands over soundd's gate as the key `sys.KEY_SOUND`; `lib/sndcli`'s
 `adopt()` makes the program a client through it, and `gate()` is what a
 spawner hands its children. `open(id)` opens a voice at
 the mixer's reported sample rate and channel count; `write(id, pcm, bytes)`

@@ -63,7 +63,7 @@ Three things this is, and is not:
    writing, passing it to a child — happens through the key alone. There is no
    ambient cwd: the kernel keeps no directory per process. A shell keeps its own,
    and at each spawn hands the child the directory it is in at that moment as a
-   segment at fd 10 (`sys.DIR_FD`), which `prog.abspath` resolves relative paths
+   segment, the key `sys.KEY_DIR`, which `prog.abspath` resolves relative paths
    against; a later `cd` does not move a program already started. The `/dev` tree
    exists and is a mount like any other (`kernel/fs/devfs.cst`): it holds the nodes
    the kernel itself publishes — `null` today — and `open("/dev/null")` resolves
@@ -396,9 +396,10 @@ in a swappable userspace program.
   5.39 ms (1 ms poll on both sides, compounding) to 52–890 µs; what is left is the
   scheduler's context-switch cost, not the channel's. The KObject **refcount is atomic**
   (lock xadd) so two aspaces can share an endpoint.
-  **Endpoint handoff at spawn is live**: `SYS_SPAWN`'s `fdacts` installs the
-  parent's KObjects into the still-suspended child. Proven: a ring-3 child receives a
-  channel endpoint as its fd, blocks on read, wakes on the byte (smp 1/2/4).
+  **Endpoint handoff at spawn is live**: `SYS_SPAWN`'s `fdacts` hands the parent's
+  KObjects to the still-suspended child as labelled keys, at fds the kernel picks;
+  the child finds each by its label (`SYS_KEY`). Proven: a ring-3 child finds a
+  channel endpoint by its label, blocks on read, wakes on the byte (smp 1/2/4).
 - **Keyboard device** (`KOBJ_DEVICE`): `dev_open(DEV_KEYBOARD)` → an fd whose read drains
   a ring of **raw 2-byte events** (scancode + down/up + 0xE0-extended). The PS/2 handler
   decodes only the device protocol, **no keymap** — layout/meaning are userspace. Proven

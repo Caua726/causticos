@@ -142,6 +142,14 @@ struct Aspace {
     main_block as i64;
     // The root of the search tree over vma_head's list. Appended last.
     vma_root as *Vma;
+    // The keys this process was given at spawn: which fd each one landed on,
+    // and the label its spawner gave it (SpawnParams fdacts). A label is
+    // opaque here — the std names them — and 0 marks a free entry. An fd that
+    // closes leaves this table with it, so a label never outlives its key and
+    // comes to name some other descriptor. abi.KEYS_MAX is the most one spawn
+    // hands down. Appended last.
+    key_label as [16]i64;
+    key_fd as [16]i64;
 }
 
 fn lk_ptr(a as *Aspace) as *lock.TicketLock {
@@ -1018,40 +1026,33 @@ fn mmap_pages_at(a as *Aspace, va_hint as i64, pfns_ptr as i64, npages as i64,
 }
 
 // ============================================================
-// File descriptor table — fd → *VfsFile (cast to i64). Each open
-// VFS file in this aspace gets a small integer fd; user code passes
-// fds across the syscall boundary; the kernel resolves fd → file.
+// File descriptor table — fd → KObject (cast to i64). Each object this
+// aspace holds gets a small integer fd; user code passes fds across the
+// syscall boundary; the kernel resolves fd → object.
 //
-// fd 0 / 1 / 2 are RESERVED for stdin/stdout/stderr, and reserved means
-// reserved: fd_alloc never returns them, empty or not. Only fd_install —
-// which names the index it wants, and is what a spawn's fdacts uses — can
-// put anything there.
+// The kernel picks every number: fd_alloc takes the lowest free slot from
+// FD_FIRST_DYNAMIC up, and that includes the keys a spawn hands a child. A
+// number means nothing past "this descriptor". What a key is FOR travels as a
+// label beside it (key_add / key_find below; SYS_KEY), which is how a child
+// finds its stdout, its window manager or netd's gate — not by looking at an
+// agreed number. That agreement was 0..9 (stdio, the WM's and the
+// compositor's channels, netd at 6, soundd at 7, the terminal at 8, a marker
+// at 9, the directory at 10): userspace policy the kernel had to know, and the
+// cause of 34, where the compositor took netd's channel for soundd's (bugs.md
+// N122).
 //
-// This used to say "unless the slot is genuinely empty", which described
-// the bug rather than the policy. A program launched as /init has no stdio
-// installed, so those slots ARE empty, so the first fd it received landed
-// on 1 — and from that moment every write to stdout went down whatever
-// that descriptor was. The way it showed up: a test handed a daemon channel
-// to a child, and the daemon started reading the test's own progress output
-// as protocol messages. Nothing failed where the mistake was made.
+// 0, 1 and 2 are never handed out, by anything — not even a spawn's keys. They
+// are the three names a POSIX layer gives stdin, stdout and stderr: the std
+// reads them as "the key labelled stdin/stdout/stderr" (std/os/causticos.cst),
+// and portable code (the compiler) writes to 1 and 2. A real descriptor at one
+// of those numbers would be shadowed by that translation. This is not a slot
+// for a key; it is a gap in the numbering.
 //
-// A program with no stdout still prints, because a write to an empty fd 1
-// falls back to the serial console (std/os/causticos.cst). That fallback is
-// what makes leaving the slot empty safe, and what makes filling it by
-// accident silent.
+// fd_install still names the index it wants: the kernel's self-tests build
+// children by hand with it.
 // ============================================================
 
-// The first descriptor a caller may be handed without asking for it. 0..9 are
-// the slots a spawner puts keys in — stdio, the window manager's and the
-// compositor's channels, netd's gate (6), soundd's (7), the terminal's (8) and
-// the stderr-terminal marker (9); netproto's header has the whole map — and a
-// program finds its keys by looking at those numbers. Allocation used to start
-// at 3, so a program handed no gate got its own channel at 6 and took it for
-// netd's: the boot shell, whose history thread's channel landed there, never
-// started netd at all. Reserved means reserved, as for 0..2 above.
-let is i64 as FD_FIRST_DYNAMIC = 10;
-// The shell maps this presence-only fd when stderr reaches a terminal.
-let is i64 as FD_STDERR_TTY = 9;
+let is i64 as FD_FIRST_DYNAMIC = 3;
 
 // The table and how many slots it has, wherever it lives now. A table only
 // moves under the aspace lock, so a caller reading either without it may only
@@ -1193,6 +1194,7 @@ fn fd_remove(a as *Aspace, fd as i64) as i64 {
     if (ko != 0) {
         t[fd] = 0;
         a.fd_count = a.fd_count - 1;
+        _key_forget(a, fd);
     }
     lock.release(lk_ptr(a));
     return ko;
@@ -1225,8 +1227,8 @@ fn fd_alloc(a as *Aspace, file as i64) as i64 {
 }
 
 // Install at a specific fd; fails (returns -1) if the slot is
-// already occupied or the index is out of range. Used by the loader
-// to pin fd 0 / 1 / 2.
+// already occupied or the index is out of range. The kernel's self-tests use
+// it to build children by hand; nothing on a syscall path names a number.
 fn fd_install(a as *Aspace, fd as i64, file as i64) as i32 {
     if (cast(i64, a) == 0) { return cast(i32, 0 - 1); }
     if (fd < 0) { return cast(i32, 0 - 1); }
@@ -1255,6 +1257,7 @@ fn fd_close(a as *Aspace, fd as i64) as i32 {
     }
     t[fd] = 0;
     a.fd_count = a.fd_count - 1;
+    _key_forget(a, fd);
     lock.release(lk_ptr(a));
     return 0;
 }
@@ -1279,12 +1282,70 @@ fn fd_table_drain(a as *Aspace) as void {
         i = i + 1;
     }
     a.fd_count = 0;
+    let is i64 as k with mut = 0;
+    while (k < abi.KEYS_MAX) { a.key_label[k] = 0; k = k + 1; }
     if (a.fd_ext != 0) {
         heap.kfree(a.fd_ext);
         a.bookkeeping_bytes = a.bookkeeping_bytes - a.fd_ext_cap * 8;
         a.fd_ext = 0;
         a.fd_ext_cap = 0;
     }
+}
+
+// ============================================================
+// Keys — the descriptors a spawn handed this process, by label
+// ============================================================
+
+// The key on `fd` is gone with it. Caller holds the aspace lock.
+fn _key_forget(a as *Aspace, fd as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < abi.KEYS_MAX) {
+        if (a.key_label[k] != 0 && a.key_fd[k] == fd) { a.key_label[k] = 0; }
+        k = k + 1;
+    }
+    return;
+}
+
+// Record that `fd` is the key labelled `label` (the spawn path, while the child
+// is still suspended). 0, or -1 when the label is 0, is already given, or the
+// table is full.
+fn key_add(a as *Aspace, fd as i64, label as i64) as i64 {
+    if (cast(i64, a) == 0 || label == 0) { return 0 - 1; }
+    lock.acquire(lk_ptr(a));
+    let is i64 as free with mut = 0 - 1;
+    let is i64 as k with mut = 0;
+    while (k < abi.KEYS_MAX) {
+        if (a.key_label[k] == label) { lock.release(lk_ptr(a)); return 0 - 1; }
+        if (a.key_label[k] == 0 && free < 0) { free = k; }
+        k = k + 1;
+    }
+    if (free < 0) { lock.release(lk_ptr(a)); return 0 - 1; }
+    a.key_label[free] = label;
+    a.key_fd[free] = fd;
+    lock.release(lk_ptr(a));
+    return 0;
+}
+
+// The fd of the key whose label, under `mask`, is `label` under it; its whole
+// label into *full when full is not 0. -1 when there is none. The mask lets a
+// label carry bits beside what it names (the std's KEY_TERMINAL) without the
+// kernel knowing which are which.
+fn key_find(a as *Aspace, label as i64, mask as i64, full as *i64) as i64 {
+    if (cast(i64, a) == 0) { return 0 - 1; }
+    lock.acquire(lk_ptr(a));
+    let is i64 as k with mut = 0;
+    while (k < abi.KEYS_MAX) {
+        let is i64 as l = a.key_label[k];
+        if (l != 0 && (l & mask) == (label & mask)) {
+            let is i64 as fd = a.key_fd[k];
+            lock.release(lk_ptr(a));
+            if (cast(i64, full) != 0) { *full = l; }
+            return fd;
+        }
+        k = k + 1;
+    }
+    lock.release(lk_ptr(a));
+    return 0 - 1;
 }
 
 // ============================================================
