@@ -817,11 +817,11 @@ fn sys_statfs(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64
 // SYS_POLL(entries_uptr, n, timeout_ns) — wait-many readiness. The
 // single-threaded event loop's only blocking point: sweep every watched fd
 // through ko_poll (each object reports under its own lock, briefly), return
-// as soon as anything is ready, else nap 1ms (the channel/kbd house style)
-// and re-sweep until the HPET deadline. Entries are copied in once and the
-// results copied out once; fds are re-resolved on every sweep so a peer's
-// close shows up as CLOSED, not a stale pointer. No lock is ever held
-// across the nap.
+// as soon as anything is ready, else park until one of the objects says its
+// answer changed (sched.poll_park_keys) or the deadline passes, and sweep
+// again. Entries are copied in once and the results copied out once; fds are
+// re-resolved on every sweep so a peer's close shows up as CLOSED, not a
+// stale pointer. No lock is ever held across the park.
 // ============================================================
 
 fn sys_poll(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
@@ -853,13 +853,41 @@ fn sys_poll(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
     let is *i64 as keys with mut = cast(*i64, &keys_s[0]);
     if (n > abi.POLL_STACK_ENTRIES) {
         big = heap.kmalloc(n * 32, pmm.ALLOC_ZERO);
-        if (big == 0) { return abi.E_NOMEM; }
+        if (big == 0) { return _poll_pieces(uptr, n, timeout_ns, asp, pml4, ents); }
         ents = cast(*i64, big);
         keys = cast(*i64, big + n * 24);
     }
     let is i64 as rc = _poll_sweep(uptr, n, timeout_ns, asp, pml4, ents, keys);
     if (big != 0) { heap.kfree(big); }
     return rc;
+}
+
+// One entry's answer: what of `want` its fd's object reports, POLL_ERROR for a
+// bad fd. *key gets what the object is woken by (kobject.ko_wait_key), 0 for
+// a bad fd. A reference per look, dropped right after: a sweep can repeat many
+// times, more than a syscall's two holds.
+fn _poll_entry(asp as i64, fd as i64, want as i64, key as *i64) as i64 {
+    *key = 0;
+    let is i64 as ko = vma.fd_take(cast(*vma.Aspace, asp), fd);
+    if (ko == 0) { return abi.POLL_ERROR; }
+    *key = kobject.ko_wait_key(ko);
+    let is i64 as st = kobject.ko_poll(ko);
+    kobject.ko_unref(ko);
+    if (st < 0) { return abi.POLL_ERROR; }
+    return st & (want | abi.POLL_CLOSED | abi.POLL_ERROR);
+}
+
+// When a poll of timeout_ns gives up: an absolute time, or 0 with *infinite set
+// for no deadline at all (negative, or a sum that overflows). A timeout of 0 is
+// the caller's to read as "do not wait".
+fn _poll_deadline(timeout_ns as i64, infinite as *i64) as i64 {
+    *infinite = 0;
+    if (timeout_ns < 0) { *infinite = 1; return 0; }
+    if (timeout_ns == 0) { return 0; }
+    let is i64 as now = timer.current_time_ns();
+    let is i64 as deadline = now + timeout_ns;
+    if (deadline < now) { *infinite = 1; return 0; }      // overflow saturates to forever
+    return deadline;
 }
 
 // sys_poll's body, over arrays it was handed (so the one caller frees them
@@ -870,15 +898,8 @@ fn _poll_sweep(uptr as i64, n as i64, timeout_ns as i64, asp as i64, pml4 as i64
     if (userspace.copy_from_user(pml4, cast(*u8, ents), uptr, nbytes) != 0) {
         return abi.E_FAULT;
     }
-
     let is i64 as infinite with mut = 0;
-    let is i64 as deadline with mut = 0;
-    if (timeout_ns < 0) { infinite = 1; }
-    else if (timeout_ns > 0) {
-        let is i64 as now = timer.current_time_ns();
-        deadline = now + timeout_ns;
-        if (deadline < now) { infinite = 1; }      // overflow saturates to forever
-    }
+    let is i64 as deadline = _poll_deadline(timeout_ns, &infinite);
 
     let is i64 as ready with mut = 0;
     let is i64 as sweeping with mut = 1;
@@ -892,21 +913,7 @@ fn _poll_sweep(uptr as i64, n as i64, timeout_ns as i64, asp as i64, pml4 as i64
         ready = 0;
         let is i64 as i with mut = 0;
         while (i < n) {
-            let is i64 as fd = ents[i*3+0];
-            let is i64 as want = ents[i*3+1];
-            let is i64 as got with mut = 0;
-            // A reference per look, dropped right after: a sweep can repeat
-            // many times, more than a syscall's two holds.
-            let is i64 as ko = vma.fd_take(cast(*vma.Aspace, asp), fd);
-            keys[i] = 0;
-            if (ko == 0) { got = abi.POLL_ERROR; }
-            else {
-                keys[i] = kobject.ko_wait_key(ko);
-                let is i64 as st = kobject.ko_poll(ko);
-                kobject.ko_unref(ko);
-                if (st < 0) { got = abi.POLL_ERROR; }
-                else { got = st & (want | abi.POLL_CLOSED | abi.POLL_ERROR); }
-            }
+            let is i64 as got = _poll_entry(asp, ents[i*3+0], ents[i*3+1], &keys[i]);
             ents[i*3+2] = got;
             if (got != 0) { ready = ready + 1; }
             i = i + 1;
@@ -927,6 +934,59 @@ fn _poll_sweep(uptr as i64, n as i64, timeout_ns as i64, asp as i64, pml4 as i64
 
     if (userspace.copy_to_user(pml4, uptr, cast(*u8, ents), nbytes) != 0) {
         return abi.E_FAULT;
+    }
+    return ready;
+}
+
+// A poll whose list the heap has no room for. Failing it with E_NOMEM, as this
+// once did, left the caller nothing to wait on: wterm went round its loop on
+// the error and never read its keys again, once a terminal running a hundred
+// jobs had used the machine's memory up (bugs.md N141). So the list is asked in
+// pieces through the stack buffer, each piece's answers written back as it is
+// done; and with no room to keep what every object is woken by, the wait
+// between sweeps is on the clock — POLL_PIECES_NAP_NS, or the caller's deadline
+// if that comes first. An event is noticed up to a nap late, never missed, and
+// the call does not fail for want of memory.
+let is i64 as POLL_PIECES_NAP_NS = 10000000;    // 10 ms
+
+fn _poll_pieces(uptr as i64, n as i64, timeout_ns as i64, asp as i64, pml4 as i64,
+                ents as *i64) as i64 {
+    let is i64 as infinite with mut = 0;
+    let is i64 as deadline = _poll_deadline(timeout_ns, &infinite);
+    let is i64 as key with mut = 0;              // kept by nobody: there is no list
+    let is i64 as ready with mut = 0;
+    let is i64 as sweeping with mut = 1;
+    while (sweeping == 1) {
+        let is i64 as seq = sched.poll_seq_read();
+        ready = 0;
+        let is i64 as base with mut = 0;
+        while (base < n) {
+            let is i64 as cnt with mut = n - base;
+            if (cnt > abi.POLL_STACK_ENTRIES) { cnt = abi.POLL_STACK_ENTRIES; }
+            if (userspace.copy_from_user(pml4, cast(*u8, ents), uptr + base * 24, cnt * 24) != 0) {
+                return abi.E_FAULT;
+            }
+            let is i64 as i with mut = 0;
+            while (i < cnt) {
+                let is i64 as got = _poll_entry(asp, ents[i*3+0], ents[i*3+1], &key);
+                ents[i*3+2] = got;
+                if (got != 0) { ready = ready + 1; }
+                i = i + 1;
+            }
+            if (userspace.copy_to_user(pml4, uptr + base * 24, cast(*u8, ents), cnt * 24) != 0) {
+                return abi.E_FAULT;
+            }
+            base = base + cnt;
+        }
+        if (ready > 0) { sweeping = 0; }
+        else if (timeout_ns == 0) { sweeping = 0; }
+        else if (infinite == 0 && timer.current_time_ns() >= deadline) { sweeping = 0; }
+        else {
+            let is i64 as nap with mut = timer.current_time_ns() + POLL_PIECES_NAP_NS;
+            if (infinite == 0 && deadline < nap) { nap = deadline; }
+            sched.poll_park_keys(nap, seq, &key, 0);
+            if (sched.kill_requested() != 0) { return abi.E_INTR; }
+        }
     }
     return ready;
 }
