@@ -166,21 +166,19 @@ fn finish_job(t as *term.Term, slot as i64) as void {
             if (sys.chan_info(cin, &ci[0]) == 0) { unread = ci[0] - ci[2]; }
         }
         if (unread > s.ta_end) { unread = s.ta_end; }
-        // Then what it could no longer be sent at all, in the order typed.
-        let is i64 as late = s.ta_late;
-        if (unread + late > s.TA_CAP) { unread = s.TA_CAP - late; }
-        if (unread < 0) { unread = 0; }
+        if (unread > s.TA_CAP) { unread = s.TA_CAP; }
         let is i64 as k with mut = 0;
         while (k < unread) {
             s.ta_back[k] = s.ta_ring[(s.ta_end - unread + k) % s.TA_CAP];
             k = k + 1;
         }
+        // Then what it could no longer be sent at all, in the order typed.
         let is i64 as lk with mut = 0;
-        while (lk < late) {
-            s.ta_back[unread + lk] = s.ta_ring[(s.ta_end + lk) % s.TA_CAP];
+        while (lk < s.ta_late) {
+            s.ta_back[unread + lk] = s.ta_late_buf[lk];
             lk = lk + 1;
         }
-        unread = unread + late;
+        unread = unread + s.ta_late;
         s.ta_late = 0;
         // This is where '$?' comes from. Without it the status a script or an
         // `if` reads is whatever a builtin last returned, not what the command
@@ -228,12 +226,14 @@ fn finish_job(t as *term.Term, slot as i64) as void {
 
 // The n bytes of s.ta_back — typed while the last job ran, never read by it —
 // as if typed now: into the line, and Enter runs it. Once a line starts a job,
-// the rest is that job's input, the way it would have been on a tty.
+// the rest is that job's input, the way it would have been on a tty: a stream,
+// not keys, so it goes a byte at a time, as far as the channel takes it, and
+// the rest waits in order (to_child sends each piece whole).
 fn type_ahead(t as *term.Term, n as i64) as void {
-    let is i64 as i = feed_line(t, cast(*u8, &s.ta_back[0]), n);
+    let is i64 as i with mut = feed_line(t, cast(*u8, &s.ta_back[0]), n);
     if (i < n && s.fg_job >= 0) {
         let is i64 as cin = jobs.get(s.fg_job).in_fd;
-        if (cin >= 0) { g.to_child(cin, cast(*u8, &s.ta_back[i]), n - i); }
+        while (cin >= 0 && i < n) { g.to_child(cin, cast(*u8, &s.ta_back[i]), 1); i = i + 1; }
     }
     return;
 }
@@ -243,32 +243,59 @@ fn type_ahead(t as *term.Term, n as i64) as void {
 // caller's to hand it — and returns how much it took. Escape sequences
 // (arrows, mouse reports) are skipped: typed ahead, they were for a program
 // that is gone; pasted, they are not the user's keys.
+//
+// Characters go into the line a run at a time and the line is drawn once for
+// the run. Drawing it after each one walks the whole line every time: 16 KiB
+// typed ahead into a program that never read it took a minute to come back
+// after Ctrl+C, the window still the whole while (bugs.md N142).
 fn feed_line(t as *term.Term, p as *u8, n as i64) as i64 {
     let is i64 as i with mut = 0;
+    let is i64 as drawn with mut = 1;            // 0: characters in the line not drawn yet
     while (i < n) {
-        if (s.fg_job >= 0) { return i; }
+        if (s.fg_job >= 0) { return i; }        // only after Enter, which drew first
         let is i64 as c = cast(i64, p[i]);
-        if (c == 0x1B) {
-            i = i + 1;
-            if (i < n && p[i] == cast(u8, 0x5B)) {                       // CSI: up to its final byte
-                i = i + 1;
-                while (i < n && (p[i] < cast(u8, 0x40) || p[i] > cast(u8, 0x7E))) { i = i + 1; }
-            }
-        }
-        else if (c == 0x0A) { handle_key(t, ks.KEY_ENTER, 0x100); }
-        else if (c == 0x08) { handle_key(t, ks.KEY_BACKSPACE, 0x100); }
-        else if (c == 0x09) { handle_key(t, ks.KEY_TAB, 0x100); }
-        else if (c >= 32 && c < 127) { handle_key(t, c, 0x100); }
+        let is i64 as ch with mut = 0 - 1;       // a character for the line
+        let is i64 as used with mut = 1;
+        if (c >= 32 && c < 127) { ch = c; }
         else if (c >= 0x80) {
             // A character as UTF-8 goes in whole; a byte that is not part of
             // one is dropped, as a control byte is.
             let is [1]i32 as cp1;
-            let is i64 as used = utf8.decode1(p, n, i, cast(*i32, &cp1[0]));
-            if (used > 1) { handle_key(t, cast(i64, cp1[0]), 0x100); i = i + used - 1; }
+            let is i64 as u = utf8.decode1(p, n, i, cast(*i32, &cp1[0]));
+            if (u > 1) { ch = cast(i64, cp1[0]); used = u; }
         }
-        i = i + 1;
+        if (ch >= 0 && repl.searching(&s.rl) == 0) {
+            repl.line_push(&s.rl, ch);           // a refusal is said when drawn
+            drawn = 0;
+        } else {
+            if (drawn == 0) { _draw_line(t); drawn = 1; }
+            if (ch >= 0) { handle_key(t, ch, 0x100); }
+            else if (c == 0x1B) {
+                // ESC and the byte after it; a CSI up to and with its final byte.
+                used = 2;
+                if (i + 1 < n && p[i + 1] == cast(u8, 0x5B)) {
+                    while (i + used < n && (p[i + used] < cast(u8, 0x40) || p[i + used] > cast(u8, 0x7E))) { used = used + 1; }
+                    used = used + 1;
+                }
+            }
+            else if (c == 0x0A) { handle_key(t, ks.KEY_ENTER, 0x100); }
+            else if (c == 0x08) { handle_key(t, ks.KEY_BACKSPACE, 0x100); }
+            else if (c == 0x09) { handle_key(t, ks.KEY_TAB, 0x100); }
+        }
+        i = i + used;
     }
+    if (drawn == 0) { _draw_line(t); }
     return n;
+}
+
+// The line on screen after characters went into it unseen (feed_line), and
+// whatever it could not take said once.
+fn _draw_line(t as *term.Term) as void {
+    if (t.view_off != 0) { term.scroll_view(t, 0 - t.view_off); }
+    repl.redraw(&s.rl, t);
+    g.show(t);
+    note_refusal(t);
+    return;
 }
 
 // ---- pasting -----------------------------------------------------------------
@@ -406,7 +433,7 @@ fn close_window(t as *term.Term) as void {
         let is *jobs.Job as cj = jobs.get(jk);
         if (cj.status == jobs.JOB_RUN) {
             if ((cj.tty_catch & tty.EV_HUP) != 0 && cj.tty_fd >= 0) {
-                tty.send_event(cj.tty_fd, tty.EV_HUP);
+                tty.send_event(cj.tty_fd, tty.EV_HUP, jobs.tty_owe(jk));
                 waiting = 1;
             } else {
                 jobs.kill_job(jk);
@@ -572,7 +599,7 @@ fn handle_key_edit(t as *term.Term, keysym as i64, kb as i64) as void {
         if ((cp.key_mods(kb) & ks.MOD_CTRL) != 0 && (ck == 0x63 || ck == 0x5C)) {
             let is *jobs.Job as fj = jobs.get(s.fg_job);
             if (ck == 0x63 && (fj.tty_catch & tty.EV_INTR) != 0 && fj.tty_fd >= 0) {
-                tty.send_event(fj.tty_fd, tty.EV_INTR);
+                tty.send_event(fj.tty_fd, tty.EV_INTR, jobs.tty_owe(s.fg_job));
             } else {
                 if (ck == 0x63) { s.fg_interrupted = 1; }
                 jobs.kill_job(s.fg_job);
@@ -686,7 +713,7 @@ fn handle_msg(t as *term.Term, m as *i64) as void {
         while (wk < jobs.max_jobs()) {
             let is *jobs.Job as wj = jobs.get(wk);
             if (wj.status == jobs.JOB_RUN && wj.tty_fd >= 0 && (wj.tty_catch & tty.EV_WINCH) != 0) {
-                tty.send_event(wj.tty_fd, tty.EV_WINCH);
+                tty.send_event(wj.tty_fd, tty.EV_WINCH, jobs.tty_owe(wk));
             }
             wk = wk + 1;
         }
@@ -710,7 +737,7 @@ fn handle_msg(t as *term.Term, m as *i64) as void {
         // The WM's answer to a kill a job asked for (tag = its slot); the job
         // is waiting on its terminal channel for it.
         let is *jobs.Job as kj = jobs.get(m[3]);
-        if (kj.status != jobs.JOB_FREE && kj.tty_fd >= 0) { tty.kill_reply(kj.tty_fd, m[1], m[2]); }
+        if (kj.status != jobs.JOB_FREE && kj.tty_fd >= 0) { tty.kill_reply(kj.tty_fd, m[1], m[2], jobs.tty_owe(m[3])); }
     }
     return;
 }
@@ -721,7 +748,7 @@ fn handle_msg(t as *term.Term, m as *i64) as void {
 fn kill_for_job(slot as i64, pid as i64) as void {
     let is *jobs.Job as kj = jobs.get(slot);
     if (sys.kill(pid) == 0) {
-        tty.kill_reply(kj.tty_fd, pid, 0);
+        tty.kill_reply(kj.tty_fd, pid, 0, jobs.tty_owe(slot));
         return;
     }
     wmp.msg_send(s.WM_FD, wmp.MSG_KILL_REQ, pid, slot, 0);
@@ -858,6 +885,8 @@ fn main(argc as i64, argv as *u8) as i32 {
             if (jobs.get(jj).status != jobs.JOB_FREE && jobs.get(jj).tty_fd >= 0) {
                 pe[n*3+0] = jobs.get(jj).tty_fd;
                 pe[n*3+1] = sys.POLL_READABLE;
+                // Room for what it could not be sent yet (ttyproto.flush).
+                if (tty.owes(jobs.tty_owe(jj)) == 1) { pe[n*3+1] = sys.POLL_READABLE | sys.POLL_WRITABLE; }
                 pe[n*3+2] = 0;
                 tty_slot[ntp] = jj;
                 ntp = ntp + 1;
@@ -902,13 +931,15 @@ fn main(argc as i64, argv as *u8) as i32 {
         // A job asking how big the terminal is waits for the answer.
         pk = 0;
         while (pk < ntp) {
+            let is *jobs.Job as tj = jobs.get(tty_slot[pk]);
+            let is *i64 as tow = jobs.tty_owe(tty_slot[pk]);
             if ((pe[(te0 + pk)*3+2] & (sys.POLL_READABLE | sys.POLL_CLOSED)) != 0) {
-                let is *jobs.Job as tj = jobs.get(tty_slot[pk]);
                 let is i64 as kp with mut = 0;
-                let is i64 as ar = tty.answer(tj.tty_fd, &tj.tty_fill, jobs.tty_acc(tty_slot[pk]), t.cols, t.rows, &tj.tty_catch, &kp);
+                let is i64 as ar = tty.answer(tj.tty_fd, &tj.tty_fill, jobs.tty_acc(tty_slot[pk]), t.cols, t.rows, &tj.tty_catch, &kp, tow);
                 if (ar < 0) { sys.close(tj.tty_fd); tj.tty_fd = 0 - 1; }
                 else if (ar == 1) { kill_for_job(tty_slot[pk], kp); }
             }
+            if (tj.tty_fd >= 0 && tty.owes(tow) == 1) { tty.flush(tj.tty_fd, tow); }
             pk = pk + 1;
         }
         if (ev_e >= 0 && (pe[ev_e*3+2] & sys.POLL_READABLE) != 0) { jobs.poll_events(); }

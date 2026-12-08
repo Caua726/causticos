@@ -140,18 +140,67 @@ fn kill(pid as i64) as i64 {
     return 0 - 8;
 }
 
-// The terminal's side of a kill: the answer for `pid`.
-fn kill_reply(fd as i64, pid as i64, rc as i64) as i64 {
-    let is [4]i64 as m;
-    m[0] = MSG_TTY_KILL; m[1] = pid; m[2] = rc; m[3] = 0;
-    return _write_all(fd, cast(i64, &m[0]), MSG_BYTES);
+// The terminal's sends below never wait. A program that stops reading TTY_FD
+// would otherwise hold its terminal in a write once the channel filled, and
+// every key after it — Ctrl+\ included — waited behind that write (bugs.md
+// N142). What does not fit is OWED instead: kept in the job's owe record, and
+// sent by flush() as the program reads and the channel has room again, a whole
+// message at a time so the program never meets half of one. Nothing is
+// dropped: a program in size() that let events pile up still gets its answer
+// after them. The record, OWE_WORDS i64 zeroed when the job starts:
+//   [0] events owed (EV_* mask; one message carries them all)
+//   [1] 1 = a size answer is owed, of [2] cols and [3] rows when it was asked
+//   [4] 1 = a kill answer is owed, for [5] pid, [6] its result
+// While owes() is 1 the terminal polls the channel for POLL_WRITABLE as well,
+// and calls flush() each time round.
+let is i64 as OWE_WORDS with imut = 7;
+
+fn owes(owe as *i64) as i64 {
+    if (owe[0] != 0 || owe[1] != 0 || owe[4] != 0) { return 1; }
+    return 0;
 }
 
-// The terminal's side of an event: tell the program on fd.
-fn send_event(fd as i64, kind as i64) as i64 {
+// One message, if the channel has room for all of it. 0 sent; -1 not.
+fn _send_room(fd as i64, kind as i64, a as i64, b as i64, c as i64) as i64 {
+    let is [4]i64 as ci;                               // SYS_CHAN_INFO
+    if (syscall(54, fd, cast(i64, &ci[0])) != 0) { return 0 - 1; }
+    if (ci[3] != 0 || ci[2] < MSG_BYTES) { return 0 - 1; }
     let is [4]i64 as m;
-    m[0] = MSG_TTY_EVENT; m[1] = kind; m[2] = 0; m[3] = 0;
-    return _write_all(fd, cast(i64, &m[0]), MSG_BYTES);
+    m[0] = kind; m[1] = a; m[2] = b; m[3] = c;
+    if (_wr(fd, cast(i64, &m[0]), MSG_BYTES) != MSG_BYTES) { return 0 - 1; }
+    return 0;
+}
+
+// Send what is owed, as far as there is room, oldest kind first. 1 while
+// something is still owed, 0 once it all went.
+fn flush(fd as i64, owe as *i64) as i64 {
+    if (owe[0] != 0) {
+        if (_send_room(fd, MSG_TTY_EVENT, owe[0], 0, 0) != 0) { return 1; }
+        owe[0] = 0;
+    }
+    if (owe[1] != 0) {
+        if (_send_room(fd, MSG_TTY_SIZE, owe[2], owe[3], 0) != 0) { return 1; }
+        owe[1] = 0;
+    }
+    if (owe[4] != 0) {
+        if (_send_room(fd, MSG_TTY_KILL, owe[5], owe[6], 0) != 0) { return 1; }
+        owe[4] = 0;
+    }
+    return 0;
+}
+
+// The terminal's side of a kill: the answer for `pid`. kill() waits for one
+// answer at a time, so a newer one replaces an older one still owed.
+fn kill_reply(fd as i64, pid as i64, rc as i64, owe as *i64) as i64 {
+    owe[4] = 1; owe[5] = pid; owe[6] = rc;
+    return flush(fd, owe);
+}
+
+// The terminal's side of an event: tell the program on fd, now or as soon as
+// it reads.
+fn send_event(fd as i64, kind as i64, owe as *i64) as i64 {
+    owe[0] = owe[0] | kind;
+    return flush(fd, owe);
 }
 
 // is_tty — whether this process's output is a terminal.
@@ -164,10 +213,11 @@ fn is_tty() as i64 {
 
 // answer — the terminal's side: serve the requests waiting on fd, one job's
 // end of the channel. `fill`/`acc` hold a request split across reads; a
-// MSG_TTY_CATCH sets *caught. Returns -1 once the process has gone (its end
-// closed), 1 when it asked for a process to be ended — the pid is in
-// *kill_pid, and the terminal answers with kill_reply — and 0 otherwise.
-fn answer(fd as i64, fill as *i64, acc as *u8, cols as i64, rows as i64, caught as *i64, kill_pid as *i64) as i64 {
+// MSG_TTY_CATCH sets *caught; `owe` is the job's owe record. Returns -1 once
+// the process has gone (its end closed), 1 when it asked for a process to be
+// ended — the pid is in *kill_pid, and the terminal answers with kill_reply —
+// and 0 otherwise.
+fn answer(fd as i64, fill as *i64, acc as *u8, cols as i64, rows as i64, caught as *i64, kill_pid as *i64, owe as *i64) as i64 {
     let is i64 as have = *fill;
     let is i64 as r = _rd(fd, cast(i64, acc) + have, MSG_BYTES - have);
     if (r <= 0) { return 0 - 1; }
@@ -175,9 +225,8 @@ fn answer(fd as i64, fill as *i64, acc as *u8, cols as i64, rows as i64, caught 
     *fill = 0;
     let is *i64 as m = cast(*i64, cast(i64, acc));
     if (m[0] == MSG_TTY_SIZE) {
-        let is [4]i64 as rep;
-        rep[0] = MSG_TTY_SIZE; rep[1] = cols; rep[2] = rows; rep[3] = 0;
-        _write_all(fd, cast(i64, &rep[0]), MSG_BYTES);
+        owe[1] = 1; owe[2] = cols; owe[3] = rows;
+        flush(fd, owe);
     } else if (m[0] == MSG_TTY_CATCH) {
         *caught = m[1] & (EV_INTR | EV_HUP);
     } else if (m[0] == MSG_TTY_KILL) {

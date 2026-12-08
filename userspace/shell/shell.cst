@@ -470,16 +470,14 @@ fn finish_job(t as *term.Term, slot as i64) as void {
             if (sys.chan_info(jb.in_fd, &ci[0]) == 0) { unread = ci[0] - ci[2]; }
         }
         if (unread > ta_end) { unread = ta_end; }
-        // Then what it could no longer be sent at all: keys typed after it had
-        // stopped taking input, in the order they came.
-        let is i64 as late = ta_late;
-        if (unread + late > TA_CAP) { unread = TA_CAP - late; }
-        if (unread < 0) { unread = 0; }
+        if (unread > TA_CAP) { unread = TA_CAP; }
         let is i64 as k with mut = 0;
         while (k < unread) { ta_back[k] = ta_ring[(ta_end - unread + k) % TA_CAP]; k = k + 1; }
+        // Then what it could no longer be sent at all: keys typed after it had
+        // stopped taking input, in the order they came.
         let is i64 as lk with mut = 0;
-        while (lk < late) { ta_back[unread + lk] = ta_ring[(ta_end + lk) % TA_CAP]; lk = lk + 1; }
-        unread = unread + late;
+        while (lk < ta_late) { ta_back[unread + lk] = ta_late_buf[lk]; lk = lk + 1; }
+        unread = unread + ta_late;
         ta_late = 0;
         // This is where '$?' comes from. Without it the status a script or an
         // `if` reads is whatever a builtin last returned, not what the command
@@ -531,7 +529,7 @@ fn key_to_fg(sym as i64, mods as i64) as void {
     // ends it whatever it asked.
     if ((mods & ks.MOD_CTRL) != 0 && (ck == 0x63 || ck == 0x5C)) {
         if (ck == 0x63 && (jb.tty_catch & tty.EV_INTR) != 0 && jb.tty_fd >= 0) {
-            tty.send_event(jb.tty_fd, tty.EV_INTR);
+            tty.send_event(jb.tty_fd, tty.EV_INTR, jobs.tty_owe(fg_job));
         } else {
             if (ck == 0x63) { fg_interrupted = 1; }
             jobs.kill_job(fg_job);
@@ -555,43 +553,61 @@ fn key_to_fg(sym as i64, mods as i64) as void {
 // part it never read goes back to the prompt (finish_job) — the way a tty
 // keeps type-ahead. It used to die with the job.
 //
-// Keys the job can no longer be sent go on after them, as ta_late: a write
-// that fails or falls short means the job has stopped taking input (it ended,
-// and its end has not been collected yet), and from then on nothing more is
-// written, so the order stays the order they were typed in. Those used to be
-// lost — and with keys taken a batch at a time, a whole line typed just after a
-// short command ended went with them.
+// Keys the job can no longer be sent go on after them, in ta_late_buf: once
+// one finds no room (the job ended and its end has not been collected yet, or
+// it does not read its input), nothing more is written, so the order stays the
+// order they were typed in. Those used to be lost — and with keys taken a
+// batch at a time, a whole line typed just after a short command ended went
+// with them. They have a buffer of their own: kept in ta_ring after the
+// written ones, they overwrote the oldest of those, and what came back to the
+// prompt began in the middle of a key's bytes (bugs.md N142).
+//
+// A key's bytes, a mouse report, a size reply go whole or not at all, and only
+// when the channel has room for them right now: a write into a full one parks
+// the shell until the job reads, and a job that never reads its input held it
+// for good — every key after, Ctrl+C included, waited behind that write
+// (N142). Only the shell writes there, so the room it was told of can only
+// grow before the write.
 let is i64 as TA_CAP with imut = 8192;
 let is [8192]u8 as ta_ring with mut;
 let is i64 as ta_end with mut = 0;
 let is i64 as ta_late with mut = 0;
-let is [8192]u8 as ta_back with mut;
+let is [8192]u8 as ta_late_buf with mut;
+let is [16384]u8 as ta_back with mut;       // unread + late, carried past finish_job
 
 fn to_child(cin as i64, p as *u8, n as i64) as void {
+    if (n <= 0) { return; }
     let is i64 as w with mut = 0;
     if (ta_late == 0) {
-        w = syscall(11, cin, cast(i64, p), n);
-        if (w < 0) { w = 0; }
+        let is [4]i64 as ci;
+        if (sys.chan_info(cin, &ci[0]) == 0 && ci[3] == 0 && ci[2] >= n) {
+            w = syscall(11, cin, cast(i64, p), n);
+            if (w < 0) { w = 0; }
+        }
     }
     let is i64 as k with mut = 0;
     while (k < w) { ta_ring[(ta_end + k) % TA_CAP] = p[k]; k = k + 1; }
     ta_end = ta_end + w;
-    while (k < n && ta_late < TA_CAP) {
-        ta_ring[(ta_end + ta_late) % TA_CAP] = p[k];
-        ta_late = ta_late + 1;
-        k = k + 1;
+    if (w < n && ta_late + (n - w) <= TA_CAP) {
+        while (k < n) { ta_late_buf[ta_late] = p[k]; ta_late = ta_late + 1; k = k + 1; }
     }
     return;
 }
 
 // The n bytes of ta_back as if typed now; once a line starts a job, the rest
-// is that job's input. Escape sequences were for the program that is gone.
+// is that job's input — a stream, not keys, so it goes a byte at a time, as far
+// as the channel takes it, and the rest waits in order. Escape sequences were
+// for the program that is gone.
+// Characters go into the line a run at a time and the line is drawn once for
+// the run: drawing it after each one walks the whole line every time, and
+// 16 KiB typed ahead took a minute to come back (bugs.md N142).
 fn type_ahead(t as *term.Term, n as i64) as void {
     let is i64 as i with mut = 0;
+    let is i64 as drawn with mut = 1;            // 0: characters in the line not drawn yet
     while (i < n) {
-        if (fg_job >= 0) {
+        if (fg_job >= 0) {                       // only after Enter, which drew first
             let is i64 as cin = jobs.get(fg_job).in_fd;
-            if (cin >= 0) { to_child(cin, cast(*u8, &ta_back[i]), n - i); }
+            while (cin >= 0 && i < n) { to_child(cin, cast(*u8, &ta_back[i]), 1); i = i + 1; }
             return;
         }
         let is i64 as c = cast(i64, ta_back[i]);
@@ -601,17 +617,31 @@ fn type_ahead(t as *term.Term, n as i64) as void {
                 i = i + 1;
                 while (i < n && (ta_back[i] < cast(u8, 0x40) || ta_back[i] > cast(u8, 0x7E))) { i = i + 1; }
             }
-        } else if (c == 0x0A || c == 0x08 || c == 0x09 || (c >= 32 && c < 127)) {
+        } else if (c >= 32 && c < 127) {
+            repl.line_push(&rl, c);              // a refusal is said when drawn
+            drawn = 0;
+        } else if (c == 0x0A || c == 0x08 || c == 0x09) {
+            if (drawn == 0) { _draw_line(t); drawn = 1; }
             line_char(t, c);
         } else if (c >= 0x80) {
             // A character typed as UTF-8 goes back in whole; a byte that is
             // not part of one is dropped, as a control byte is.
             let is [1]i32 as cp1;
             let is i64 as used = utf8.decode1(cast(*u8, &ta_back[0]), n, i, cast(*i32, &cp1[0]));
-            if (used > 1) { line_char(t, cast(i64, cp1[0])); i = i + used - 1; }
+            if (used > 1) { repl.line_push(&rl, cast(i64, cp1[0])); drawn = 0; i = i + used - 1; }
         }
         i = i + 1;
     }
+    if (drawn == 0) { _draw_line(t); }
+    return;
+}
+
+// The line on screen after characters went into it unseen (type_ahead), and
+// whatever it could not take said once.
+fn _draw_line(t as *term.Term) as void {
+    repl.redraw(&rl, t);
+    show(t);
+    note_refusal(t);
     return;
 }
 
@@ -903,6 +933,8 @@ fn main() as i32 {
             if (tjb.status != jobs.JOB_FREE && tjb.tty_fd >= 0) {
                 pe[n*3+0] = tjb.tty_fd;
                 pe[n*3+1] = sys.POLL_READABLE;
+                // Room for what it could not be sent yet (ttyproto.flush).
+                if (tty.owes(jobs.tty_owe(jj)) == 1) { pe[n*3+1] = sys.POLL_READABLE | sys.POLL_WRITABLE; }
                 pe[n*3+2] = 0;
                 tty_slot[ntp] = jj;
                 ntp = ntp + 1;
@@ -968,17 +1000,19 @@ fn main() as i32 {
         // A job asking how big the terminal is waits for the answer.
         k = 0;
         while (k < ntp) {
+            let is *jobs.Job as tj = jobs.get(tty_slot[k]);
+            let is *i64 as tow = jobs.tty_owe(tty_slot[k]);
             if ((pe[(te0 + k)*3+2] & (sys.POLL_READABLE | sys.POLL_CLOSED)) != 0) {
-                let is *jobs.Job as tj = jobs.get(tty_slot[k]);
                 let is i64 as kp with mut = 0;
-                let is i64 as ar = tty.answer(tj.tty_fd, &tj.tty_fill, jobs.tty_acc(tty_slot[k]), t.cols, t.rows, &tj.tty_catch, &kp);
+                let is i64 as ar = tty.answer(tj.tty_fd, &tj.tty_fill, jobs.tty_acc(tty_slot[k]), t.cols, t.rows, &tj.tty_catch, &kp, tow);
                 // This shell is where the session starts: anything in it is
                 // its to end, for a task manager asking on the user's behalf.
-                if (ar == 1) { tty.kill_reply(tj.tty_fd, kp, sys.kill(kp)); }
+                if (ar == 1) { tty.kill_reply(tj.tty_fd, kp, sys.kill(kp), tow); }
                 if (ar < 0) {
                     sys.close(tj.tty_fd); tj.tty_fd = 0 - 1;
                 }
             }
+            if (tj.tty_fd >= 0 && tty.owes(tow) == 1) { tty.flush(tj.tty_fd, tow); }
             k = k + 1;
         }
 
