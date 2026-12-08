@@ -130,9 +130,10 @@ the manifest before you get that far.
 ## Validating
 
 `caustic-mk run verify` boots the shipped kernel on 1, 2 and 4 cpus through
-four gates — the live ISO with no disk, a scratch disk with the FAT32 write
+five gates — the live ISO with no disk, a scratch disk with the FAT32 write
 suite, the `smoke` command line, where every in-kernel smoke has to report
-PASS and none may say FAIL, and the live ISO again under UEFI firmware — and
+PASS and none may say FAIL, the live ISO again under UEFI firmware, and the
+`smoke` boot once more on a machine with no HPET — and
 reports which markers were missing when one fails. `--runs N` repeats each configuration to hunt an intermittent. It works entirely
 under `build/verify/`, so it is safe to run while a VM holds `build/disk.img`.
 

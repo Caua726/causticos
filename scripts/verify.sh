@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify.sh — exercise boot paths and the interactive shell.
 #
-# Four boot gates use the SAME kernel binary the ISO ships:
+# Five boot gates use the SAME kernel binary the ISO ships:
 #
 #   live     the ISO alone, no disk on the bus. Proves the root travels
 #            inside the image.
@@ -10,6 +10,9 @@
 #   smoke    the live ISO with `smoke`: kernel memory, IPC, drivers, VFS,
 #            and ring-3 test gauntlet.
 #   uefi     the live ISO through OVMF, with firmware memory reclaimed.
+#   nohpet   the smoke boot on a machine with no HPET: the clock is then the
+#            ACPI PM timer, and the audio smoke's rate check is what fails
+#            when that clock runs at the wrong speed.
 #
 # Every run also boots the shell on a scratch FAT32 root, types `ps`, a
 # pipeline, and Ctrl+C through QEMU's keyboard, then checks the command output.
@@ -45,7 +48,7 @@ source "$(dirname "$0")/portable.sh"
 SMPS="1,2,4"
 RUNS=1
 TOUT=25
-GATES="live persist smoke uefi"
+GATES="live persist smoke uefi nohpet"
 INTERACTION_ONLY=0
 KEEP=0
 USE_ACCEL=0
@@ -63,6 +66,7 @@ usage: caustic-mk run verify -- [options]
   --persist-only   only the persist gate (AHCI + FAT32 writes)
   --smoke-only     only the smoke gate (the in-kernel test gauntlet)
   --uefi-only      only the uefi gate (the live ISO through OVMF, at 128M)
+  --nohpet-only    only the nohpet gate (the smoke boot with no HPET)
   --interaction-only only the real shell interaction gate (ps, pipes, Ctrl+C)
   --keep-logs      leave the serial logs in build/verify/ for inspection
   --kvm            use the host accelerator (default: TCG, so the sweep is
@@ -79,6 +83,7 @@ while [ $# -gt 0 ]; do
         --persist-only) GATES="persist"; shift ;;
         --smoke-only) GATES="smoke"; shift ;;
         --uefi-only) GATES="uefi"; shift ;;
+        --nohpet-only) GATES="nohpet"; shift ;;
         --interaction-only) GATES=""; INTERACTION_ONLY=1; shift ;;
         --keep-logs) KEEP=1; shift ;;
         --kvm) USE_ACCEL=1; shift ;;
@@ -145,6 +150,9 @@ SMOKE_FAIL_PATTERN="$FAIL_PATTERN|FAIL"
 # hands over the firmware's boot-services memory — some 45 MB the kernel must
 # take back. 128M is the memory UEFI needs (scripts/qemu-args.sh says why).
 UEFI_MARKERS=("${LIVE_MARKERS[@]}")
+# The smoke boot again with no HPET: every smoke has to pass on the clock that
+# replaces it, and the kernel has to say which clock that is.
+NOHPET_MARKERS=("${SMOKE_MARKERS[@]}" 'timer: no HPET; the clock is the ACPI PM timer')
 
 # Hand-counted string lengths first. One counted long sends the literal's NUL
 # and whatever follows it in rodata to the console — the NUL bytes this log
@@ -173,7 +181,7 @@ esac
 case " $GATES " in *" live "*|*" uefi "*)
     bash scripts/mkiso.sh --profile desktop --compress --out "$WORK/live.iso" >/dev/null ;;
 esac
-case " $GATES " in *" smoke "*)
+case " $GATES " in *" smoke "*|*" nohpet "*)
     bash scripts/mkiso.sh --profile desktop --cmdline smoke --out "$WORK/smoke.iso" >/dev/null ;;
 esac
 case " $GATES " in *" persist "*)
@@ -209,8 +217,9 @@ run_one() {   # run_one <gate> <smp> <index>
         cp "$WORK/pristine.img" "$disk"
     fi
     local iso="$WORK/$gate.iso"
-    local firmware=bios mem=""
+    local firmware=bios mem="" hpet=on
     if [ "$gate" = uefi ]; then iso="$WORK/live.iso"; firmware=uefi; mem=128M; fi
+    if [ "$gate" = nohpet ]; then iso="$WORK/smoke.iso"; hpet=off; fi
 
     # A port per run. The machine forwards a host port to the guest's httpd, and
     # twenty boots at once all asked for 18080 — nineteen of them died at startup
@@ -221,7 +230,7 @@ run_one() {   # run_one <gate> <smp> <index>
     local args
     mapfile -t args < <(
         QEMU_ISO="$iso" QEMU_DISK="$disk" QEMU_SMP="$smp" QEMU_ACCEL="$ACCEL_NAME" \
-        QEMU_HTTPD_PORT="$port" QEMU_FIRMWARE="$firmware" QEMU_MEM="$mem" \
+        QEMU_HTTPD_PORT="$port" QEMU_FIRMWARE="$firmware" QEMU_MEM="$mem" QEMU_HPET="$hpet" \
         bash -c 'source scripts/qemu-args.sh; printf "%s\n" "${QEMU_ARGS[@]}"'
     )
     args+=(-serial stdio -display none)
@@ -231,7 +240,7 @@ run_one() {   # run_one <gate> <smp> <index>
     local deadline=$((SECONDS + TOUT))
     local -n markers="${gate^^}_MARKERS"
     local fail_pattern="$FAIL_PATTERN"
-    [ "$gate" = smoke ] && fail_pattern="$SMOKE_FAIL_PATTERN"
+    case "$gate" in smoke|nohpet) fail_pattern="$SMOKE_FAIL_PATTERN" ;; esac
 
     # Wait for ALL markers, not for one of them. Waiting on a single "last"
     # marker means depending on the order the kernel happens to print in, and

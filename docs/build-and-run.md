@@ -174,7 +174,7 @@ possible moment. The one deliberate difference: `qemu-args.sh`'s `hostfwd` for
 
 ### `verify`
 
-Four gates, all against the same kernel binary the ISO ships.
+Five gates, all against the same kernel binary the ISO ships.
 
 | Gate | What it boots | What it proves |
 |---|---|---|
@@ -182,6 +182,7 @@ Four gates, all against the same kernel binary the ISO ships.
 | `persist` | a scratch disk, `--no-live` ISO, `selftest` command line | the AHCI driver and the FAT32 write path work |
 | `smoke` | the ISO with the `smoke` command line | the in-kernel gauntlet: memory, devices, the VFS, ring 3 |
 | `uefi` | the live ISO through OVMF, at 128M | the UEFI loader path, and the firmware's memory taken back |
+| `nohpet` | the `smoke` boot on a machine with no HPET (`QEMU_HPET=off`) | the clock that replaces the HPET (the ACPI PM timer) runs at the real rate: the audio smoke measures it |
 
 Every gate also requires the kernel to have taken the bootloader's memory back,
 which it does only once every cpu has left the stack it booted on. The `uefi`
@@ -189,7 +190,7 @@ gate needs UEFI firmware on the host; without it the gate is skipped, and the
 sweep says so.
 
 ```sh
-caustic-mk run verify                              # 1,2,4 cpus x 1 boot x 4 gates
+caustic-mk run verify                              # 1,2,4 cpus x 1 boot x 5 gates
 caustic-mk run verify -- --smp 2 --runs 5          # hunting an intermittent
 caustic-mk run verify -- --live-only --keep-logs
 caustic-mk run verify -- --uefi-only

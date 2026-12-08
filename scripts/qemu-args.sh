@@ -22,6 +22,7 @@
 #   QEMU_PCAP   file to dump net0 traffic to, "" off (default "")
 #   QEMU_WAV    file to record guest audio into, "" off (default "")
 #   QEMU_FIRMWARE  bios|uefi                         (default bios)
+#   QEMU_HPET   on|off: "off" takes the HPET away    (default on)
 #
 # The disk defaults to NONE because the ISO carries its own root now. Attaching
 # one is something a test asks for when the disk is what it is testing.
@@ -73,6 +74,11 @@ QEMU_WAV="${QEMU_WAV:-}"
 # records from — the one QEMU input a script can feed with known samples.
 QEMU_SND_SOURCE="${QEMU_SND_SOURCE:-}"
 QEMU_FIRMWARE="${QEMU_FIRMWARE:-bios}"
+# A machine with no HPET is a different clock for the kernel (the ACPI PM
+# timer, kernel/time/pmtimer.cst); verify's nohpet gate boots one.
+QEMU_HPET="${QEMU_HPET:-on}"
+QEMU_MACHINE=q35
+if [ "$QEMU_HPET" = off ]; then QEMU_MACHINE=q35,hpet=off; fi
 
 # The audio backend, decided before the device line that references it and
 # spliced into QEMU_ARGS itself rather than into a second array — a second
@@ -115,7 +121,7 @@ fi
 QEMU_ARGS=(
     -cdrom "$QEMU_ISO"
     -m "$QEMU_MEM"
-    -machine q35
+    -machine "$QEMU_MACHINE"
 
     # NIC 0 — Intel 82540EM. Real silicon QEMU emulates faithfully, so the
     # same driver runs on metal.
