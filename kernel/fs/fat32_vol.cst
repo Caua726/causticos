@@ -9,13 +9,17 @@
 // cluster that is a power of two in [1, 128], num_fats in {1, 2}, and
 // require the "FAT32   " fs_type string + 0x55AA signature.
 //
-// No heap dependency: a single static Fat32Volume slot is the V1 mount
-// table. Adding more mounts means promoting to a linked list.
+// Every mount has its own Fat32Volume, allocated in mount() and kept for as long
+// as the machine runs (there is no unmount): the geometry, the allocation state,
+// the DMA buffers, the FAT sector cache and the chain generation. Nothing that
+// outlives one operation stays in a module global, so two volumes share nothing
+// but fs_lock, which is what serialises every operation here and is global.
 
 use "storage.cst" as storage;
 use "serial.cst"  as serial;
 use "util.cst"    as util;
 use "pmm.cst"     as pmm;
+use "heap.cst"    as heap;
 use "vfs.cst"     as vfs;
 use "abi.cst"     as abi;
 
@@ -70,24 +74,38 @@ struct Fat32Volume {
     // BPB_EXT_FLAGS: which FAT is read, and whether writes go to every copy.
     fat_active_lba     as i64;   // first sector of the FAT that is read
     fat_mirror         as i64;   // 1 = every FAT copy is written (the usual case)
+
+    // Scratch buffers for sector reads. AHCI requires DMA-safe memory in the
+    // HHDM region (not kernel .bss), so these are pages from pmm. One 4KB page
+    // fits a max-size sector (4096B). Two dedicated pages: one for FAT sector
+    // reads, one for the data cluster currently being consumed. Separating them
+    // means FAT lookups during a file read don't clobber the payload buffer.
+    scratch_virt       as i64;
+    clus_scratch_virt  as i64;
+
+    // The one-sector FAT cache (see below). A sector index means nothing
+    // without the volume it was read from, so the cache is the volume's.
+    fat_cache_virt     as i64;
+    fat_cache_sec      as i64;   // sector index within a FAT; -1 = empty
+    fat_cache_dirty    as i64;   // changed since it was last written out
+    fat_batch          as i64;   // open fat_batch_begin()s on this volume
+
+    chain_gen          as i64;   // bumped per freed cluster; see "Chain cursors"
+    fsinfo_dirty       as i64;   // allocation changed since FSInfo was written
     is_mounted         as i32;   // 1 if valid, 0 otherwise
 }
 
-// Single static mount slot (V1).
-let is Fat32Volume as vol;
+// The volume "/" is on: what SYS_STATFS, which takes no path, describes. Set by
+// mount_thread alone, so it never follows the last device mounted.
+let is *Fat32Volume as root_vol with mut;
 
-// Scratch buffer for sector reads. AHCI requires DMA-safe memory in the
-// HHDM region (not kernel .bss), so we lazily allocate a page via pmm
-// on first use. One 4KB page fits a max-size sector (4096B).
-// Two dedicated scratch pages: one for FAT sector reads, one for the
-// data cluster currently being consumed. Separating them means FAT
-// lookups during a file read don't clobber the payload buffer.
-let is i64 as scratch_virt     with mut = 0;
-let is i64 as clus_scratch_virt with mut = 0;
+// How many volumes are mounted, for dma_cache_bytes. Only mount_thread changes
+// it, and the memory breakdown that reads it only wants a current figure.
+let is i64 as volumes_mounted with mut = 0;
 
-// Single-sector FAT cache. fat_read hit the disk on EVERY chain step, so a
-// 1000-cluster file walk was 1000 disk reads — and chain walks re-run per
-// write flush. One FAT sector holds 128 entries (= 128 consecutive clusters),
+// The FAT cache (Fat32Volume.fat_cache_*), one sector per volume. fat_read hit
+// the disk on EVERY chain step, so a 1000-cluster file walk was 1000 disk reads
+// — and chain walks re-run per write flush. One FAT sector holds 128 entries (= 128 consecutive clusters),
 // so caching it serves a sequential walk almost entirely from RAM (~128x fewer
 // FAT reads).
 //
@@ -98,10 +116,6 @@ let is i64 as clus_scratch_virt with mut = 0;
 // Inside a batch (fat_batch_begin/end) a changed sector is written out once,
 // when the cache moves to another sector or the batch ends, instead of once
 // per entry. See fat_batch_begin for when that is safe.
-let is i64 as fat_cache_virt  with mut = 0;
-let is i64 as fat_cache_sec   with mut = 0 - 1;   // sector index within a FAT; -1 = empty
-let is i64 as fat_cache_dirty with mut = 0;       // changed since it was last written out
-let is i64 as fat_batch       with mut = 0;       // open fat_batch_begin()s
 
 fn alloc_dma_page() as i64 {
     let is i32 as pfn = pmm.alloc_pages(
@@ -113,35 +127,36 @@ fn alloc_dma_page() as i64 {
     return pmm.pfn_to_phys(pfn) + pmm.hhdm;
 }
 
-// Bytes of resident FAT32 driver scratch/cache RAM: the FAT-sector read buffer,
-// the data-cluster buffer, and the single-sector FAT cache — three 4 KiB DMA
-// pages, allocated lazily and held for the life of the mount. (Per-op transient
-// DMA pages in mount/readdir are freed before return and don't count.) Reported
-// in the kernel breakdown so the FAT cache's footprint is named, not hidden.
+// Bytes of resident FAT32 driver scratch/cache RAM: for each mounted volume, the
+// FAT-sector read buffer, the data-cluster buffer and the single-sector FAT
+// cache — three 4 KiB DMA pages, allocated by mount and held for the life of the
+// mount. Reported in the kernel breakdown so the FAT cache's footprint is named,
+// not hidden.
 fn dma_cache_bytes() as i64 {
-    let is i64 as n with mut = 0;
-    if (scratch_virt != 0)      { n = n + 1; }
-    if (clus_scratch_virt != 0) { n = n + 1; }
-    if (fat_cache_virt != 0)    { n = n + 1; }
-    return n * pmm.PAGE_SIZE;
+    return volumes_mounted * 3 * pmm.PAGE_SIZE;
 }
 
-fn ensure_scratch() as i32 {
-    if (scratch_virt == 0) {
-        scratch_virt = alloc_dma_page();
-        if (scratch_virt == 0) { return cast(i32, 0 - 1); }
+fn ensure_scratch(v as *Fat32Volume) as i32 {
+    if (v.scratch_virt == 0) {
+        v.scratch_virt = alloc_dma_page();
+        if (v.scratch_virt == 0) { return cast(i32, 0 - 1); }
     }
-    if (clus_scratch_virt == 0) {
-        clus_scratch_virt = alloc_dma_page();
-        if (clus_scratch_virt == 0) { return cast(i32, 0 - 1); }
+    if (v.clus_scratch_virt == 0) {
+        v.clus_scratch_virt = alloc_dma_page();
+        if (v.clus_scratch_virt == 0) { return cast(i32, 0 - 1); }
     }
-    if (fat_cache_virt == 0) {
-        fat_cache_virt = alloc_dma_page();
-        if (fat_cache_virt == 0) { return cast(i32, 0 - 1); }
-        fat_cache_sec = 0 - 1;
-        fat_cache_dirty = 0;
+    if (v.fat_cache_virt == 0) {
+        v.fat_cache_virt = alloc_dma_page();
+        if (v.fat_cache_virt == 0) { return cast(i32, 0 - 1); }
+        v.fat_cache_sec = 0 - 1;
+        v.fat_cache_dirty = 0;
     }
     return 0;
+}
+
+fn free_dma_page(virt as i64) as void {
+    if (virt == 0) { return; }
+    pmm.free_pages(pmm.phys_to_pfn(virt - pmm.hhdm), cast(i32, 0));
 }
 
 // ============================================================
@@ -178,7 +193,9 @@ fn is_valid_spc(n as i64) as i32 {
 
 // ============================================================
 // mount — read BPB, validate, derive layout, publish volume.
-// Returns null on any validation failure; logs the reason.
+// Returns null on any validation failure; logs the reason. A volume that does
+// not mount leaves nothing behind: mount= can name a disk that is not FAT32, and
+// the boot goes on without it.
 // ============================================================
 
 fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
@@ -186,6 +203,27 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.println("fat32: mount null dev", 21);
         return cast(*Fat32Volume, 0);
     }
+    let is i64 as mem = heap.kmalloc(sizeof(Fat32Volume), cast(i32, pmm.ALLOC_ZERO));
+    if (mem == 0) {
+        serial.println("fat32: volume alloc failed", 26);
+        return cast(*Fat32Volume, 0);
+    }
+    let is *Fat32Volume as v = cast(*Fat32Volume, mem);
+    v.chain_gen = 1;
+    v.fat_cache_sec = 0 - 1;
+    if (mount_read(v, dev) == 0) {
+        free_dma_page(v.scratch_virt);
+        free_dma_page(v.clus_scratch_virt);
+        free_dma_page(v.fat_cache_virt);
+        heap.kfree(mem);
+        return cast(*Fat32Volume, 0);
+    }
+    volumes_mounted = volumes_mounted + 1;
+    return v;
+}
+
+// Fills v from what the device says: 1, or 0 with the reason logged.
+fn mount_read(v as *Fat32Volume, dev as *storage.StorageDevice) as i64 {
 
     // Read sector 0. dev.sector_size may be >512, so we read one sector
     // into the 4KB scratch (always big enough).
@@ -194,20 +232,20 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.print("fat32: bad dev sector_size=", 27);
         util.print_num(ss);
         serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
-    if (ensure_scratch() != 0) {
+    if (ensure_scratch(v) != 0) {
         serial.println("fat32: scratch alloc failed", 27);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
-    let is *u8 as buf = cast(*u8, scratch_virt);
+    let is *u8 as buf = cast(*u8, v.scratch_virt);
     let is i32 as rc = storage.read_lba(dev, 0, 1, buf);
     if (rc != 0) {
         serial.print("fat32: read sector 0 failed rc=", 31);
         util.print_num(cast(i64, rc));
         serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // Signature check first — cheapest rejection.
@@ -216,7 +254,7 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.print("fat32: bad signature 0x", 23);
         util.print_hex(sig);
         serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // fs_type string must match "FAT32   " (8 bytes).
@@ -227,7 +265,7 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
     let is i64 as fs4 = cast(i64, buf[BPB_FS_TYPE + 4]);
     if (fs0 != 70 || fs1 != 65 || fs2 != 84 || fs3 != 51 || fs4 != 50) {
         serial.println("fat32: fs_type not FAT32", 24);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // Pull raw BPB fields.
@@ -248,7 +286,7 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
     if (is_valid_sector_size(bps) == 0) {
         serial.print("fat32: bad bytes_per_sector=", 28);
         util.print_num(bps); serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     if (bps != ss) {
         // BPB must agree with the physical device sector size.
@@ -257,33 +295,33 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.print(" != dev ss=", 11);
         util.print_num(ss);
         serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     if (is_valid_spc(spc) == 0) {
         serial.print("fat32: bad sectors_per_clus=", 28);
         util.print_num(spc); serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     if (rsvd < 1) {
         serial.println("fat32: reserved_sectors<1", 25);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     if (nfats < 1 || nfats > 2) {
         serial.print("fat32: bad num_fats=", 20);
         util.print_num(nfats); serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     // FAT32 requires these to be zero.
-    if (re16 != 0) { serial.println("fat32: root_ent_cnt!=0", 22); return cast(*Fat32Volume, 0); }
-    if (ts16 != 0) { serial.println("fat32: tot_sec_16!=0",   20); return cast(*Fat32Volume, 0); }
-    if (fs16 != 0) { serial.println("fat32: fat_sz_16!=0",    19); return cast(*Fat32Volume, 0); }
-    if (fsver != 0) { serial.println("fat32: fs_ver!=0",      16); return cast(*Fat32Volume, 0); }
-    if (fs32 < 1) { serial.println("fat32: fat_sz_32<1",      18); return cast(*Fat32Volume, 0); }
-    if (ts32 < 1) { serial.println("fat32: tot_sec_32<1",     19); return cast(*Fat32Volume, 0); }
+    if (re16 != 0) { serial.println("fat32: root_ent_cnt!=0", 22); return 0; }
+    if (ts16 != 0) { serial.println("fat32: tot_sec_16!=0",   20); return 0; }
+    if (fs16 != 0) { serial.println("fat32: fat_sz_16!=0",    19); return 0; }
+    if (fsver != 0) { serial.println("fat32: fs_ver!=0",      16); return 0; }
+    if (fs32 < 1) { serial.println("fat32: fat_sz_32<1",      18); return 0; }
+    if (ts32 < 1) { serial.println("fat32: tot_sec_32<1",     19); return 0; }
     if (rclus < 2) {
         serial.print("fat32: root_clus<2 =", 20);
         util.print_num(rclus); serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // Derived layout.
@@ -291,7 +329,7 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
     let is i64 as data_lba  = rsvd + nfats * fs32;
     if (data_lba >= ts32) {
         serial.println("fat32: data_lba past end", 24);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     let is i64 as data_secs = ts32 - data_lba;
     let is i64 as ccount    = data_secs / spc;
@@ -300,11 +338,11 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.print("fat32: cluster_count=", 21);
         util.print_num(ccount);
         serial.println(" < 65525 (not FAT32)", 20);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
     if (rclus >= ccount + 2) {
         serial.println("fat32: root_clus out of range", 29);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // Cross-check device has enough sectors for the volume.
@@ -315,7 +353,7 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
         serial.print(" > dev=", 7);
         util.print_num(devsecs);
         serial.println("", 0);
-        return cast(*Fat32Volume, 0);
+        return 0;
     }
 
     // BPB_EXT_FLAGS bit 7 set: the FATs are not mirrored, and only the one in
@@ -330,46 +368,44 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
             serial.print("fat32: active FAT ", 18);
             util.print_num(active_fat);
             serial.println(" out of range", 13);
-            return cast(*Fat32Volume, 0);
+            return 0;
         }
     }
 
     // Commit to volume struct.
-    vol.dev                = dev;
-    vol.bytes_per_sector   = bps;
-    vol.sectors_per_clus   = spc;
-    vol.reserved_sectors   = rsvd;
-    vol.num_fats           = nfats;
-    vol.fat_size_sectors   = fs32;
-    vol.total_sectors      = ts32;
-    vol.root_cluster       = rclus;
-    vol.fs_info_sector     = fsi;
-    vol.volume_id          = read_u32(buf, BPB_VOL_ID);
-    vol.cluster_size_bytes = bps * spc;
-    vol.fat_start_lba      = fat_lba;
-    vol.data_start_lba     = data_lba;
-    vol.cluster_count      = ccount;
-    vol.fat_active_lba     = fat_lba + active_fat * fs32;
-    vol.fat_mirror         = mirror;
-    fat_cache_sec = 0 - 1;      // whatever it held belongs to no mounted volume
-    fat_cache_dirty = 0;
+    v.dev                = dev;
+    v.bytes_per_sector   = bps;
+    v.sectors_per_clus   = spc;
+    v.reserved_sectors   = rsvd;
+    v.num_fats           = nfats;
+    v.fat_size_sectors   = fs32;
+    v.total_sectors      = ts32;
+    v.root_cluster       = rclus;
+    v.fs_info_sector     = fsi;
+    v.volume_id          = read_u32(buf, BPB_VOL_ID);
+    v.cluster_size_bytes = bps * spc;
+    v.fat_start_lba      = fat_lba;
+    v.data_start_lba     = data_lba;
+    v.cluster_count      = ccount;
+    v.fat_active_lba     = fat_lba + active_fat * fs32;
+    v.fat_mirror         = mirror;
 
     // Copy volume label (11 bytes, space-padded in BPB).
     let is i64 as i with mut = 0;
     while (i < 11) {
-        vol.volume_label[i] = buf[BPB_VOL_LAB + i];
+        v.volume_label[i] = buf[BPB_VOL_LAB + i];
         i = i + 1;
     }
-    vol.volume_label[11] = cast(u8, 0);
-    vol.alloc_next = 3;
-    vol.free_clusters = count_free(&vol);     // -1 if the FAT could not be read
-    vol.is_mounted = 1;
+    v.volume_label[11] = cast(u8, 0);
+    v.alloc_next = 3;
+    v.free_clusters = count_free(v);     // -1 if the FAT could not be read
+    v.is_mounted = 1;
 
     // Log concise summary.
     serial.print("fat32: mounted ", 15);
     let is i64 as j with mut = 0;
     while (j < 11) {
-        let is u8 as c = vol.volume_label[j];
+        let is u8 as c = v.volume_label[j];
         if (c == cast(u8, 0)) { j = 11; }
         else { serial.putc(cast(i64, c)); j = j + 1; }
     }
@@ -381,17 +417,17 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
     serial.print(" root=", 6);  util.print_num(rclus);
     serial.println("", 0);
 
-    return &vol;
+    return 1;
 }
 
 // ============================================================
 // Accessors / helpers for later phases.
 // ============================================================
 
-fn head() as *Fat32Volume {
-    if (vol.is_mounted == 0) { return cast(*Fat32Volume, 0); }
-    return &vol;
-}
+fn set_root_volume(v as *Fat32Volume) as void { root_vol = v; }
+
+// The volume at "/", or null before one is published.
+fn root_volume() as *Fat32Volume { return root_vol; }
 
 // Convert a cluster number (>=2) to its absolute LBA on the device.
 // Returns -1 if cluster is out of range.
@@ -418,40 +454,40 @@ fn fat_read(v as *Fat32Volume, cluster as i64) as i64 {
     if (cluster >= v.cluster_count + 2) { return 0 - 1; }
     let is i64 as byte_off = cluster * 4;
     if (fat_cache_load(v, byte_off / v.bytes_per_sector) != 0) { return 0 - 1; }
-    return read_u32(cast(*u8, fat_cache_virt), byte_off % v.bytes_per_sector) & 0x0FFFFFFF;
+    return read_u32(cast(*u8, v.fat_cache_virt), byte_off % v.bytes_per_sector) & 0x0FFFFFFF;
 }
 
 // Bring FAT sector `sec` (an index within the FAT) into the cache, writing
 // the sector it holds out first if that one has changed. 0, or -1 on I/O.
 fn fat_cache_load(v as *Fat32Volume, sec as i64) as i32 {
-    if (sec == fat_cache_sec) { return 0; }
+    if (sec == v.fat_cache_sec) { return 0; }
     if (fat_cache_writeback(v) != 0) { return cast(i32, 0 - 1); }
-    if (storage.read_lba(v.dev, v.fat_active_lba + sec, 1, cast(*u8, fat_cache_virt)) != 0) {
-        fat_cache_sec = 0 - 1;
+    if (storage.read_lba(v.dev, v.fat_active_lba + sec, 1, cast(*u8, v.fat_cache_virt)) != 0) {
+        v.fat_cache_sec = 0 - 1;
         return cast(i32, 0 - 1);
     }
-    fat_cache_sec = sec;
+    v.fat_cache_sec = sec;
     return 0;
 }
 
 // The cached sector to the FAT — to every copy when they are mirrored. It
 // stays dirty if a write fails, so a later write-out tries again.
 fn fat_cache_writeback(v as *Fat32Volume) as i32 {
-    if (fat_cache_dirty == 0) { return 0; }
-    let is *u8 as buf = cast(*u8, fat_cache_virt);
+    if (v.fat_cache_dirty == 0) { return 0; }
+    let is *u8 as buf = cast(*u8, v.fat_cache_virt);
     if (v.fat_mirror == 0) {
-        if (storage.write_lba(v.dev, v.fat_active_lba + fat_cache_sec, 1, buf) != 0) {
+        if (storage.write_lba(v.dev, v.fat_active_lba + v.fat_cache_sec, 1, buf) != 0) {
             return cast(i32, 0 - 1);
         }
     } else {
         let is i64 as fi with mut = 0;
         while (fi < v.num_fats) {
-            let is i64 as lba = v.fat_start_lba + fi * v.fat_size_sectors + fat_cache_sec;
+            let is i64 as lba = v.fat_start_lba + fi * v.fat_size_sectors + v.fat_cache_sec;
             if (storage.write_lba(v.dev, lba, 1, buf) != 0) { return cast(i32, 0 - 1); }
             fi = fi + 1;
         }
     }
-    fat_cache_dirty = 0;
+    v.fat_cache_dirty = 0;
     return 0;
 }
 
@@ -462,15 +498,15 @@ fn fat_cache_writeback(v as *Fat32Volume) as i32 {
 // file_write_at, file_truncate, chain_free change chains, and their callers
 // update the directory entry after they return. Batches nest. Caller holds
 // fs_lock, as for everything here.
-fn fat_batch_begin() as void {
-    fat_batch = fat_batch + 1;
+fn fat_batch_begin(v as *Fat32Volume) as void {
+    v.fat_batch = v.fat_batch + 1;
 }
 
 // 0, or -1 if the write-out failed.
 fn fat_batch_end(v as *Fat32Volume) as i32 {
-    fat_batch = fat_batch - 1;
-    if (fat_batch > 0) { return 0; }
-    fat_batch = 0;
+    v.fat_batch = v.fat_batch - 1;
+    if (v.fat_batch > 0) { return 0; }
+    v.fat_batch = 0;
     return fat_cache_writeback(v);
 }
 
@@ -501,7 +537,7 @@ fn fat_write(v as *Fat32Volume, cluster as i64, value as i64) as i32 {
 
     let is i64 as byte_off = cluster * 4;
     if (fat_cache_load(v, byte_off / v.bytes_per_sector) != 0) { return cast(i32, 0 - 2); }
-    let is *u8 as buf = cast(*u8, fat_cache_virt);
+    let is *u8 as buf = cast(*u8, v.fat_cache_virt);
     let is i64 as b_in_sec = byte_off % v.bytes_per_sector;
     let is i64 as old = read_u32(buf, b_in_sec);
     let is i64 as new_val = (old & 0xF0000000) | (value & 0x0FFFFFFF);
@@ -509,8 +545,8 @@ fn fat_write(v as *Fat32Volume, cluster as i64, value as i64) as i32 {
     buf[b_in_sec + 1] = cast(u8, (new_val >> 8) & 0xFF);
     buf[b_in_sec + 2] = cast(u8, (new_val >> 16) & 0xFF);
     buf[b_in_sec + 3] = cast(u8, (new_val >> 24) & 0xFF);
-    fat_cache_dirty = 1;
-    if (fat_batch == 0) {
+    v.fat_cache_dirty = 1;
+    if (v.fat_batch == 0) {
         if (fat_cache_writeback(v) != 0) { return cast(i32, 0 - 3); }
     }
     return 0;
@@ -539,7 +575,7 @@ fn cluster_alloc(v as *Fat32Volume) as i64 {
             if (fat_write(v, c, 0x0FFFFFFF) != 0) { return cast(i64, vfs.VFS_EIO); }
             v.alloc_next = c + 1;
             if (v.free_clusters > 0) { v.free_clusters = v.free_clusters - 1; }
-            fsinfo_dirty = 1;
+            v.fsinfo_dirty = 1;
             return c;
         }
         if (entry < 0) { return cast(i64, vfs.VFS_EIO); }
@@ -557,8 +593,8 @@ fn cluster_free(v as *Fat32Volume, cluster as i64) as i32 {
     let is i32 as rc = fat_write(v, cluster, 0);
     if (rc == 0) {
         if (v.free_clusters >= 0) { v.free_clusters = v.free_clusters + 1; }
-        chain_gen = chain_gen + 1;
-        fsinfo_dirty = 1;
+        v.chain_gen = v.chain_gen + 1;
+        v.fsinfo_dirty = 1;
     }
     return rc;
 }
@@ -568,8 +604,8 @@ fn cluster_free(v as *Fat32Volume, cluster as i64) as i32 {
 // statfs reports and FSInfo records is always known: 66 reads for a 34 MB
 // volume, about two thousand for a FAT of 8 MB. -1 on a read error.
 fn count_free(v as *Fat32Volume) as i64 {
-    if (ensure_scratch() != 0) { return 0 - 1; }
-    let is *u8 as buf = cast(*u8, scratch_virt);
+    if (ensure_scratch(v) != 0) { return 0 - 1; }
+    let is *u8 as buf = cast(*u8, v.scratch_virt);
     let is i64 as per with mut = pmm.PAGE_SIZE / v.bytes_per_sector;   // sectors per read
     if (per < 1) { per = 1; }
     let is i64 as epb = v.bytes_per_sector / 4;                          // entries per sector
@@ -604,24 +640,25 @@ fn count_free(v as *Fat32Volume) as i64 {
 // only this module reads or writes them:
 //   [0] a cluster index in the file    [1] that index's cluster
 //   [2] the first cluster of the chain they belong to
-//   [3] chain_gen when they were taken
+//   [3] the volume's chain_gen when they were taken
 // A cursor for another chain, or older than the last freed cluster, is
-// ignored: the walk starts from the head as before.
-let is i64 as chain_gen with mut = 1;
+// ignored: the walk starts from the head as before. An open file stays on one
+// volume, so a cursor never reaches another's chain_gen: the same first cluster
+// on a second volume belongs to a different open file with its own cursor.
 
-fn hint_usable(h as *i64, first as i64, idx as i64) as i64 {
+fn hint_usable(v as *Fat32Volume, h as *i64, first as i64, idx as i64) as i64 {
     if (cast(i64, h) == 0) { return 0; }
-    if (h[2] != first || h[3] != chain_gen || h[1] < 2) { return 0; }
+    if (h[2] != first || h[3] != v.chain_gen || h[1] < 2) { return 0; }
     if (h[0] > idx) { return 0; }
     return 1;
 }
 
-fn hint_set(h as *i64, first as i64, idx as i64, cluster as i64) as void {
+fn hint_set(v as *Fat32Volume, h as *i64, first as i64, idx as i64, cluster as i64) as void {
     if (cast(i64, h) == 0) { return; }
     h[0] = idx;
     h[1] = cluster;
     h[2] = first;
-    h[3] = chain_gen;
+    h[3] = v.chain_gen;
 }
 
 // The cluster at index `idx` of the chain starting at `first`, from the cursor
@@ -634,7 +671,7 @@ fn walk_to(v as *Fat32Volume, first as i64, idx as i64, h as *i64, extend as i64
     if (first < 2) { return cast(i64, vfs.VFS_EINVAL); }
     let is i64 as c with mut = first;
     let is i64 as i with mut = 0;
-    if (hint_usable(h, first, idx) == 1) {
+    if (hint_usable(v, h, first, idx) == 1) {
         c = h[1];
         i = h[0];
     }
@@ -650,17 +687,17 @@ fn walk_to(v as *Fat32Volume, first as i64, idx as i64, h as *i64, extend as i64
         c = nxt;
         i = i + 1;
     }
-    hint_set(h, first, idx, c);
+    hint_set(v, h, first, idx, c);
     return c;
 }
 
 // statfs_fill: write [total_bytes, free_bytes, cluster_size_bytes, flags]
-// for the mounted volume into out[0..3]. Free space is the count of FAT entries == 0
+// for volume v into out[0..3]. Free space is the count of FAT entries == 0
 // (the same "free" test cluster_alloc uses), times the cluster size; the FAT
 // sector cache keeps the scan cheap. Returns 0, or -1 if nothing is mounted.
 //
 // MUST hold the VFS fs_lock for the whole FAT walk: the scan calls fat_read in
-// a tight loop, which rewrites the shared single-sector FAT cache (fat_cache_
+// a tight loop, which rewrites the volume's single-sector FAT cache (fat_cache_
 // virt/sec) on every miss. Every other FAT-touching path runs under fs_lock
 // (the VfsFile ops wrap acquire/inner/release); statfs reaches the FAT directly
 // via this syscall, so it has to take the SAME lock or it corrupts a concurrent
@@ -668,9 +705,8 @@ fn walk_to(v as *Fat32Volume, first as i64, idx as i64, h as *i64, extend as i64
 // "not found" the instant something (a btop polling SYS_STATFS) runs the scan on
 // another cpu. This is the single FS-wide mutex; no fat32 buffer is safe without
 // it under SMP.
-fn statfs_fill(out as *i64) as i64 {
-    let is *Fat32Volume as v = &vol;
-    if (v.is_mounted == 0) { return 0 - 1; }
+fn statfs_fill(v as *Fat32Volume, out as *i64) as i64 {
+    if (cast(i64, v) == 0 || v.is_mounted == 0) { return 0 - 1; }
     vfs.fs_lock_acquire();
     // Counted once, by walking the FAT; from then on cluster_alloc and
     // cluster_free keep the count, so a monitor polling statfs every second
@@ -690,7 +726,7 @@ fn statfs_fill(out as *i64) as i64 {
 // and truncate-to-zero.
 fn chain_free(v as *Fat32Volume, first as i64) as i32 {
     if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
-    fat_batch_begin();
+    fat_batch_begin(v);
     let is i32 as rc = chain_free_entries(v, first);
     let is i32 as wb = fat_batch_end(v);
     if (rc != 0) { return rc; }
@@ -724,7 +760,9 @@ fn chain_free_entries(v as *Fat32Volume, first as i64) as i32 {
 // fail_write_in = n >= 0, n more cluster writes go through and the one after
 // fails as a failed write_lba would, before anything reaches the disk; then it
 // is off again. Only the `selftest` gauntlet sets it, and that runs before the
-// volume is published, so nothing else writes while it is armed.
+// volume is published, so nothing else writes while it is armed. Module-level
+// because it is a test hook, not volume state: it holds no volume's data, and it
+// is armed for one call under the gauntlet's control.
 let is i64 as fail_write_in with mut = 0 - 1;
 
 fn cluster_write(v as *Fat32Volume, cluster as i64, buf as *u8) as i32 {
@@ -741,8 +779,8 @@ fn cluster_write(v as *Fat32Volume, cluster as i64, buf as *u8) as i32 {
 // Zero-fill a cluster. Used when extending a directory or materialising
 // a fresh allocation where stale data would leak.
 fn cluster_zero(v as *Fat32Volume, cluster as i64) as i32 {
-    if (ensure_scratch() != 0) { return cast(i32, 0 - 1); }
-    let is *u8 as buf = cast(*u8, clus_scratch_virt);
+    if (ensure_scratch(v) != 0) { return cast(i32, 0 - 1); }
+    let is *u8 as buf = cast(*u8, v.clus_scratch_virt);
     let is i64 as i with mut = 0;
     while (i < v.cluster_size_bytes) { buf[i] = cast(u8, 0); i = i + 1; }
     return cluster_write(v, cluster, buf);
@@ -809,7 +847,6 @@ fn chain_ensure_length(v as *Fat32Volume, first_cluster as i64,
 // counted), and alloc_next. A sector without FSInfo's three signatures is
 // left alone — that is a volume this kernel did not format the way it thinks.
 // ============================================================
-let is i64 as fsinfo_dirty with mut = 0;
 let is i64 as FSI_LEAD_SIG   = 0x41615252;
 let is i64 as FSI_STRUC_SIG  = 0x61417272;
 let is i64 as FSI_TRAIL_SIG  = 0xAA550000;
@@ -822,10 +859,10 @@ fn put_u32(buf as *u8, off as i64, v as i64) as void {
 }
 
 fn fsinfo_write(v as *Fat32Volume) as void {
-    if (fsinfo_dirty == 0) { return; }
+    if (v.fsinfo_dirty == 0) { return; }
     if (v.fs_info_sector < 1 || v.fs_info_sector >= v.reserved_sectors) { return; }
-    if (ensure_scratch() != 0) { return; }
-    let is *u8 as buf = cast(*u8, scratch_virt);
+    if (ensure_scratch(v) != 0) { return; }
+    let is *u8 as buf = cast(*u8, v.scratch_virt);
     if (storage.read_lba(v.dev, v.fs_info_sector, 1, buf) != 0) { return; }
     if (read_u32(buf, 0) != FSI_LEAD_SIG || read_u32(buf, 484) != FSI_STRUC_SIG
         || read_u32(buf, 508) != FSI_TRAIL_SIG) { return; }
@@ -833,5 +870,5 @@ fn fsinfo_write(v as *Fat32Volume) as void {
     if (v.free_clusters >= 0) { freec = v.free_clusters; }
     put_u32(buf, 488, freec);
     put_u32(buf, 492, v.alloc_next);
-    if (storage.write_lba(v.dev, v.fs_info_sector, 1, buf) == 0) { fsinfo_dirty = 0; }
+    if (storage.write_lba(v.dev, v.fs_info_sector, 1, buf) == 0) { v.fsinfo_dirty = 0; }
 }
