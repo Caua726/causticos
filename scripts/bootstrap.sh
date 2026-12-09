@@ -77,8 +77,10 @@ SEED=build/caustic.cse
 [ -f "$SEED" ] || { echo "bootstrap: $SEED was not built" >&2; exit 1; }
 
 # The flags the host gave the compile, minus what only concerns the host build:
-# the program, the source, -o and its file, --cache and its directory.
-DRY="$(caustic-mk build caustic-cse --dry-run --force 2>&1 | sed -n 's/^ *\[dry\] //p' | head -1)"
+# the program, the source, -o and its file, --cache and its directory, --write-deps
+# and its file. The compile is the line with -o: the maker asks the compiler for
+# its --config-id first.
+DRY="$(caustic-mk build caustic-cse --dry-run --force 2>&1 | sed -n 's/^ *\[dry\] //p' | grep -- ' -o ' | head -1)"
 [ -n "$DRY" ] || { echo "bootstrap: caustic-mk did not say how it builds caustic-cse" >&2; exit 1; }
 read -r -a WORDS <<< "$DRY"
 : > "$WORK/bootstrap.args"
@@ -86,7 +88,7 @@ i=2
 while [ "$i" -lt "${#WORDS[@]}" ]; do
     w="${WORDS[$i]}"
     case "$w" in
-        -o|--cache) i=$((i + 2)); continue ;;
+        -o|--cache|--write-deps) i=$((i + 2)); continue ;;
         -q) ;;
         *) printf '%s\n' "$w" >> "$WORK/bootstrap.args" ;;
     esac
