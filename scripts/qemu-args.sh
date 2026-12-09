@@ -21,6 +21,7 @@
 #   QEMU_SMP    CPU count, "" → let qemu default     (default "")
 #   QEMU_PCAP   file to dump net0 traffic to, "" off (default "")
 #   QEMU_WAV    file to record guest audio into, "" off (default "")
+#   QEMU_SND_DEVICE  virtio|hda: the sound card          (default virtio)
 #   QEMU_FIRMWARE  bios|uefi                         (default bios)
 #   QEMU_HPET   on|off: "off" takes the HPET away    (default on)
 #
@@ -118,6 +119,19 @@ else
     QEMU_SND_STREAMS=2
 fi
 
+# The sound card. virtio-sound is what every ordinary run boots on, and hda is
+# Intel HD Audio for the tests of kernel/drivers/hda.cst.
+QEMU_SND_DEVICE="${QEMU_SND_DEVICE:-virtio}"
+case "$QEMU_SND_DEVICE" in
+    virtio)
+        QEMU_SND_ARGS=(-device "virtio-sound-pci,audiodev=snd0,streams=$QEMU_SND_STREAMS,disable-legacy=on,disable-modern=off") ;;
+    hda)
+        QEMU_SND_ARGS=(-device intel-hda -device "hda-duplex,audiodev=snd0") ;;
+    *)
+        echo "qemu-args: QEMU_SND_DEVICE is '$QEMU_SND_DEVICE'; it takes virtio or hda" >&2
+        exit 1 ;;
+esac
+
 QEMU_ARGS=(
     -cdrom "$QEMU_ISO"
     -m "$QEMU_MEM"
@@ -148,7 +162,7 @@ QEMU_ARGS=(
     # still runs on QEMU's clock, which is all the driver needs to be
     # exercised — and `wav` when a test wants to READ what the guest played.
     -audiodev "${QEMU_AUDIO_BACKEND[0]}"
-    -device "virtio-sound-pci,audiodev=snd0,streams=$QEMU_SND_STREAMS,disable-legacy=on,disable-modern=off"
+    "${QEMU_SND_ARGS[@]}"
 
     # -boot d forces the CD first: the FAT32 image has a valid MBR and BIOS
     # would otherwise try to boot from it.

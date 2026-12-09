@@ -24,6 +24,8 @@
 .global _cdvrspec_vnet_end
 .global _cdvrspec_vsnd_start
 .global _cdvrspec_vsnd_end
+.global _cdvrspec_hda_start
+.global _cdvrspec_hda_end
 _cdvrspec_dummy_start:
 .incbin "kernel/drivers/dummy.cdvrspec"
 _cdvrspec_dummy_end:
@@ -48,6 +50,9 @@ _cdvrspec_vnet_end:
 _cdvrspec_vsnd_start:
 .incbin "kernel/drivers/vsnd.cdvrspec"
 _cdvrspec_vsnd_end:
+_cdvrspec_hda_start:
+.incbin "kernel/drivers/hda.cdvrspec"
+_cdvrspec_hda_end:
 
 .section .cdvrspec_index
 .quad _cdvrspec_dummy_start
@@ -66,3 +71,5 @@ _cdvrspec_vsnd_end:
 .quad _cdvrspec_vnet_end
 .quad _cdvrspec_vsnd_start
 .quad _cdvrspec_vsnd_end
+.quad _cdvrspec_hda_start
+.quad _cdvrspec_hda_end
