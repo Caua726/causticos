@@ -599,6 +599,7 @@ a *different binary* from the one that shipped.
 | `smoke` | run the in-kernel smoke gauntlet + VFS self-test **instead of** `/init` |
 | `selftest` | also run the FAT32 read/write gauntlet against the root. It writes, so it is opt-in |
 | `root=<name>` | mount that named device (`ram0`, `ahci-p0`) rather than letting priority decide |
+| `mount=<dev>:<path>` | also mount that device at that absolute path (`mount=ahci-p0:/d2`), after the root. A device that is missing after 5 s, not FAT32, or the root itself gets a `fat32: mount=...` line on serial and the boot goes on without it. `df` keeps describing the root |
 | `initname=<name>` | the label `ps` gives the first process. `mkiso.sh` fills it from the profile's `init` line; without it, `init` |
 
 ## CSVI — the sparse container, v1
