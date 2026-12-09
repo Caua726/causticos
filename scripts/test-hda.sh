@@ -28,44 +28,65 @@ bash scripts/mkiso.sh --profile desktop --cmdline smoke --out "$QEMU_ISO" >/dev/
 QEMU_KVM=1
 QEMU_SMP=2
 QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18086}"
-QEMU_SND_DEVICE=hda
-source scripts/qemu-args.sh
 
-qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial stdio -display none > "$LOG" 2>&1 &
-QPID=$!
-cleanup() { kill -9 $QPID 2>/dev/null || true; wait $QPID 2>/dev/null || true; }
-trap cleanup EXIT
+# One smoke boot to the end of audio_smoke. The sound card is QEMU_SND_DEVICE and
+# whatever arguments are passed here.
+smoke_boot() {
+    source scripts/qemu-args.sh
+    qemu-system-x86_64 "${QEMU_ARGS[@]}" "$@" -serial stdio -display none > "$LOG" 2>&1 &
+    QPID=$!
+    trap 'kill -9 $QPID 2>/dev/null || true' EXIT
+    for _ in $(seq 1 400); do
+        tr -d '\000' < "$LOG" | grep -qE "audio_smoke: (PASS|FAIL|no streams)" && break
+        kill -0 $QPID 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -9 $QPID 2>/dev/null || true
+    wait $QPID 2>/dev/null || true
+    trap - EXIT
+    tr -d '\000' < "$LOG" | grep -E "^(hda:|vsnd: virtio|audio: stream|audio_smoke:|  FAIL )" || true
+}
 
-for _ in $(seq 1 400); do
-    tr -d '\000' < "$LOG" | grep -qE "audio_smoke: (PASS|FAIL|no streams)" && break
-    kill -0 $QPID 2>/dev/null || break
-    sleep 0.1
-done
-cleanup
-trap - EXIT
+want() {
+    if ! tr -d '\000' < "$LOG" | grep -q -- "$1"; then
+        echo "FAIL: $2 (log: $LOG)"
+        exit 1
+    fi
+}
 
-tr -d '\000' < "$LOG" | grep -E "^(hda:|audio: stream|audio_smoke:|  FAIL )" || true
-if ! tr -d '\000' < "$LOG" | grep -q "hda: codec 0 vendor="; then
-    echo "FAIL: no codec answered (log: $LOG)"
-    exit 1
-fi
-
+echo "--- intel-hda alone"
+QEMU_SND_DEVICE=hda smoke_boot
+want "hda: codec 0 vendor=" "no codec answered"
 # A codec that never answers is a deadline and a message, and the boot goes on.
-if ! tr -d '\000' < "$LOG" | grep -q "bad-address probe .* got no answer"; then
-    echo "FAIL: the verb to an absent codec did not time out (log: $LOG)"
-    exit 1
-fi
+want "bad-address probe .* got no answer" "the verb to an absent codec did not time out"
+want "audio_smoke: PASS" "audio_smoke did not pass"
 
-if ! tr -d '\000' < "$LOG" | grep -q "audio_smoke: PASS"; then
-    echo "FAIL: audio_smoke did not pass (log: $LOG)"
-    exit 1
-fi
-
+# The tone, measured from outside.
+#
 # QEMU's hda codec fetches into a buffer of its own (8192 bytes, 2048 frames) ahead
 # of the voice, and throws that away when the stream stops. aplay closes once the
 # period interrupts say the last frame was fetched, so the end of the tone can be
 # in there: up to that much of the tail is not played, and every frame before it
 # has to be exact. Measured: 350 to 420 frames missing of 96000.
+echo "--- the tone"
 QEMU_SND_DEVICE=hda PCM_TAIL_SLACK=2048 bash scripts/test-audio.sh
+
+# audio.cst has room for 4 streams. These boots are virtio-sound with two more
+# controllers beside it, so the machine has more of everything than the default.
+echo "--- virtio-sound, a controller with a codec, a controller without"
+QEMU_SND_DEVICE=virtio smoke_boot \
+    -device intel-hda,id=hda0 -device hda-duplex,bus=hda0.0,audiodev=snd0 \
+    -device intel-hda,id=hda1
+want "no codecs found, no stream" "the empty controller did not say so"
+want "audio: stream 3 = " "not all four streams registered"
+want "audio_smoke: PASS" "audio_smoke did not pass with three cards"
+
+echo "--- virtio-sound and two controllers with codecs: one stream too many"
+QEMU_SND_DEVICE=virtio smoke_boot \
+    -device intel-hda,id=hda0 -device hda-duplex,bus=hda0.0,audiodev=snd0 \
+    -device intel-hda,id=hda1 -device hda-duplex,bus=hda1.0,audiodev=snd0
+want "audio: stream 3 = " "the table did not fill"
+want "audio: stream table full (4), no stream for " "the stream past the table went unsaid"
+want "audio_smoke: PASS" "audio_smoke did not pass with a full table"
 
 echo "=== hda: PASS ==="
