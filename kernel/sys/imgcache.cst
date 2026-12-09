@@ -45,10 +45,13 @@
 //
 // Identity, not name
 // ------------------
-// An entry is keyed by (first_cluster, size) — what the file IS, not what it is
-// called. Two paths to the same file share one entry; a rewritten file is a
-// different one. E_TXTBSY (imgcache_is_live) is what keeps that key honest on a
-// FAT32 that recycles clusters.
+// An entry is keyed by (volume, first_cluster, size) — what the file IS, not
+// what it is called. Two paths to the same file share one entry; a rewritten
+// file is a different one. A cluster number means nothing without its volume:
+// the same number on a second disk is another file, and answering for it would
+// run the first disk's bytes. The volume is the mount's priv, which stays put
+// for the life of the mount. E_TXTBSY (imgcache_is_live) is what keeps that key
+// honest on a FAT32 that recycles clusters.
 
 use "serial.cst" as serial;
 use "util.cst" as util;
@@ -185,6 +188,7 @@ struct ImgEntry {
     kind        as i64;      // IMG_KIND_*
     // Identity: what the file IS. cluster 0 = an anonymous image (built from a
     // segment / an in-kernel buffer), which is never looked up or reused.
+    key_vol     as i64;      // VfsMount.priv of the volume the file is on
     key_cluster as i64;
     key_size    as i64;
     refcount    as i64;      // live aspaces holding this image
@@ -347,11 +351,11 @@ fn locate_cst(buf as *u8, size as i64, out_off as *i64, out_size as *i64) as i32
 // Entry lifetime
 // ============================================================
 
-fn _slot_find(cluster as i64, size as i64) as i64 {
+fn _slot_find(vol as i64, cluster as i64, size as i64) as i64 {
     if (cluster == 0) { return 0 - 1; }        // anonymous images are never reused
     let is i64 as i with mut = 0;
     while (i < _cap) {
-        if (_ent[i].in_use != 0 && _ent[i].key_cluster == cluster
+        if (_ent[i].in_use != 0 && _ent[i].key_vol == vol && _ent[i].key_cluster == cluster
             && _ent[i].key_size == size && _ent[i].stale == 0) { return i; }
         i = i + 1;
     }
@@ -487,14 +491,14 @@ fn reclaim() as i64 {
 // lock or no lock. A racing build is not yet published as the entry it will be,
 // and a racing free has already dropped in_use, so both races land on "not
 // busy", which is what those states honestly are.
-fn is_live(cluster as i64) as i32 {
+fn is_live(vol as i64, cluster as i64) as i32 {
     if (cluster == 0) { return 0; }
     let is i64 as i with mut = 0;
     while (i < _cap) {
         // refcount, not mere presence: an entry with no users is CACHE, and a
         // cache must never make a file permanently unwritable. Only a process
         // actually executing out of those frames makes the bytes untouchable.
-        if (_ent[i].in_use != 0 && _ent[i].key_cluster == cluster
+        if (_ent[i].in_use != 0 && _ent[i].key_vol == vol && _ent[i].key_cluster == cluster
             && _ent[i].refcount > 0 && _ent[i].stale == 0) { return 1; }
         i = i + 1;
     }
@@ -509,11 +513,11 @@ fn is_live(cluster as i64) as i32 {
 // VFS calls this holding fs_lock. An entry that gains a user between the check
 // and this store cannot exist: the caller only reaches here when is_live said
 // no, and both run under fs_lock, which every path to this file must hold.
-fn mark_stale(cluster as i64) as void {
+fn mark_stale(vol as i64, cluster as i64) as void {
     if (cluster == 0) { return; }
     let is i64 as i with mut = 0;
     while (i < _cap) {
-        if (_ent[i].in_use != 0 && _ent[i].key_cluster == cluster
+        if (_ent[i].in_use != 0 && _ent[i].key_vol == vol && _ent[i].key_cluster == cluster
             && _ent[i].refcount <= 0) {
             _ent[i].stale = 1;
         }
@@ -891,10 +895,11 @@ fn _acquire_lib_locked(nm as *u8, nl as i64) as i64 {
         serial.println(" not found", 10);
         return abi.E_NOENT;
     }
+    let is i64 as ivol    = cast(i64, f.mount.priv);
     let is i64 as cluster = f.first_cluster;
     let is i64 as fsize   = f.size;
 
-    let is i64 as hit = _slot_find(cluster, fsize);
+    let is i64 as hit = _slot_find(ivol, cluster, fsize);
     if (hit >= 0) {
         vfs.close(f);
         _ent[hit].refcount = _ent[hit].refcount + 1;
@@ -909,7 +914,7 @@ fn _acquire_lib_locked(nm as *u8, nl as i64) as i64 {
 
     let is i64 as s = _slot_alloc();
     if (s < 0) { vmm.kvunmap(buf); return abi.E_MFILE; }
-    _ent_reset(s, cluster, fsize);
+    _ent_reset(s, ivol, cluster, fsize);
     let is i32 as rc = _build_csl(s, cast(*u8, buf), sz);
     vmm.kvunmap(buf);
     if (rc != 0) { _free_locked(s); return _errno_of(rc); }
@@ -923,9 +928,10 @@ fn _acquire_lib_locked(nm as *u8, nl as i64) as i64 {
 // (That failed as a -46 "import site not in this image's frames", because by
 // the time the sites were patched the frame lists belonged to the library.)
 // The refcount is the builder's own reference; failure unwinds via _free_locked.
-fn _ent_reset(s as i64, cluster as i64, size as i64) as void {
+fn _ent_reset(s as i64, vol as i64, cluster as i64, size as i64) as void {
     _ent[s].in_use      = 1;
     _ent[s].kind        = 0;
+    _ent[s].key_vol     = vol;
     _ent[s].key_cluster = cluster;
     _ent[s].key_size    = size;
     _ent[s].refcount    = 1;
@@ -1145,13 +1151,14 @@ fn _resolve_imports(s as i64, img as *u8, cst_size as i64,
 fn acquire_file(f as *vfs.VfsFile) as i64 {
     if (cast(i64, f) == 0) { return abi.E_INVAL; }
     // A file this handle has just written may still have bytes waiting in the
-    // VFS write-behind buffer, and the cache keys on (first cluster, size).
+    // VFS write-behind buffer, and the cache keys on (volume, first cluster, size).
     if (vfs.flush(f) < 0) { return abi.E_IO; }
     mutex.acquire(&_lk);
+    let is i64 as ivol    = cast(i64, f.mount.priv);
     let is i64 as cluster = f.first_cluster;
     let is i64 as fsize   = f.size;
 
-    let is i64 as hit = _slot_find(cluster, fsize);
+    let is i64 as hit = _slot_find(ivol, cluster, fsize);
     if (hit >= 0) {
         _ent[hit].refcount = _ent[hit].refcount + 1;
         _hits = _hits + 1;
@@ -1168,7 +1175,7 @@ fn acquire_file(f as *vfs.VfsFile) as i64 {
 
     let is i64 as s = _slot_alloc();
     if (s < 0) { vmm.kvunmap(buf); mutex.release(&_lk); return abi.E_MFILE; }
-    _ent_reset(s, cluster, fsize);
+    _ent_reset(s, ivol, cluster, fsize);
     let is i32 as rc = _build_cse(s, cast(*u8, buf), sz);
     vmm.kvunmap(buf);
     if (rc != 0) {
@@ -1215,7 +1222,7 @@ fn acquire_bytes(buf as *u8, size as i64) as i64 {
     mutex.acquire(&_lk);
     let is i64 as s = _slot_alloc();
     if (s < 0) { mutex.release(&_lk); return abi.E_MFILE; }
-    _ent_reset(s, 0, size);
+    _ent_reset(s, 0, 0, size);
     let is i32 as rc = _build_cse(s, buf, size);
     if (rc != 0) {
         serial.print("imgcache: build rc=", 19);
