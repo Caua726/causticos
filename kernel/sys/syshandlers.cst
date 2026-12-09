@@ -37,6 +37,7 @@ use "segment.cst" as segment;
 use "pmm.cst" as pmm;
 use "fat32_vol.cst" as fatvol;
 use "vfswatch.cst" as vfswatch;
+use "dirkey.cst" as dirkey;
 
 // ============================================================
 // SYS_KERN_INFO(buf, buf_size) — fill `buf` with the static KernInfo
@@ -1089,7 +1090,12 @@ fn sys_open(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
     let is *u8 as kp = cast(*u8, &kpath[0]);
     let is i32 as crc = userspace.copy_from_user(pml4, kp, a, path_len);
     if (crc != 0) { return abi.E_FAULT; }
+    return _open_kpath(asp, kp, path_len, c);
+}
 
+// Open the path kp (path_len bytes, in kernel memory) into aspace asp's fd
+// table: the fd, or an errno. What SYS_OPEN and SYS_OPENAT share.
+fn _open_kpath(asp as i64, kp as *u8, path_len as i64, c as i64) as i64 {
     // A device node (/dev/null) is an object of its own, not a VfsFile.
     let is i64 as dko with mut = 0;
     let is i64 as drc = devfs.open_node(kp, path_len, &dko);
@@ -1129,6 +1135,91 @@ fn sys_open(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
     let is i64 as fd = vma.fd_alloc(cast(*vma.Aspace, asp), ko);
     if (fd < 0) { kobject.ko_unref(ko); return abi.E_MFILE; }
     return fd;
+}
+
+// SYS_DIR_OPEN(path, len) — a directory key for the directory an absolute
+// path names (kernel/fs/dirkey.cst): it holds the directory, not the path.
+fn sys_dir_open(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if (b <= 0 || b > PATH_MAX) { return abi.E_INVAL; }
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    let is i64 as pml4 = thread.thr_aspace_pml4(tid);
+    let is [256]u8 as kpath;
+    let is *u8 as kp = cast(*u8, &kpath[0]);
+    if (userspace.copy_from_user(pml4, kp, a, b) != 0) { return abi.E_FAULT; }
+    if (kp[0] != cast(u8, 47)) { return abi.E_INVAL; }
+    let is i64 as mnt with mut = 0;
+    let is i64 as first with mut = 0;
+    let is i32 as r = vfs.dir_locate(kp, b, &mnt, &first);
+    if (r != 0) { return vfs_err_to_abi(cast(i64, r)); }
+    let is i64 as ko = dirkey.create(mnt, first);
+    if (ko == 0) { return abi.E_NOMEM; }
+    let is i64 as fd = vma.fd_alloc(cast(*vma.Aspace, asp), ko);
+    if (fd < 0) { kobject.ko_unref(ko); return abi.E_MFILE; }
+    return fd;
+}
+
+// The directory key at dir_fd, for the length of this syscall, or 0 with
+// *err set: E_BADF for no such fd, E_NOTDIR for one that is not a key.
+fn _dir_key_held(asp as i64, dir_fd as i64, err as *i64) as *dirkey.DirKey {
+    let is i64 as ko = vma.fd_hold(cast(*vma.Aspace, asp), dir_fd);
+    if (ko == 0) { *err = abi.E_BADF; return cast(*dirkey.DirKey, 0); }
+    let is *dirkey.DirKey as dk = dirkey.of(ko);
+    if (cast(i64, dk) == 0) { *err = abi.E_NOTDIR; }
+    return dk;
+}
+
+// SYS_OPENAT(dir_fd, path, len, flags) — SYS_OPEN for a name under a
+// directory key, resolved where the directory is now. An absolute path is
+// opened as it is.
+fn sys_openat(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if (c <= 0 || c > PATH_MAX) { return abi.E_INVAL; }
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    let is i64 as pml4 = thread.thr_aspace_pml4(tid);
+    let is [256]u8 as kpath;
+    let is *u8 as kp = cast(*u8, &kpath[0]);
+    if (userspace.copy_from_user(pml4, kp, b, c) != 0) { return abi.E_FAULT; }
+    if (kp[0] == cast(u8, 47)) { return _open_kpath(asp, kp, c, d); }
+    let is i64 as err with mut = 0;
+    let is *dirkey.DirKey as dk = _dir_key_held(asp, a, &err);
+    if (cast(i64, dk) == 0) { return err; }
+    let is [256]u8 as full;
+    let is i64 as n = vfs.dir_join(dk, kp, c, cast(*u8, &full[0]));
+    if (n < 0) { return vfs_err_to_abi(n); }
+    return _open_kpath(asp, cast(*u8, &full[0]), n, d);
+}
+
+// SYS_DIR_RESOLVE(dir_fd, path, len, out, cap) — the absolute path `path`
+// has under a directory key now, NUL-terminated into out; its length. len 0
+// is the directory itself.
+fn sys_dir_resolve(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if (c < 0 || c > PATH_MAX || e <= 0) { return abi.E_INVAL; }
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    let is i64 as pml4 = thread.thr_aspace_pml4(tid);
+    let is [256]u8 as kpath;
+    let is *u8 as kp = cast(*u8, &kpath[0]);
+    if (c > 0 && userspace.copy_from_user(pml4, kp, b, c) != 0) { return abi.E_FAULT; }
+    let is i64 as err with mut = 0;
+    let is *dirkey.DirKey as dk = _dir_key_held(asp, a, &err);
+    if (cast(i64, dk) == 0) { return err; }
+    let is [256]u8 as full;
+    let is i64 as n with mut = 0;
+    if (c > 0 && kp[0] == cast(u8, 47)) {
+        n = vfswatch.canon(kp, c, cast(*u8, &full[0]));
+        if (n < 0) { return abi.E_INVAL; }
+    } else {
+        n = vfs.dir_join(dk, kp, c, cast(*u8, &full[0]));
+        if (n < 0) { return vfs_err_to_abi(n); }
+    }
+    if (n + 1 > e) { return abi.E_RANGE; }
+    full[n] = cast(u8, 0);
+    if (userspace.copy_to_user(pml4, d, cast(*u8, &full[0]), n + 1) != 0) { return abi.E_FAULT; }
+    return n;
 }
 
 // SYS_READ(fd, buf, n) — read up to n bytes into the user buffer. Loops a
@@ -1991,6 +2082,9 @@ fn install_all() as void {
     install(abi.SYS_WATCH,           cast(i64, fn_ptr(sys_watch)));
     install(abi.SYS_PROC_EXIT_REASON, cast(i64, fn_ptr(sys_proc_exit_reason)));
     install(abi.SYS_KEY,             cast(i64, fn_ptr(sys_key)));
+    install(abi.SYS_DIR_OPEN,        cast(i64, fn_ptr(sys_dir_open)));
+    install(abi.SYS_OPENAT,          cast(i64, fn_ptr(sys_openat)));
+    install(abi.SYS_DIR_RESOLVE,     cast(i64, fn_ptr(sys_dir_resolve)));
     install(abi.SYS_MEM_INFO,        cast(i64, fn_ptr(sys_mem_info)));
     install(abi.SYS_STATFS,          cast(i64, fn_ptr(sys_statfs)));
 

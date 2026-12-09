@@ -8,10 +8,10 @@ syscall lib) needs to talk to the kernel. Pairs with
 > Status: **v0, provisional** — numbers/layouts may still change until
 > self-host (then `ABI_MAJOR` gates incompatible changes). Source of truth:
 > `kernel/abi.cst` + the handlers in `kernel/sys/syshandlers.cst`.
-> **`SYS_COUNT = 61`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
+> **`SYS_COUNT = 64`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
 > `KERN_INFO`).
 >
-> All 61 are listed. §2 covers 0–26, §2b covers 27–60.
+> All 64 are listed. §2 covers 0–26, §2b covers 27–63.
 
 ---
 
@@ -108,6 +108,9 @@ whatever struct it fills.
 | 58 | `WATCH` | path, len | fd \| `E_INVAL` (not absolute, or too long) — the fd polls READABLE once the path, or for a directory an entry directly in it, has changed: a file opened for writing closed, a name created, removed or renamed. A read takes one i64, the changes since the last read, and never blocks (0 bytes when none). The path need not exist; names compare normalised and without regard to case |
 | 59 | `PROC_EXIT_REASON` | code, reason | never returns — `PROC_EXIT` with the reason its code alone cannot carry (`END_REASON_*`, e.g. `END_REASON_OUTPUT_CLOSED`); the collector reads both out of `PROC_WAIT_INFO` |
 | 60 | `KEY` | label, mask, out | fd \| `E_NOENT` — the key this process was handed at spawn whose label, under `mask`, equals `label` under it (`-1` compares the whole label); its whole label is written to `out` when that is not 0. `E_NOENT`: the spawner gave no such key, or it was closed |
+| 61 | `DIR_OPEN` | path, len | dir_fd \| errno — a directory key for the directory an absolute path names (`E_NOTDIR` for a file). It holds the directory, not the path: a name resolved under it means the same directory after a rename moved it (or one of its parents), and nothing (`E_NOENT`) once the directory was removed — not even a new directory made in its place |
+| 62 | `OPENAT` | dir_fd, path, len, flags | fd \| errno — `OPEN` for a name under a directory key, resolved where the directory is now (`.` and `..` taken, never above `/`); an absolute path is opened as it is. `E_NOTDIR` when `dir_fd` is no directory key, `E_NOENT` once its directory was removed (nothing is created then) |
+| 63 | `DIR_RESOLVE` | dir_fd, path, len, out, cap | len \| errno — the absolute path a name under a directory key has now, NUL-terminated into `out`; `len` 0 is the directory itself. `E_RANGE` when it does not fit in `cap`; errors as `OPENAT` |
 
 **Pointers are user virtual addresses**; the kernel copies in/out and
 validates them (bad pointer → `E_FAULT`). All sizes/counts are bytes unless
@@ -242,7 +245,7 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
 
-ABI_MAJOR = 0   ABI_MINOR = 9   KERN_INFO_SIZE = 48
+ABI_MAJOR = 0   ABI_MINOR = 10  KERN_INFO_SIZE = 48
 ```
 
 ---

@@ -176,20 +176,47 @@ fn status() as i64 { return last_status; }
 //
 // The kernel has no cwd and must not grow one: "no ambient global namespace" is
 // the second principle, and a per-process directory the kernel resolves against
-// is exactly that. So the shell keeps one itself and hands the VFS absolute
-// paths only. Each child is handed the directory as it is at the spawn, as
-// its key sys.KEY_DIR (prog.dir_handoff), and resolves its own relative paths there.
+// is exactly that. So the shell keeps one itself: the directory as a key
+// (sys.dir_open), which is what every child is handed as its KEY_DIR, and its
+// name, refreshed from the key before it is shown or a name is resolved
+// against it. A rename of the directory, or of one above it, moves the shell
+// with it; one that was removed keeps its last name for the prompt, and its
+// key resolves nothing, so a command run there cannot land somewhere else
+// (bugs.md N124).
 let is [256]u8 as cwd with mut;
 let is i64 as cwd_len with mut = 0;
+let is i64 as cwd_key with mut = 0 - 1;   // -1: no key could be made; children get none
 
 fn cwd_init() as void {
     cwd[0] = cast(u8, 47);      // "/"
+    cwd[1] = cast(u8, 0);
     cwd_len = 1;
+    if (cwd_key >= 0) { sys.close(cwd_key); }
+    cwd_key = sys.dir_open(cast(*u8, &cwd[0]), 1);
+    if (cwd_key < 0) { cwd_key = 0 - 1; }
     env_set(cast(*u8, "PWD"), 3, cast(*u8, &cwd[0]), 1);
     return;
 }
-fn cwd_ptr() as *u8 { return cast(*u8, &cwd[0]); }
-fn cwd_size() as i64 { return cwd_len; }
+
+// The name the cwd has now, from its key.
+fn _cwd_sync() as void {
+    if (cwd_key < 0) { return; }
+    let is [256]u8 as now;
+    let is i64 as n = sys.dir_resolve(cwd_key, cast(*u8, ""), 0, cast(*u8, &now[0]), 256);
+    if (n <= 0) { return; }
+    let is i64 as i with mut = 0;
+    if (n == cwd_len) {
+        while (i < n && now[i] == cwd[i]) { i = i + 1; }
+        if (i == n) { return; }
+    }
+    i = 0;
+    while (i <= n) { cwd[i] = now[i]; i = i + 1; }
+    cwd_len = n;
+    env_set(cast(*u8, "PWD"), 3, cast(*u8, &cwd[0]), cwd_len);
+    return;
+}
+fn cwd_ptr() as *u8 { _cwd_sync(); return cast(*u8, &cwd[0]); }
+fn cwd_size() as i64 { _cwd_sync(); return cwd_len; }
 
 // resolve — make `path` absolute against the cwd, folding "." and ".." as it
 // goes. Returns a NUL-terminated pointer valid until the next call, or 0 when
@@ -198,6 +225,7 @@ fn cwd_size() as i64 { return cwd_len; }
 // shortened path — a redirect into a long path wrote to a different file.
 fn resolve(path as *u8, len as i64) as *u8 {
     if (_ready() != 0) { return cast(*u8, 0); }
+    _cwd_sync();
     if (grow.need(&res_g, cwd_len + len + 3) != 0) { return cast(*u8, 0); }
     let is *u8 as rb = grow.bytes(&res_g);
     let is i64 as n with mut = 0;
@@ -240,20 +268,18 @@ fn resolve(path as *u8, len as i64) as *u8 {
 fn cd(path as *u8, len as i64) as i64 {
     let is *u8 as abs = resolve(path, len);
     if (cast(i64, abs) == 0) { return 0 - 3; }
-    let is i64 as fd = sys.open_read(abs);
-    if (fd < 0) { return 0 - 1; }
-    // A readdir on a plain file fails, which is how a non-directory is caught
-    // without a stat that reports the type.
-    let is [320]u8 as de;
-    let is i64 as rc = sys.readdir(fd, cast(*u8, &de[0]));
-    sys.close(fd);
-    if (rc < 0) { return 0 - 2; }
     let is i64 as n with mut = 0;
-    while (abs[n] != cast(u8, 0)) { cwd[n] = abs[n]; n = n + 1; }
+    while (abs[n] != cast(u8, 0)) { n = n + 1; }
+    let is i64 as k = sys.dir_open(abs, n);
+    if (k == sys.E_NOTDIR) { return 0 - 2; }
+    if (k < 0) { return 0 - 1; }
+    if (cwd_key >= 0) { sys.close(cwd_key); }
+    cwd_key = k;
+    let is i64 as i with mut = 0;
+    while (i <= n) { cwd[i] = abs[i]; i = i + 1; }
     cwd_len = n;
-    // $PWD is how a relative name reaches a CHILD: the child has no directory
-    // of its own, so `cat $PWD/note.txt` is the explicit form of what other
-    // systems do behind your back.
+    // $PWD is the cwd's name, for expansion: `cat $PWD/note.txt` spells out
+    // what a relative name means.
     env_set(cast(*u8, "PWD"), 3, cast(*u8, &cwd[0]), cwd_len);
     return 0;
 }
@@ -841,6 +867,7 @@ fn glob_words() as void {
             // and never matched anything.
             let is [256]u8 as dir;
             let is i64 as dlen with mut = 0;
+            _cwd_sync();
             let is *u8 as prefix with mut = cast(*u8, &cwd[0]);
             let is i64 as plen0 with mut = cwd_len;
             if (slash >= 0) { prefix = pw; plen0 = slash + 1; }
@@ -1363,12 +1390,12 @@ fn exec(bg as i64, cmdline as *u8, cmdlen as i64,
                         fdacts[nact*2] = sys.KEY_TTY; fdacts[nact*2+1] = tty_child;
                         nact = nact + 1;
                     }
-                    // The directory the shell is in now: a relative path this
-                    // stage is given means here, and a later cd does not move
-                    // it. Its own copy, so no stage can change another's.
-                    let is i64 as dir_fd = prog.dir_handoff(cast(*u8, &cwd[0]), cwd_len);
-                    if (dir_fd >= 0) {
-                        fdacts[nact*2] = sys.KEY_DIR; fdacts[nact*2+1] = dir_fd;
+                    // The shell's directory, its own key handed on: a relative
+                    // path this stage is given means there, wherever a rename
+                    // moves it, and a later cd does not move it (cd makes a new
+                    // key; the stage keeps its reference to this one).
+                    if (cwd_key >= 0) {
+                        fdacts[nact*2] = sys.KEY_DIR; fdacts[nact*2+1] = cwd_key;
                         nact = nact + 1;
                     }
                     let is *i64 as av = grow.words(&av_g);
@@ -1387,7 +1414,6 @@ fn exec(bg as i64, cmdline as *u8, cmdlen as i64,
                     if (child_out >= 0 && child_out != term_w) { sys.close(child_out); }
                     if (err_file >= 0) { sys.close(err_file); err_file = 0 - 1; }
                     if (tty_child >= 0) { sys.close(tty_child); tty_child = 0 - 1; }
-                    if (dir_fd >= 0) { sys.close(dir_fd); }
                     let is i64 as added with mut = 0;
                     if (pid >= 0) {
                         added = jobs.add_pid(slot, pid);

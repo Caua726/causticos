@@ -1,0 +1,103 @@
+// dirkey.cst — KOBJ_DIR: a directory, held by what it is rather than by name.
+//
+// A shell hands each program the directory it was started in. That used to be
+// the directory's path, copied into a segment: rename the directory before the
+// program uses it and every relative name the program is given points at
+// nothing (bugs.md N124). A directory key holds the directory's mount and its
+// identity there (resolve's first cluster) — what the directory IS — and the
+// VFS asks the filesystem where it is each time a name is resolved under it
+// (vfs.dir_path), so the key follows the directory wherever it is moved.
+//
+// Removing the directory ends the key. vfs.rmdir calls forget() while it still
+// holds the filesystem lock, and a forgotten key resolves nothing: the cluster
+// it named may already hold a different directory. The VFS reads `gone` under
+// that same lock, so a resolution never sees a directory half removed.
+//
+// SYS_DIR_OPEN makes one, SYS_OPENAT opens a name under one, SYS_DIR_RESOLVE
+// says the absolute path a name under one has now. A key has no cursor and no
+// other state a holder changes, so one object serves every process handed it.
+// Self-contained like vfswatch: a list of live keys under one lock, walked only
+// by an rmdir.
+
+use "kobject.cst" as kobject;
+use "heap.cst" as heap;
+use "pmm.cst" as pmm;
+use "lock.cst" as lock;
+use "abi.cst" as abi;
+
+// All i64 (see the note on vfs.VfsFile).
+struct DirKey {
+    mount as i64;      // *vfs.VfsMount
+    first as i64;      // the directory's identity on that mount
+    gone as i64;       // 1 once the directory was removed
+    next as i64;       // *DirKey, the live list
+}
+
+let is kobject.KObjectOps as DIR_OPS with mut;
+let is i64 as g_head with mut = 0;       // *DirKey (0 = none)
+let is lock.TicketLock as g_lock with mut;
+
+fn init() as void {
+    DIR_OPS.close = fn_ptr(d_close);
+    return;
+}
+
+// A KOBJ_DIR for the directory (mount, first), or 0 when there is no memory.
+fn create(mount as i64, first as i64) as i64 {
+    let is i64 as d = heap.kmalloc(sizeof(DirKey), pmm.ALLOC_ZERO);
+    if (d == 0) { return 0; }
+    let is *DirKey as dp = cast(*DirKey, d);
+    dp.mount = mount;
+    dp.first = first;
+    dp.gone = 0;
+    let is i64 as ko = kobject.ko_alloc(kobject.KOBJ_DIR, &DIR_OPS, d);
+    if (ko == 0) { heap.kfree(d); return 0; }
+    let is i64 as fl = lock.acquire_irq(&g_lock);
+    dp.next = g_head;
+    g_head = d;
+    lock.release_irq(&g_lock, fl);
+    return ko;
+}
+
+// The DirKey behind `ko`, or 0 when it is not a directory key.
+fn of(ko as i64) as *DirKey {
+    if (kobject.ko_type(ko) != kobject.KOBJ_DIR) { return cast(*DirKey, 0); }
+    return cast(*DirKey, kobject.ko_priv(ko));
+}
+
+// The directory (mount, first) was removed: every key on it resolves nothing
+// from now on. Called by vfs.rmdir with the filesystem lock held.
+fn forget(mount as i64, first as i64) as void {
+    let is i64 as fl = lock.acquire_irq(&g_lock);
+    let is i64 as cur with mut = g_head;
+    while (cur != 0) {
+        let is *DirKey as dp = cast(*DirKey, cur);
+        if (dp.mount == mount && dp.first == first) { dp.gone = 1; }
+        cur = dp.next;
+    }
+    lock.release_irq(&g_lock, fl);
+    return;
+}
+
+fn d_close(priv as i64) as i64 {
+    if (priv == 0) { return abi.E_OK; }
+    let is i64 as fl = lock.acquire_irq(&g_lock);
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = g_head;
+    while (cur != 0 && cur != priv) {
+        prev = cur;
+        let is *DirKey as cp = cast(*DirKey, cur);
+        cur = cp.next;
+    }
+    if (cur == priv) {
+        let is *DirKey as me = cast(*DirKey, cur);
+        if (prev == 0) { g_head = me.next; }
+        else {
+            let is *DirKey as pp = cast(*DirKey, prev);
+            pp.next = me.next;
+        }
+    }
+    lock.release_irq(&g_lock, fl);
+    heap.kfree(priv);
+    return abi.E_OK;
+}

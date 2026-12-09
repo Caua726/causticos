@@ -62,9 +62,12 @@ Three things this is, and is not:
    you a key by going through the kernel, and everything after that — reading,
    writing, passing it to a child — happens through the key alone. There is no
    ambient cwd: the kernel keeps no directory per process. A shell keeps its own,
-   and at each spawn hands the child the directory it is in at that moment as a
-   segment, the key `sys.KEY_DIR`, which `prog.abspath` resolves relative paths
-   against; a later `cd` does not move a program already started. The `/dev` tree
+   as a directory key (`SYS_DIR_OPEN`), and at each spawn hands the child that key
+   as `sys.KEY_DIR`. The key holds the directory, not its path: the std opens a
+   relative name under it (`SYS_OPENAT`) and `prog.abspath` asks where a name under
+   it is now (`SYS_DIR_RESOLVE`), so a rename does not lose it and a removed
+   directory resolves nothing; a later `cd` does not move a program already
+   started. The `/dev` tree
    exists and is a mount like any other (`kernel/fs/devfs.cst`): it holds the nodes
    the kernel itself publishes — `null` today — and `open("/dev/null")` resolves
    against it. What `open` on a node gives you is a key to that node, not a path to

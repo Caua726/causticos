@@ -29,6 +29,7 @@ use "abi.cst"    as abi;
 use "kobject.cst" as kobject;
 use "lock.cst"    as lock;
 use "vfswatch.cst" as vfswatch;
+use "dirkey.cst"  as dirkey;
 use "mutex.cst"   as mutex;
 use "heap.cst"    as heap;
 
@@ -177,6 +178,12 @@ struct FileSystemOps {
                   *u8, i64, *ReaddirOut) as i32;
     // Fsync: barrier on the underlying device.
     sync as fn(*u8) as i32;
+    // Where a directory is now: the path, from the mount's root, of the
+    // directory whose identity (resolve's out_first) is given, into a buffer
+    // of the given size — its length, or a VFS error (VFS_ENOENT once it was
+    // removed). NULL where a directory cannot say; no directory key
+    // (dirkey.cst) can be made on such a filesystem.
+    dir_path as fn(*u8, i64, *u8, i64) as i64;
 }
 
 struct VfsMount {
@@ -830,7 +837,19 @@ fn rmdir_inner(path as *u8, path_len as i64) as i32 {
     let is i64 as ef_len with mut = rel_len;
     let is *u8 as ef_path with mut = rel;
     if (rel_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
-    return call(mnt.ops.rmdir, mnt.priv, ef_path, ef_len);
+    // Which directory goes, for the keys held on it: once it is removed its
+    // first cluster is free, and the next mkdir may take it.
+    let is i64 as pc with mut = 0;
+    let is i64 as first with mut = 0;
+    let is i64 as sz with mut = 0;
+    let is i32 as at with mut = 0;
+    let is i64 as ec with mut = 0;
+    let is i64 as eo with mut = 0;
+    let is i32 as found = call(mnt.ops.resolve, mnt.priv, ef_path, ef_len,
+                               &pc, &first, &sz, &at, &ec, &eo);
+    let is i32 as r = call(mnt.ops.rmdir, mnt.priv, ef_path, ef_len);
+    if (r == 0 && found == 0) { dirkey.forget(cast(i64, mnt), first); }
+    return r;
 }
 
 fn rename_inner(src as *u8, src_len as i64,
@@ -893,6 +912,7 @@ fn err_to_abi(rc as i64) as i64 {
     if (rc == cast(i64, VFS_ENOMEM))    { return abi.E_NOMEM; }
     if (rc == cast(i64, VFS_ETXTBSY))   { return abi.E_TXTBSY; }
     if (rc == cast(i64, VFS_EACCES))    { return abi.E_PERM; }
+    if (rc == cast(i64, VFS_ENOSYS))    { return abi.E_NOSYS; }
     return abi.E_INVAL;
 }
 
@@ -1032,6 +1052,94 @@ fn readdir(f as *VfsFile, out as *VfsDirEntry) as i32 {
     let is i32 as r = readdir_inner(f, out);
     mutex.release(&fs_lock);
     return r;
+}
+
+// ============================================================
+// Directories by identity — what a directory key (dirkey.cst) asks of the
+// VFS. A key holds a mount and the directory's identity on it, never a path:
+// a path is where the directory was, and a rename moves it. These ask the
+// filesystem where it is now (FileSystemOps.dir_path).
+// ============================================================
+
+// dir_locate: the mount and identity of the directory `path` names, for a
+// new key. 0, or VFS_ENOENT, VFS_ENOTDIR, or VFS_ENOSYS for a filesystem
+// whose directories cannot say where they are.
+fn dir_locate(path as *u8, path_len as i64, out_mount as *i64, out_first as *i64) as i32 {
+    if (path_len <= 0) { return VFS_EINVAL; }
+    mutex.acquire(&fs_lock);
+    let is i32 as r with mut = VFS_ENOENT;
+    let is i64 as rel_off with mut = 0;
+    let is *VfsMount as mnt = resolve_mount(path, path_len, &rel_off);
+    if (cast(i64, mnt) != 0) {
+        if (cast(i64, mnt.ops.dir_path) == 0) { r = VFS_ENOSYS; }
+        else {
+            let is *u8 as rel = cast(*u8, cast(i64, path) + rel_off);
+            let is i64 as ef_len with mut = path_len - rel_off;
+            let is *u8 as ef_path with mut = rel;
+            if (ef_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
+            let is i64 as pc with mut = 0;
+            let is i64 as first with mut = 0;
+            let is i64 as sz with mut = 0;
+            let is i32 as at with mut = 0;
+            let is i64 as ec with mut = 0;
+            let is i64 as eo with mut = 0;
+            r = call(mnt.ops.resolve, mnt.priv, ef_path, ef_len,
+                     &pc, &first, &sz, &at, &ec, &eo);
+            if (r == 0) {
+                if ((at & ATTR_DIR) == 0) { r = VFS_ENOTDIR; }
+                else { *out_mount = cast(i64, mnt); *out_first = first; }
+            }
+        }
+    }
+    mutex.release(&fs_lock);
+    return r;
+}
+
+// Where the keyed directory is now, as an absolute path into out (256 bytes):
+// its length or a VFS error. With fs_lock held, so `gone` and the directory's
+// entries are read as one moment: an rmdir sets gone under the same lock.
+fn _dir_path_locked(d as *dirkey.DirKey, out as *u8) as i64 {
+    if (d.gone != 0) { return cast(i64, VFS_ENOENT); }
+    let is *VfsMount as m = cast(*VfsMount, d.mount);
+    if (cast(i64, m.ops.dir_path) == 0) { return cast(i64, VFS_ENOSYS); }
+    let is [256]u8 as rel;
+    let is i64 as n = call(m.ops.dir_path, m.priv, d.first, cast(*u8, &rel[0]), 256);
+    if (n < 0) { return n; }
+    let is i64 as k with mut = 0;
+    if (m.path_len == 1) {                       // the "/" mount: its paths are the paths
+        while (k < n) { out[k] = rel[k]; k = k + 1; }
+        return n;
+    }
+    let is i64 as tail with mut = n;
+    if (n == 1) { tail = 0; }                    // the mount's own root: the mount path alone
+    if (m.path_len + tail > 255) { return cast(i64, VFS_EINVAL); }
+    while (k < m.path_len) { out[k] = m.path[k]; k = k + 1; }
+    let is i64 as j with mut = 0;
+    while (j < tail) { out[k + j] = rel[j]; j = j + 1; }
+    return m.path_len + tail;
+}
+
+// dir_join: the absolute path `rel` (rel_len bytes, a name relative to the
+// keyed directory; empty names the directory itself) has now, normalised —
+// no "." names, ".." taken back, never above "/" — into out (256 bytes). Its
+// length, or a VFS error: VFS_ENOENT once the directory was removed,
+// VFS_EINVAL for a result longer than a path may be.
+fn dir_join(d as *dirkey.DirKey, rel as *u8, rel_len as i64, out as *u8) as i64 {
+    let is [512]u8 as joined;
+    mutex.acquire(&fs_lock);
+    let is i64 as n = _dir_path_locked(d, cast(*u8, &joined[0]));
+    mutex.release(&fs_lock);
+    if (n < 0) { return n; }
+    let is i64 as total with mut = n;
+    if (rel_len > 0) {
+        joined[n] = cast(u8, 47);
+        let is i64 as i with mut = 0;
+        while (i < rel_len) { joined[n + 1 + i] = rel[i]; i = i + 1; }
+        total = n + 1 + rel_len;
+    }
+    let is i64 as c = vfswatch.canon(cast(*u8, &joined[0]), total, out);
+    if (c < 0) { return cast(i64, VFS_EINVAL); }
+    return c;
 }
 
 // Expose fs_lock acquire/release so the FAT32 driver can serialise the FEW
