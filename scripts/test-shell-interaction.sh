@@ -358,7 +358,7 @@ if grep -Eq '^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:sp
     fail "sleep remained in the process table after Ctrl+C"
 fi
 echo "interaction: Ctrl+C returned the prompt and reaped sleep"
-type_line 'ping -c 3 10.0.2.2 &'
+type_line 'hw net ping -c 3 10.0.2.2 &'
 sleep 0.2
 type_text 'echo background-output-preserved > /bg-preserved.out'
 sleep 1

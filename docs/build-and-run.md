@@ -347,6 +347,15 @@ into it after `/d` became `/e`. A program in a directory that was removed opens
 nothing by a relative name. Programs that start others — `run`, `find -exec` —
 hand on their own key.
 
+A program that takes hardware itself — `ping`, `netsnoop`, `aplay --direct`,
+`arecord`, a fullscreen program — needs the person at the prompt to grant it:
+`hw net ping 10.0.2.2`, `hw audio aplay --direct x.wav`, `hw net,audio cmd`. The
+classes are `net`, `audio` (`audio-out`, `audio-in`), `screen`, `keyboard`,
+`mouse` and `tablet`, and a shell can only give what it holds: a desktop terminal
+holds the network and the sound, the boot shell everything. Without `hw` the
+program is refused the device and says how to ask for it. `ifconfig` needs no
+grant: it asks netd, which holds the ports.
+
 `mkdir` reports the requested path and the kernel's reason for failure, such
 as `already exists`.
 

@@ -132,7 +132,7 @@ type_line() {
     mon "sendkey ret"
 }
 
-type_line "aplay --direct http://10.0.2.2:$PORT/stream-paced.wav"
+type_line "hw audio aplay --direct http://10.0.2.2:$PORT/stream-paced.wav"
 
 DONE=0
 for _ in $(seq 1 900); do

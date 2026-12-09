@@ -106,7 +106,7 @@ type_line() {
     mon "sendkey ret"
 }
 
-type_line "arecord -t $SECS /rec.wav"
+type_line "hw audio arecord -t $SECS /rec.wav"
 
 DONE=0
 for _ in $(seq 1 400); do

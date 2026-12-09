@@ -8,10 +8,10 @@ syscall lib) needs to talk to the kernel. Pairs with
 > Status: **v0, provisional** — numbers/layouts may still change until
 > self-host (then `ABI_MAJOR` gates incompatible changes). Source of truth:
 > `kernel/abi.cst` + the handlers in `kernel/sys/syshandlers.cst`.
-> **`SYS_COUNT = 64`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
+> **`SYS_COUNT = 65`** (syscall `N` exists iff `N < SYS_COUNT`; probe it via
 > `KERN_INFO`).
 >
-> All 64 are listed. §2 covers 0–26, §2b covers 27–63.
+> All 65 are listed. §2 covers 0–26, §2b covers 27–64.
 
 ---
 
@@ -60,7 +60,7 @@ Args are listed by register. "→" is the `rax` return.
 | 19 | `RENAME` | src | src_len | dst | dst_len | | 0 \| errno |
 | 20 | `STAT` | path | path_len | out | | | 0 \| errno (out = `VfsStat`) |
 | 21 | `READDIR` | fd | out | | | | 0 (entry) \| `E_NOENT` (end) (out = `VfsDirEntry`) |
-| 22 | `DEV_OPEN` | class | index | flags | | | fd \| errno |
+| 22 | `DEV_OPEN` | class | index | flags | | | fd \| errno — `E_PERM` unless the caller holds a hardware key covering the class (see `HW_NARROW`) |
 | 23 | `PRESENT` | fd | x | y | w | h | 0 \| errno |
 | 24 | `CHANNEL_CREATE` | out_ptr | | | | | 0; writes `[fd_a, fd_b]` (2×i64) \| errno |
 | 25 | `SURFACE_INFO` | fd | out | | | | 0; writes `{w,h,pitch,bpp,fmt}` (5×i64) \| errno |
@@ -111,6 +111,7 @@ whatever struct it fills.
 | 61 | `DIR_OPEN` | path, len | dir_fd \| errno — a directory key for the directory an absolute path names (`E_NOTDIR` for a file). It holds the directory, not the path: a name resolved under it means the same directory after a rename moved it (or one of its parents), and nothing (`E_NOENT`) once the directory was removed — not even a new directory made in its place |
 | 62 | `OPENAT` | dir_fd, path, len, flags | fd \| errno — `OPEN` for a name under a directory key, resolved where the directory is now (`.` and `..` taken, never above `/`); an absolute path is opened as it is. `E_NOTDIR` when `dir_fd` is no directory key, `E_NOENT` once its directory was removed (nothing is created then) |
 | 63 | `DIR_RESOLVE` | dir_fd, path, len, out, cap | len \| errno — the absolute path a name under a directory key has now, NUL-terminated into `out`; `len` 0 is the directory itself. `E_RANGE` when it does not fit in `cap`; errors as `OPENAT` |
+| 64 | `HW_NARROW` | hw_fd, mask | fd \| errno — a hardware key for part of the one at `hw_fd`, to hand a child: `mask` (bit `1 << class`) must be non-zero (`E_INVAL`) and lie inside the held key (`E_PERM`). A process may `DEV_OPEN` a class only while it holds a key covering it; the kernel makes one, covering every class (`HW_ALL`), and hands it to `/init` labelled `KEY_LABEL_HW` (12). Counting and describing devices needs no key |
 
 **Pointers are user virtual addresses**; the kernel copies in/out and
 validates them (bad pointer → `E_FAULT`). All sizes/counts are bytes unless
@@ -245,7 +246,7 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
 
-ABI_MAJOR = 0   ABI_MINOR = 10  KERN_INFO_SIZE = 48
+ABI_MAJOR = 0   ABI_MINOR = 11  KERN_INFO_SIZE = 48
 ```
 
 ---

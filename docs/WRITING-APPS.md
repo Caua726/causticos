@@ -167,7 +167,7 @@ The layers, pick the one you need:
 | `lib/netcli` | a `Conn`: `read`, `write`, `write_all`, `read_exact`, `close` |
 | `lib/http` | `build_request`, `read_head`, chunked bodies, redirects |
 | `lib/tls` | TLS 1.3 with certificate verification, over any `Conn` |
-| `DEV_NET` directly | raw ethernet frames — what `ping` uses for ICMP |
+| `DEV_NET` directly | raw ethernet frames — what `ping` uses for ICMP; it takes the card from netd, so it needs the card's key (`hw net ping ...`) |
 
 `wget` is the worked example that goes all the way up:
 
@@ -227,13 +227,15 @@ channel is an error, not a reason to take the hardware silently.
 **Directly** — `sys.dev_open(sys.DEV_AUDIO_OUT, dev, 0)` gives you the device
 itself: a DMA ring of PCM plus a control page, mapped into your address space.
 There is no mixer in the kernel, so **one holder at a time** — and the grab
-stack makes a second opener a takeover, not a refusal. Use this only when
-exclusive control is intentional.
+stack makes a second opener a takeover, not a refusal. Taking it needs a
+hardware key for the converter (`sys.KEY_HW`; `E_PERM` otherwise): a program
+gets one only from whoever starts it, and in a terminal that is the person
+typing, with `hw audio`. Use this only when exclusive control is intentional.
 
-`aplay --direct [-d INDEX] FILE.wav` opts into this takeover; `-d` without
-`--direct` is rejected. Releasing the device restores the previous holder,
-including a displaced `soundd`. `arecord` uses `DEV_AUDIO_IN` for capture,
-with the same mapped-ring shape.
+`hw audio aplay --direct [-d INDEX] FILE.wav` opts into this takeover; `-d`
+without `--direct` is rejected. Releasing the device restores the previous
+holder, including a displaced `soundd`. `arecord` uses `DEV_AUDIO_IN` for
+capture, with the same mapped-ring shape, and so runs as `hw audio arecord`.
 
 The direct `write` path owns the application cursor. Acquisition starts the
 clock immediately; `hw_ptr` identifies the period already in flight, not a

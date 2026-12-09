@@ -77,10 +77,15 @@ Three things this is, and is not:
    Granted, per-process namespaces — where even that first `open` resolves through a
    root you were handed — remain the direction. They are not built, and until they
    are, this paragraph says so.
-3. **Open, not sandboxed.** causticos is **not** a capability-lockdown OS. Any program
-   may *ask* for any resource. The real constraint on hardware is **physical
-   exclusivity, not permission**: a physical device has one owner at a time. **User >
-   OS** — the kernel does not forbid a program from acquiring hardware.
+3. **Hardware is taken with authority, and the person grants it.** Any program may
+   *ask* what devices there are; taking one needs a hardware key covering its class
+   (`kernel/sys/hwkey.cst`). The kernel makes one, covering everything, for `/init`,
+   which hands netd the network card and soundd the converter; the desktop hands its
+   terminals the network and the sound, and a terminal gives a command part of that
+   only when the person typing says so (`hw net ping 10.0.2.2`). **User > OS** still
+   holds — the person can grant a device to any program — but no program takes one
+   on its own: before, any program could, and `netsnoop` took the network away from
+   everyone (bugs.md N127).
 4. **No fork** (spawn instead). **No signals-as-magic** (events as readable fds).
    **No `ioctl`.** **No tty in the kernel.**
 
@@ -210,26 +215,31 @@ shell↔terminal, and all future IPC fall out of it.
 - **Not by path** — `dev_open` takes a class, and the class is a fact a driver
   declared, not a name in a tree. The `/dev` tree is not the acquisition path: it
   carries the kernel's own nodes (`/dev/null`, `kernel/fs/devfs.cst`), and opening
-  one of those is `open` through devfs, never `dev_open`. **Not
-  capability-monopoly** (no "only the root/compositor may acquire"). **Any program may
-  `dev_open` any device.**
+  one of those is `open` through devfs, never `dev_open`. **Acquiring needs a
+  hardware key** covering the class (`E_PERM` without one): `/init` receives one
+  covering every class (`KEY_HW`), every other key is narrowed from one a process
+  holds (`SYS_HW_NARROW`) and handed on at spawn. The terminal's `hw CLASSES cmd`
+  is how a person grants one command a device. Counting and describing devices
+  (`DEV_COUNT`, `QUERY_DEVS`, `DEV_INFO`) needs no key.
 - **Exclusive ownership, but preemptible.** One holder per physical device at a time
   (you cannot have two owners of the scanout, nor two readers of the raw key stream).
   A `dev_open` may **grab** the device from the current holder, forming a **stack**;
   on `close`/release ownership returns to the previous holder. The displaced holder is
   **notified** — its device-fd goes quiet/inactive until it regains ownership. The
   kernel only maintains the grab stack; *who grabs from whom* and the escape hatch to
-  break a stuck grab are **userspace policy**. *Stealing* a device is rudeness
-  (convention), not a kernel prohibition — **user > OS**.
+  break a stuck grab are **userspace policy**. Only a holder of the class's key can
+  grab at all, so a grab is a decision someone with the authority made.
 - **Handoff coexists.** A windowed app does *not* `dev_open` the keyboard; it
   **receives** a derived input channel + a surface from the compositor at spawn. A
   fullscreen app `dev_open`s the hardware directly. Both are first-class; the kernel
   forces neither.
-- **Network reporting:** `ifconfig` reads hardware state through `NET_INFO` and
-  obtains address, mask and gateway from the explicitly handed netd channel.
-  Netproto version 2 identifies `REQ_IFINFO` by device port index; `EV_IFINFO`
-  carries the address and mask/link in its header, followed by the 32-byte
-  driver name and an i64 gateway (40 payload bytes). An unconfigured interface
+- **Network reporting:** `ifconfig` asks netd, which holds the ports, over the
+  explicitly handed netd channel. Netproto version 3 identifies `REQ_IFINFO` by
+  device port index; `EV_IFINFO` carries the address and mask/link in its header,
+  followed by the 32-byte driver name, an i64 gateway and the port's 16 `NET_INFO`
+  words (168 payload bytes), so asking about the network does not take the card
+  from netd. Only a port netd does not serve is read from the card itself, which
+  needs the network card's key (`hw net ifconfig`). An unconfigured interface
   is distinct from a missing service or a failed query.
   Receive mode is reported by the driver, not inferred from the presence of a
   setter. E1000 starts with host filtering; virtio-net negotiates its control
@@ -293,9 +303,9 @@ shell↔terminal, and all future IPC fall out of it.
   client. The wterm turns those into xterm mouse reports (SGR/X10) on the child's
   stdin when a TUI enabled tracking — mouse-in-terminal with no kernel change.
 - **A fullscreen app may `dev_open` the keyboard/mouse itself** and read raw — no
-  compositor required. A game wanting raw mouse *is* the owner: exclusivity hands it
-  the raw stream, it does not exclude it. Either fullscreen (`dev_open(DEV_MOUSE)`) or,
-  inside a compositor, by requesting a grab.
+  compositor required — once it holds their key: a game wanting raw mouse *is* the
+  owner, and exclusivity hands it the raw stream. Either as what boots, or granted
+  them by whoever holds them (`hw keyboard,mouse game` in a shell that may give them).
 
 ---
 

@@ -105,8 +105,9 @@ type_line() {
 }
 
 # Typed at the real prompt, like a person would. That also covers the shell
-# handing a fresh device fd to a child, which no in-guest self-test reaches.
-type_line "aplay --direct /tone.wav"
+# handing a fresh device fd to a child, which no in-guest self-test reaches —
+# and granting it the converter, which takes `hw` (bugs.md N127).
+type_line "hw audio aplay --direct /tone.wav"
 
 DONE=0
 for _ in $(seq 1 400); do

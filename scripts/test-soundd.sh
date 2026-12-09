@@ -143,7 +143,7 @@ for _ in $(seq 1 200); do
 done
 [ "$N" -ge $((JOINED0 + 2)) ] || { echo "FAIL: the two players never both joined soundd"; tr -d '\000' < "$LOG" | grep -E "soundd|aplay" | tail -8; exit 1; }
 sleep 1.0
-type_line "aplay --direct /low.wav"
+type_line "hw audio aplay --direct /low.wav"
 
 # And wait for the whole thing to finish.
 for _ in $(seq 1 300); do
