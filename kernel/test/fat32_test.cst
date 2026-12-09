@@ -1,9 +1,13 @@
 // fat32_test.cst — the FAT32 self-tests a `selftest` boot runs on the root
 // volume before it is published: read back the seeded HELLO.TXT and
 // BIGFILE.BIN, a create / read-back / unlink round trip, then mkdir, rename
-// and rmdir. They write to the volume, which is why they are opt-in.
+// and rmdir. They write to the volume, which is why they are opt-in. With a
+// second volume mounted, self_test_two checks the two keep to themselves.
 
 use "serial.cst"  as serial;
+use "storage.cst" as storage;
+use "heap.cst"    as heap;
+use "pmm.cst"     as pmm;
 use "util.cst"    as util;
 use "rtc.cst"     as rtc;
 use "fat32_vol.cst" as fatvol;
@@ -569,4 +573,205 @@ fn self_test_dirs(v as *fatvol.Fat32Volume) as void {
     }
     serial.println("fat32.test: rmdir empty OK", 26);
     serial.println("fat32.test: ALL PHASE-6 TESTS PASS", 34);
+}
+
+// ============================================================
+// self_test_two — two volumes mounted at once share nothing. Each check picks
+// the case where sharing would show: the same cluster number on both, so a FAT
+// sector or a file's clusters taken from the wrong volume answer wrongly instead
+// of going unnoticed. Runs on real disks, under fs_lock, and leaves /same.txt on
+// both so the host can read them after power-off (scripts/test-fat-two.sh).
+// ============================================================
+
+// 129 clusters at 512 bytes: more than the 128 entries of one FAT sector, so the
+// chain always crosses a sector and the walk has to miss the cache.
+let is i64 as TWO_BYTES = 66048;
+let is i64 as TWO_STEP = 4096;
+let is i64 as TWO_TAG_A = 0x41;
+let is i64 as TWO_TAG_B = 0xB7;
+
+// The byte at `off` of the file on the volume with this tag. The tags differ, so
+// the two files differ at every offset.
+fn _two_byte(tag as i64, off as i64) as i64 {
+    return (off + (off >> 8) + tag) & 0xFF;
+}
+
+fn _two_fail(what as *u8, len as i64) as void {
+    serial.print("fat32.test: TWO VOLUMES FAIL: ", 30);
+    serial.println(what, len);
+}
+
+// The lowest cluster at or after `from` that is free on both volumes, or 0.
+fn _two_common_free(a as *fatvol.Fat32Volume, b as *fatvol.Fat32Volume, from as i64) as i64 {
+    let is i64 as c with mut = from;
+    while (c < a.cluster_count + 2 && c < b.cluster_count + 2) {
+        if (fatvol.fat_read(a, c) == 0 && fatvol.fat_read(b, c) == 0) { return c; }
+        c = c + 1;
+    }
+    return 0;
+}
+
+// Read [off, off+n) of the chain at `first`, cluster by cluster through the
+// file's cursor, and compare with what this volume's file holds. 0, or how many
+// bytes differ; -1 on a read error.
+fn _two_check(v as *fatvol.Fat32Volume, first as i64, off as i64, n as i64,
+              tag as i64, h as *i64, buf as *u8) as i64 {
+    let is i64 as cs = v.cluster_size_bytes;
+    let is i64 as pos with mut = off;
+    let is i64 as bad with mut = 0;
+    while (pos < off + n) {
+        let is i64 as c = fatvol.walk_to(v, first, pos / cs, h, 0);
+        if (c < 2) { return 0 - 1; }
+        if (fatvol.cluster_read(v, c, buf) != 0) { return 0 - 1; }
+        let is i64 as k with mut = pos % cs;
+        while (k < cs && pos < off + n) {
+            if (cast(i64, buf[k]) != _two_byte(tag, pos)) { bad = bad + 1; }
+            k = k + 1;
+            pos = pos + 1;
+        }
+    }
+    return bad;
+}
+
+// The FAT entry of `cluster` as the disk has it now, past the cache: -1 on a
+// read error.
+fn _two_on_disk(v as *fatvol.Fat32Volume, cluster as i64, buf as *u8) as i64 {
+    let is i64 as off = cluster * 4;
+    if (storage.read_lba(v.dev, v.fat_active_lba + off / v.bytes_per_sector, 1, buf) != 0) {
+        return 0 - 1;
+    }
+    return fatvol.read_u32(buf, off % v.bytes_per_sector) & 0x0FFFFFFF;
+}
+
+fn _two_create(v as *fatvol.Fat32Volume, tag as i64, data as *u8, start as i64) as i32 {
+    let is i64 as i with mut = 0;
+    while (i < TWO_BYTES) { data[i] = cast(u8, _two_byte(tag, i)); i = i + 1; }
+    v.alloc_next = start;
+    return fatent.file_create(v, cast(*u8, "/same.txt"), 9, data, TWO_BYTES);
+}
+
+fn self_test_two(a as *fatvol.Fat32Volume, b as *fatvol.Fat32Volume) as void {
+    let is i64 as data_mem = heap.kmalloc(TWO_BYTES, cast(i32, pmm.ALLOC_ZERO));
+    let is i64 as rbuf_virt = fatvol.alloc_dma_page();
+    if (data_mem == 0 || rbuf_virt == 0) {
+        _two_fail(cast(*u8, "no memory for the test"), 22);
+        return;
+    }
+    let is *u8 as rbuf = cast(*u8, rbuf_virt);
+
+    // The same first cluster on both, picked rather than assumed: the root may
+    // have just been through the gauntlet, so its free space need not match.
+    let is i64 as start = _two_common_free(a, b, 3);
+    if (start == 0) { _two_fail(cast(*u8, "no cluster free on both"), 23); return; }
+    if (_two_create(a, TWO_TAG_A, cast(*u8, data_mem), start) != 0) {
+        _two_fail(cast(*u8, "create on the first volume"), 26);
+        return;
+    }
+    if (_two_create(b, TWO_TAG_B, cast(*u8, data_mem), start) != 0) {
+        _two_fail(cast(*u8, "create on the second volume"), 27);
+        return;
+    }
+    heap.kfree(data_mem);
+
+    let is i64 as ca with mut = 0;
+    let is i64 as cb with mut = 0;
+    let is i64 as sz with mut = 0;
+    let is i32 as at with mut = 0;
+    if (fatdir.dir_find(a, a.root_cluster, cast(*u8, "same.txt"), 8, &ca, &sz, &at) != 0
+        || fatdir.dir_find(b, b.root_cluster, cast(*u8, "same.txt"), 8, &cb, &sz, &at) != 0) {
+        _two_fail(cast(*u8, "/same.txt not found after create"), 32);
+        return;
+    }
+    if (ca != start || cb != start) {
+        serial.print("fat32.test: wanted cluster ", 27);
+        util.print_num(start);
+        serial.print(", got ", 6);
+        util.print_num(ca);
+        serial.print(" and ", 5);
+        util.print_num(cb);
+        serial.println("", 0);
+        _two_fail(cast(*u8, "the files do not share a first cluster"), 38);
+        return;
+    }
+
+    // Interleaved: each read leaves the other volume's sector in the way if the
+    // FAT cache or the cluster buffer were shared.
+    let is [4]i64 as ha;
+    let is [4]i64 as hb;
+    let is i64 as z with mut = 0;
+    while (z < 4) { ha[z] = 0; hb[z] = 0; z = z + 1; }
+    let is i64 as off with mut = 0;
+    while (off < TWO_BYTES) {
+        let is i64 as step with mut = TWO_STEP;
+        if (step > TWO_BYTES - off) { step = TWO_BYTES - off; }
+        if (_two_check(a, ca, off, step, TWO_TAG_A, cast(*i64, &ha[0]), rbuf) != 0) {
+            _two_fail(cast(*u8, "the first volume's file reads wrong"), 35);
+            return;
+        }
+        if (_two_check(b, cb, off, step, TWO_TAG_B, cast(*i64, &hb[0]), rbuf) != 0) {
+            _two_fail(cast(*u8, "the second volume's file reads wrong"), 36);
+            return;
+        }
+        off = off + step;
+    }
+    serial.println("fat32.test: two volumes, same cluster, own bytes OK", 51);
+
+    // One cluster taken on the first volume and free on the second: the cached
+    // FAT sector has the same index on both and must answer for its own volume.
+    // Allocating there changes nothing the second volume counts or remembers.
+    let is i64 as x = _two_common_free(a, b, 3);
+    if (x == 0) { _two_fail(cast(*u8, "no cluster free on both"), 23); return; }
+    let is i64 as free_b = b.free_clusters;
+    let is i64 as gen_b = b.chain_gen;
+    a.alloc_next = x;
+    if (fatvol.cluster_alloc(a) != x) { _two_fail(cast(*u8, "alloc on the first volume"), 25); return; }
+    if (b.free_clusters != free_b) {
+        _two_fail(cast(*u8, "allocating on one changed the other's free count"), 48);
+        return;
+    }
+    if (fatvol.fat_read(a, x) == 0 || fatvol.fat_read(b, x) != 0 || fatvol.fat_read(a, x) == 0) {
+        _two_fail(cast(*u8, "a FAT entry answered for the wrong volume"), 41);
+        return;
+    }
+    if (fatvol.cluster_free(a, x) != 0) { _two_fail(cast(*u8, "free on the first volume"), 24); return; }
+    if (b.chain_gen != gen_b) {
+        _two_fail(cast(*u8, "freeing on one moved the other's cursors"), 40);
+        return;
+    }
+    serial.println("fat32.test: two volumes, a FAT entry each OK", 44);
+
+    // A batch open on the first volume defers the first volume's FAT and no
+    // other: the second's entry is on its disk at once, the first's only at the
+    // end of the batch.
+    let is i64 as y = _two_common_free(a, b, 3);
+    if (y == 0) { _two_fail(cast(*u8, "no cluster free on both"), 23); return; }
+    a.alloc_next = y;
+    b.alloc_next = y;
+    fatvol.fat_batch_begin(a);
+    let is i64 as ya = fatvol.cluster_alloc(a);
+    let is i64 as yb = fatvol.cluster_alloc(b);
+    let is i64 as disk_b = _two_on_disk(b, y, rbuf);
+    let is i64 as disk_a = _two_on_disk(a, y, rbuf);
+    let is i32 as endrc = fatvol.fat_batch_end(a);
+    let is i64 as disk_a2 = _two_on_disk(a, y, rbuf);
+    if (ya != y || yb != y || endrc != 0) { _two_fail(cast(*u8, "alloc inside the batch"), 22); return; }
+    if (disk_b == 0 || disk_b < 0) {
+        _two_fail(cast(*u8, "a batch on one deferred the other's writes"), 42);
+        return;
+    }
+    if (disk_a != 0) {
+        _two_fail(cast(*u8, "the batch did not defer its own volume"), 38);
+        return;
+    }
+    if (disk_a2 == 0 || disk_a2 < 0) {
+        _two_fail(cast(*u8, "the end of the batch did not write it out"), 41);
+        return;
+    }
+    if (fatvol.cluster_free(a, y) != 0 || fatvol.cluster_free(b, y) != 0) {
+        _two_fail(cast(*u8, "freeing the batch's clusters"), 28);
+        return;
+    }
+    serial.println("fat32.test: two volumes, a batch each OK", 40);
+    pmm.free_pages(pmm.phys_to_pfn(rbuf_virt - pmm.hhdm), cast(i32, 0));
+    serial.println("fat32.test: TWO VOLUMES PASS", 28);
 }
