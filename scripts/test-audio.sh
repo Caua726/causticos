@@ -153,12 +153,17 @@ echo "recorded: $(stat -c%s "$WAV") bytes"
 
 # Direct PCM must reach the DAC in full, including the first in-flight-period
 # boundary. Pitch/length tolerances alone hid a silently discarded period.
-"$PY" - "$TONE" "$WAV" <<'PY'
+#
+# PCM_TAIL_SLACK frames may be missing from the very end, and none from anywhere
+# else. It is for a device that fetches ahead of its converter and drops what it
+# fetched when stopped: test-hda.sh says why that is QEMU's intel-hda.
+"$PY" - "$TONE" "$WAV" "${PCM_TAIL_SLACK:-0}" <<'PY'
 import runpy
 import sys
 read_wav = runpy.run_path("scripts/check-wav.py")["read_wav"]
 source_rate, source_channels, source_bits, expected = read_wav(sys.argv[1])
 rate, channels, bits, recorded = read_wav(sys.argv[2])
+slack = int(sys.argv[3])
 if (rate, channels, bits) != (source_rate, source_channels, source_bits):
     sys.exit("FAIL: direct PCM format changed")
 for channel, source in enumerate(expected):
@@ -169,11 +174,12 @@ for channel, source in enumerate(expected):
         sys.exit(f"FAIL: channel {channel} has no complete source onset")
     start = heard_first - source_first
     heard = captured[start:start + len(source)]
-    if heard != source:
-        mismatch = next((i for i, (a, b) in enumerate(zip(heard, source)) if a != b),
-                        min(len(heard), len(source)))
+    mismatch = next((i for i, (a, b) in enumerate(zip(heard, source)) if a != b),
+                    min(len(heard), len(source)))
+    if mismatch < len(source) - slack:
         sys.exit(f"FAIL: channel {channel} PCM differs at source frame {mismatch}")
-    print(f"  ok   channel {channel} all {len(source)} source frames reached the DAC exactly")
+    print(f"  ok   channel {channel} the first {mismatch} of {len(source)} source frames "
+          f"reached the DAC exactly")
 PY
 
 echo "=== audio: PASS ==="

@@ -120,13 +120,17 @@ else
 fi
 
 # The sound card. virtio-sound is what every ordinary run boots on, and hda is
-# Intel HD Audio for the tests of kernel/drivers/hda.cst.
+# Intel HD Audio for the tests of kernel/drivers/hda.cst. Under `wav` the codec is
+# output-only, for the reason QEMU_SND_STREAMS is 1 above: hda-duplex there says it
+# cannot open an ADC and still offers the guest a capture stream with no clock.
 QEMU_SND_DEVICE="${QEMU_SND_DEVICE:-virtio}"
 case "$QEMU_SND_DEVICE" in
     virtio)
         QEMU_SND_ARGS=(-device "virtio-sound-pci,audiodev=snd0,streams=$QEMU_SND_STREAMS,disable-legacy=on,disable-modern=off") ;;
     hda)
-        QEMU_SND_ARGS=(-device intel-hda -device "hda-duplex,audiodev=snd0") ;;
+        _hda_codec=hda-duplex
+        if [ -n "$QEMU_WAV" ]; then _hda_codec=hda-output; fi
+        QEMU_SND_ARGS=(-device intel-hda -device "$_hda_codec,audiodev=snd0") ;;
     *)
         echo "qemu-args: QEMU_SND_DEVICE is '$QEMU_SND_DEVICE'; it takes virtio or hda" >&2
         exit 1 ;;

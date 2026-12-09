@@ -11,6 +11,21 @@
 // this file is taken from Linux, which is GPL and which this MIT tree may read
 // only to understand the hardware.
 //
+// ONE INTERRUPT IS ONE PERIOD. The ring audio.cst hands down is cut into periods,
+// one buffer descriptor each, each asking for an interrupt on completion, so the
+// contract with audio.irq_period holds by construction. The position register
+// (LPIB) is never read: the owner's HDMI controller is one of those where the
+// interrupt can arrive before LPIB has moved (Linux logs "IRQ timing workaround"
+// for it), and a count of interrupts has no such problem.
+//
+// THE PATH. A codec is a graph of widgets, and sound leaves through a pin only if
+// every widget from the converter to that pin is awake, connected and unmuted.
+// Which one is chosen, and everything it saw on the way, goes to the serial: on a
+// real machine that dump is what gets compared with /proc/asound/card*/codec#* on
+// Linux when the path looks right and the room is silent. There is no per-model
+// fixup here (no GPIO for an external amp, no corrected pin defaults), so that
+// case is expected on some machines.
+//
 // VERBS BY POLLING. Every verb is sent from a thread (the bind) and waited for
 // with a deadline, so the RIRB interrupt stays off. That is not a shortcut: the
 // answer is needed before the next step anyway, and it means the only interrupt
@@ -27,6 +42,10 @@ use "sched.cst" as sched;
 use "timer.cst" as timer;
 use "util.cst" as util;
 use "cmdline.cst" as cmdline;
+use "heap.cst" as heap;
+use "pmm.cst" as pmm;
+use "audio.cst" as audio;
+use "abi.cst" as abi;
 
 // ---- controller registers ----
 
@@ -66,8 +85,39 @@ let is i64 as RESP_UNSOL    = 0x10;  // upper word of a response
 // ---- stream registers ----
 
 let is i64 as SD_CTL0 = 0x00;        // 8 bits: SRST 0, RUN 1, IOCE 2, FEIE 3, DEIE 4
+let is i64 as SD_CTL2 = 0x02;        // 8 bits: stream tag in 7:4
 let is i64 as SD_STS  = 0x03;        // 8 bits: BCIS 2, FIFOE 3, DESE 4, write 1 to clear
-let is i64 as STS_ALL = 0x1C;
+let is i64 as SD_CBL  = 0x08;
+let is i64 as SD_LVI  = 0x0C;        // 16 bits
+let is i64 as SD_FMT  = 0x12;        // 16 bits
+let is i64 as SD_BDPL = 0x18;
+let is i64 as SD_BDPU = 0x1C;
+
+let is i64 as CTL_SRST = 0x01;
+let is i64 as CTL_RUN  = 0x02;
+let is i64 as CTL_INTS = 0x1C;       // IOCE, FEIE, DEIE
+let is i64 as STS_BCIS = 0x04;
+let is i64 as STS_FIFOE = 0x08;
+let is i64 as STS_DESE = 0x10;
+let is i64 as STS_ALL  = 0x1C;
+
+let is i64 as INTCTL_GIE = 0x80000000;
+let is i64 as INT_STREAMS = 0x3FFFFFFF;
+
+let is i64 as FMT_48K_S16_STEREO = 0x0011;
+let is i64 as BDL_IOC = 1;
+
+// The rest of the ring page: CORB at 0, RIRB at 1024, then a descriptor list for
+// each direction. 32 entries is well over the 14 periods audio.cst uses.
+let is i64 as BDL_OFFSET = 3072;
+let is i64 as BDL_BYTES  = 512;
+let is i64 as BDL_MAX    = 32;
+
+// A stream's index picks its registers and its INTCTL bit. Its tag is a different
+// thing: the name it goes by on the link, which the codec and CTL2 share, and which
+// must not be 0.
+let is i64 as TAG_OUT = 1;
+let is i64 as TAG_IN  = 2;
 
 // ---- PCI configuration registers, by vendor ----
 
@@ -83,7 +133,72 @@ let is i64 as CGCTL_MISCBDCGE = 0x40;
 // ---- verbs ----
 
 let is i64 as V_GET_PARAM = 0xF0000;
+let is i64 as V_SET_FORMAT   = 0x20000;   // 4-bit verb, 16-bit payload
+let is i64 as V_SET_AMP      = 0x30000;   // same
+let is i64 as V_SET_SELECT   = 0x70100;
+let is i64 as V_SET_POWER    = 0x70500;   // payload 0 is D0
+let is i64 as V_SET_STREAM   = 0x70600;
+let is i64 as V_SET_PIN      = 0x70700;
+let is i64 as V_SET_EAPD     = 0x70C00;
+let is i64 as V_GET_CONNS    = 0xF0200;
+let is i64 as V_GET_PIN      = 0xF0700;
+let is i64 as V_GET_EAPD     = 0xF0C00;
+let is i64 as V_GET_CONFIG   = 0xF1C00;
+
 let is i64 as P_VENDOR_ID = 0x00;
+let is i64 as P_SUBNODES  = 0x04;
+let is i64 as P_FN_TYPE   = 0x05;
+let is i64 as P_WIDGET    = 0x09;
+let is i64 as P_PCM       = 0x0A;
+let is i64 as P_FORMATS   = 0x0B;
+let is i64 as P_PINCAPS   = 0x0C;
+let is i64 as P_IN_AMP    = 0x0D;
+let is i64 as P_CONN_LEN  = 0x0E;
+let is i64 as P_OUT_AMP   = 0x12;
+
+// Widget capabilities (parameter 0x09). The type is bits 23:20.
+let is i64 as W_OUTPUT   = 0;
+let is i64 as W_INPUT    = 1;
+let is i64 as W_MIXER    = 2;
+let is i64 as W_SELECTOR = 3;
+let is i64 as W_PIN      = 4;
+let is i64 as CAP_IN_AMP  = 0x002;
+let is i64 as CAP_OUT_AMP = 0x004;
+let is i64 as CAP_AMP_OVRD = 0x008;
+let is i64 as CAP_FMT_OVRD = 0x010;
+let is i64 as CAP_CONN    = 0x100;
+let is i64 as CAP_DIGITAL = 0x200;
+
+let is i64 as PINCAP_HP   = 0x08;
+let is i64 as PINCAP_OUT  = 0x10;
+let is i64 as PINCAP_IN   = 0x20;
+let is i64 as PINCAP_EAPD = 0x10000;
+
+let is i64 as PIN_HP  = 0x80;
+let is i64 as PIN_OUT = 0x40;
+let is i64 as PIN_IN  = 0x20;
+let is i64 as PIN_KEEP = 0x18;            // everything but HP, OUT, IN and vref
+
+// Default device, bits 23:20 of the configuration default.
+let is i64 as DEV_LINE_OUT = 0;
+let is i64 as DEV_SPEAKER  = 1;
+let is i64 as DEV_HP       = 2;
+let is i64 as DEV_CD       = 3;
+let is i64 as DEV_LINE_IN  = 8;
+let is i64 as DEV_MIC      = 10;
+
+let is i64 as PCM_16BIT = 0x20000;
+let is i64 as PCM_48K   = 0x40;
+let is i64 as FORMATS_PCM = 1;
+
+let is i64 as AMP_OUT   = 0x8000;
+let is i64 as AMP_IN    = 0x4000;
+let is i64 as AMP_BOTH  = 0x3000;         // left and right
+let is i64 as AMP_MUTE  = 0x80;
+
+let is i64 as MAX_NODES = 128;            // ids a function group can have here
+let is i64 as MAX_CONNS = 32;             // FreeBSD's HDA_MAX_CONNS
+let is i64 as MAX_DEPTH = 10;
 
 // ---- deadlines ----
 
@@ -103,6 +218,7 @@ let is i64 as MAX_CTRLS = 4;
 
 struct HdaCtrl {
     present  as i64;     // brought up and answering; the interrupt path keys on it
+    index    as i64;     // in ctrls[]; its two streams are strms[index*2], [index*2+1]
     mmio     as i64;
     hw       as i64;     // *driver.Hardware
     vendor   as i64;
@@ -116,10 +232,73 @@ struct HdaCtrl {
     corb_wp  as i64;
     rirb_n   as i64;
     rirb_rp  as i64;
-    lk       as lock.TicketLock;
+    got_out  as i64;     // a path was chosen for this direction, or the table was full
+    got_in   as i64;
+    nstreams as i64;     // what audio.register actually took
+    pins_analog  as i64; // pins that exist, by kind, to say why there is no path
+    pins_digital as i64;
+    lk       as lock.TicketLock;     // INTCTL, which two streams share
+}
+
+struct HdaStream {
+    ctrl         as i64; // *HdaCtrl
+    present      as i64;
+    input        as i64;
+    index        as i64; // absolute: inputs count from 0, outputs from ISS
+    regs         as i64; // this stream's register offset
+    tag          as i64;
+    audio_index  as i64;
+    bdl_virt     as i64;
+    bdl_phys     as i64;
+    ring_bytes   as i64;
+    period_count as i64;
+    err_logged   as i64;
+}
+
+// One widget. Everything a function group walk needs, and the breadth-first search
+// keeps its working state here too.
+struct HdaNode {
+    nid     as i64;
+    caps    as i64;
+    kind    as i64;
+    pincaps as i64;
+    config  as i64;
+    conv_ok as i64;      // a converter that does 48 kHz, 16 bit, PCM
+    nconns  as i64;
+    conns   as [32]i64;  // == MAX_CONNS
+    seen    as i64;
+    parent  as i64;
+    via     as i64;      // index of this node in the parent's connection list
+    depth   as i64;
+    qnext   as i64;
+}
+
+// One walk of one function group, on the bind's stack.
+struct HdaWalk {
+    c      as i64;       // *HdaCtrl
+    cad    as i64;
+    fg     as i64;
+    start  as i64;
+    count  as i64;
+    nodes  as i64;       // array of HdaNode, from the heap
+    dead   as i64;       // a verb went unanswered; the rest of the walk is off
+    out_amp as i64;      // the group's defaults
+    in_amp  as i64;
+    pcm     as i64;
+    formats as i64;
+}
+
+// A route. nids[0] is where the search began, the pin for output and the converter
+// for input, and via[k] is the index of nids[k+1] in nids[k]'s connection list.
+struct HdaPath {
+    n    as i64;
+    nids as [12]i64;     // > MAX_DEPTH + 1
+    via  as [12]i64;
 }
 
 let is [4]HdaCtrl as ctrls with mut;    // == MAX_CTRLS
+let is [8]HdaStream as strms with mut;  // two per controller
+let is [8]audio.AudioDevice as ads with mut;
 let is i64 as nctrl with mut = 0;
 
 let is ksym.KSym as ksym_bind;
@@ -562,7 +741,654 @@ fn hda_irq(hw as *driver.Hardware, ctx as *u8) as i32 {
         wr32(c, R_INTCTL, 0);
         return 1;
     }
+    // Only stream bits mean anything: the controller status bit (30) comes from the
+    // RIRB flag rings_setup raises, with its interrupt off, and can read set on
+    // another device's interrupt.
+    if ((sts & INT_STREAMS) == 0) { return 0; }
+    let is i64 as handled with mut = 0;
+    let is i64 as k with mut = 0;
+    while (k < 2) {
+        let is *HdaStream as s = &strms[c.index * 2 + k];
+        if (s.present != 0 && (sts & (cast(i64, 1) << s.index)) != 0) {
+            handled = 1;
+            let is i64 as st = rd8(c, s.regs + SD_STS);
+            // Clear before audio.irq_period, so a period finishing during the call
+            // sets the bit again and is seen instead of wiped out.
+            wr8(c, s.regs + SD_STS, st & STS_ALL);
+            // What a real machine reports and QEMU never will, once a run: a flood
+            // of these from an interrupt handler would be its own outage.
+            if ((st & (STS_FIFOE | STS_DESE)) != 0 && s.err_logged == 0) {
+                s.err_logged = 1;
+                if ((st & STS_FIFOE) != 0) {
+                    say_reg(c, "stream FIFO error", 17, s.regs + SD_STS, st);
+                } else {
+                    say_reg(c, "stream descriptor error", 23, s.regs + SD_STS, st);
+                }
+            }
+            // No lock of this driver is held here, on purpose: the rule and the
+            // reason are at vsnd.cst:io_drain.
+            if ((st & STS_BCIS) != 0) { audio.irq_period(s.audio_index); }
+        }
+        k = k + 1;
+    }
+    return cast(i32, handled);
+}
+
+// ============================================================
+// The audio.AudioDevice vtable
+// ============================================================
+
+fn ad_set_buffer(priv as *u8, ring_phys as i64, ring_bytes as i64,
+                 period_bytes as i64) as i64 {
+    let is *HdaStream as s = cast(*HdaStream, priv);
+    if (s.present == 0) { return 0 - 1; }
+    // The controller transfers in 128-byte units. 2048 is a multiple; check, since
+    // what it does with anything else is not something to learn from a recording.
+    if (period_bytes <= 0 || (period_bytes % 128) != 0 || (ring_bytes % period_bytes) != 0) {
+        return 0 - 2;
+    }
+    let is i64 as n = ring_bytes / period_bytes;
+    if (n < 2 || n > BDL_MAX) { return 0 - 3; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as e = s.bdl_virt + i * 16;
+        let is i64 as a = ring_phys + i * period_bytes;
+        mem_wr32(e + 0, a & 0xFFFFFFFF);
+        mem_wr32(e + 4, (a >> 32) & 0xFFFFFFFF);
+        mem_wr32(e + 8, period_bytes);
+        mem_wr32(e + 12, BDL_IOC);
+        i = i + 1;
+    }
+    asm("mfence\n");
+    s.ring_bytes = ring_bytes;
+    s.period_count = n;
+    return 0;
+}
+
+// Everything the stream knows, SRST clears (FreeBSD's hdac_stream_reset waits both
+// ways): format and descriptor list included. So this programs them after it, every
+// time, which is also what puts the engine back at ring position zero as the
+// vtable requires.
+fn ad_start(priv as *u8) as i64 {
+    let is *HdaStream as s = cast(*HdaStream, priv);
+    if (s.present == 0) { return 0 - 1; }
+    if (s.period_count == 0) { return 0 - 1; }
+    let is *HdaCtrl as c = cast(*HdaCtrl, s.ctrl);
+    let is i64 as sd = s.regs;
+
+    wr8(c, sd + SD_CTL0, rd8(c, sd + SD_CTL0) | CTL_SRST);
+    if (wait8(c, sd + SD_CTL0, CTL_SRST, CTL_SRST, HW_DEADLINE_NS) != 0) {
+        say_reg(c, "stream will not enter reset", 27, sd + SD_CTL0, rd8(c, sd + SD_CTL0));
+        return 0 - 2;
+    }
+    wr8(c, sd + SD_CTL0, rd8(c, sd + SD_CTL0) & (0xFF - CTL_SRST));
+    if (wait8(c, sd + SD_CTL0, CTL_SRST, 0, HW_DEADLINE_NS) != 0) {
+        say_reg(c, "stream will not leave reset", 27, sd + SD_CTL0, rd8(c, sd + SD_CTL0));
+        return 0 - 3;
+    }
+
+    wr32(c, sd + SD_CBL, s.ring_bytes);
+    wr16(c, sd + SD_LVI, s.period_count - 1);
+    wr16(c, sd + SD_FMT, FMT_48K_S16_STEREO);
+    wr32(c, sd + SD_BDPL, s.bdl_phys & 0xFFFFFFFF);
+    wr32(c, sd + SD_BDPU, (s.bdl_phys >> 32) & 0xFFFFFFFF);
+    wr8(c, sd + SD_CTL2, (rd8(c, sd + SD_CTL2) & 0x0F) | (s.tag << 4));
+    wr8(c, sd + SD_STS, STS_ALL);
+    s.err_logged = 0;
+
+    let is i64 as fl = lock.acquire_irq(&c.lk);
+    wr32(c, R_INTCTL, rd32(c, R_INTCTL) | INTCTL_GIE | (cast(i64, 1) << s.index));
+    lock.release_irq(&c.lk, fl);
+
+    wr8(c, sd + SD_CTL0, rd8(c, sd + SD_CTL0) | CTL_INTS | CTL_RUN);
+    return 0;
+}
+
+// Waits for RUN to read 0 (Serenity does; FreeBSD does not). The ring may be
+// pointed somewhere else right after this returns, and an engine still fetching
+// would be reading the last holder's descriptors.
+fn ad_stop(priv as *u8) as i64 {
+    let is *HdaStream as s = cast(*HdaStream, priv);
+    if (s.present == 0) { return 0 - 1; }
+    let is *HdaCtrl as c = cast(*HdaCtrl, s.ctrl);
+    let is i64 as sd = s.regs;
+    wr8(c, sd + SD_CTL0, rd8(c, sd + SD_CTL0) & (0xFF - (CTL_RUN | CTL_INTS)));
+    if (wait8(c, sd + SD_CTL0, CTL_RUN, 0, HW_DEADLINE_NS) != 0) {
+        say_reg(c, "stream will not stop", 20, sd + SD_CTL0, rd8(c, sd + SD_CTL0));
+    }
+    let is i64 as fl = lock.acquire_irq(&c.lk);
+    wr32(c, R_INTCTL, rd32(c, R_INTCTL) & (0xFFFFFFFF - (cast(i64, 1) << s.index)));
+    lock.release_irq(&c.lk, fl);
+    wr8(c, sd + SD_STS, STS_ALL);
+    return 0;
+}
+
+// ============================================================
+// The codec: reading a function group
+// ============================================================
+
+// A verb inside a walk. A dead codec answers nothing, so the first timeout stops the
+// walk rather than costing a deadline per widget; the walk's caller fails the bind.
+fn get(w as *HdaWalk, nid as i64, v as i64) as i64 {
+    if (w.dead != 0) { return 0; }
+    let is i64 as r with mut = 0;
+    if (verb(cast(*HdaCtrl, w.c), w.cad, nid, v, &r) != 0) {
+        w.dead = 1;
+        return 0;
+    }
+    return r;
+}
+
+fn param(w as *HdaWalk, nid as i64, p as i64) as i64 {
+    return get(w, nid, V_GET_PARAM | p);
+}
+
+// The node for an id in this group, or null. Connection lists can hold ids outside it.
+fn node_at(w as *HdaWalk, nid as i64) as *HdaNode {
+    if (nid < w.start || nid >= w.start + w.count) { return cast(*HdaNode, 0); }
+    return cast(*HdaNode, w.nodes + (nid - w.start) * sizeof(HdaNode));
+}
+
+fn conn_add(w as *HdaWalk, n as *HdaNode, id as i64) as void {
+    if (n.nconns >= MAX_CONNS) {
+        say_bdf(cast(*HdaCtrl, w.c));
+        serial.print("nid ", 4);
+        util.print_num(n.nid);
+        serial.println(" has more connections than the table, rest ignored", 50);
+        return;
+    }
+    n.conns[n.nconns] = id;
+    n.nconns = n.nconns + 1;
+    return;
+}
+
+// Read a connection list. Parameter 0x0E: bit 7 long form, bits 6:0 the length
+// (hda_reg.h; Haiku tests 0xF0 for the long form, which is wrong). Each 0xF02 answer
+// holds 4 entries of 8 bits, or 2 of 16. An entry's top bit means a range from the
+// previous entry, so a list can have more connections than entries.
+//
+// Ids outside the group and zero entries keep their place: a position in this list
+// is what the select verb and the amp index count, so dropping one would point every
+// later position at the wrong input. They are ignored by the search, because it only
+// walks ids with a node.
+fn read_conns(w as *HdaWalk, n as *HdaNode) as void {
+    let is i64 as lenp = param(w, n.nid, P_CONN_LEN);
+    let is i64 as total = lenp & 0x7F;
+    let is i64 as per with mut = 4;
+    let is i64 as bits with mut = 8;
+    if ((lenp & 0x80) != 0) { per = 2; bits = 16; }
+    let is i64 as range_bit = cast(i64, 1) << (bits - 1);
+    let is i64 as prev with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < total) {
+        let is i64 as ans = get(w, n.nid, V_GET_CONNS | i);
+        let is i64 as j with mut = 0;
+        while (j < per && i + j < total) {
+            let is i64 as e = (ans >> (j * bits)) & (range_bit * 2 - 1);
+            let is i64 as id = e & (range_bit - 1);
+            if (id == 0) {
+                say_bdf(cast(*HdaCtrl, w.c));
+                serial.print("nid ", 4);
+                util.print_num(n.nid);
+                serial.println(" has a zero entry inside its connection list", 44);
+            }
+            if ((e & range_bit) != 0 && prev != 0 && id > prev) {
+                let is i64 as k with mut = prev + 1;
+                while (k <= id) { conn_add(w, n, k); k = k + 1; }
+            } else {
+                conn_add(w, n, id);
+            }
+            prev = id;
+            j = j + 1;
+        }
+        i = i + per;
+    }
+    return;
+}
+
+// Does this converter do what audio.register will claim? Parameters come from the
+// widget when it overrides the group and answered something, else the group. A
+// converter that cannot is skipped and said, as vsnd skips a stream: the kernel
+// reports the format it got, so it must not claim one it did not.
+fn converter_check(w as *HdaWalk, n as *HdaNode) as void {
+    let is i64 as pcm with mut = w.pcm;
+    let is i64 as fmts with mut = w.formats;
+    if ((n.caps & CAP_FMT_OVRD) != 0) {
+        let is i64 as p = param(w, n.nid, P_PCM);
+        let is i64 as f = param(w, n.nid, P_FORMATS);
+        if (p != 0) { pcm = p; }
+        if (f != 0) { fmts = f; }
+    }
+    if ((n.caps & CAP_DIGITAL) != 0) { return; }
+    if ((pcm & PCM_16BIT) != 0 && (pcm & PCM_48K) != 0 && (fmts & FORMATS_PCM) != 0) {
+        n.conv_ok = 1;
+        return;
+    }
+    say_bdf(cast(*HdaCtrl, w.c));
+    serial.print("converter nid ", 14);
+    util.print_num(n.nid);
+    serial.print(" does not do 48 kHz 16 bit PCM: pcm=", 36);
+    util.print_hex_short(pcm);
+    serial.print(" formats=", 9);
+    util.print_hex_short(fmts);
+    serial.println("", 0);
+    return;
+}
+
+fn pin_device(n as *HdaNode) as i64 {
+    return (n.config >> 20) & 0xF;
+}
+
+// Bits 31:30: 0 jack, 1 nothing connected, 2 fixed, 3 both.
+fn pin_connected(n as *HdaNode) as i64 {
+    if (((n.config >> 30) & 3) == 1) { return 0; }
     return 1;
+}
+
+fn say_node(w as *HdaWalk, what as *u8, what_len as i64, n as *HdaNode) as void {
+    serial.print("hda: cad=", 9);
+    util.print_num(w.cad);
+    serial.print(what, what_len);
+    serial.print(" nid=", 5);
+    util.print_num(n.nid);
+    serial.print(" kind=", 6);
+    util.print_num(n.kind);
+    serial.print(" caps=", 6);
+    util.print_hex_short(n.caps);
+    if (n.kind == W_PIN) {
+        serial.print(" pincaps=", 9);
+        util.print_hex_short(n.pincaps);
+        serial.print(" config=", 8);
+        util.print_hex_short(n.config);
+    }
+    return;
+}
+
+// Power first (FreeBSD's hdaa_powerup, with its delays): the group, then every node
+// in it. Serenity powers only the path, and a widget left asleep on a real codec is
+// silent however right the path looks. Then read the graph.
+fn group_read(w as *HdaWalk) as void {
+    let is *HdaCtrl as c = cast(*HdaCtrl, w.c);
+    get(w, w.fg, V_SET_POWER);
+    hold_ns(100000);
+    let is i64 as i with mut = 0;
+    while (i < w.count) {
+        get(w, w.start + i, V_SET_POWER);
+        i = i + 1;
+    }
+    sched.sleep_for_ns(1000000);
+
+    w.out_amp = param(w, w.fg, P_OUT_AMP);
+    w.in_amp = param(w, w.fg, P_IN_AMP);
+    w.pcm = param(w, w.fg, P_PCM);
+    w.formats = param(w, w.fg, P_FORMATS);
+
+    i = 0;
+    while (i < w.count && w.dead == 0) {
+        let is *HdaNode as n = node_at(w, w.start + i);
+        n.nid = w.start + i;
+        n.caps = param(w, n.nid, P_WIDGET);
+        n.kind = (n.caps >> 20) & 0xF;
+        if ((n.caps & CAP_CONN) != 0) { read_conns(w, n); }
+        if (n.kind == W_PIN) {
+            n.pincaps = param(w, n.nid, P_PINCAPS);
+            n.config = get(w, n.nid, V_GET_CONFIG);
+            if (pin_connected(n) != 0) {
+                if ((n.caps & CAP_DIGITAL) != 0) { c.pins_digital = c.pins_digital + 1; }
+                else { c.pins_analog = c.pins_analog + 1; }
+            }
+            say_node(w, " pin", 4, n);
+            serial.println("", 0);
+        }
+        if (n.kind == W_OUTPUT || n.kind == W_INPUT) { converter_check(w, n); }
+        i = i + 1;
+    }
+    return;
+}
+
+// ============================================================
+// The codec: the route
+// ============================================================
+
+fn is_output_pin(n as *HdaNode) as i64 {
+    if (n.kind != W_PIN || (n.pincaps & PINCAP_OUT) == 0) { return 0; }
+    if ((n.caps & CAP_DIGITAL) != 0 || pin_connected(n) == 0) { return 0; }
+    return 1;
+}
+
+fn is_input_pin(n as *HdaNode) as i64 {
+    if (n.kind != W_PIN || (n.pincaps & PINCAP_IN) == 0) { return 0; }
+    if ((n.caps & CAP_DIGITAL) != 0 || pin_connected(n) == 0) { return 0; }
+    return 1;
+}
+
+// Breadth first along connection lists from `from`, each node once, depth limited,
+// through mixers and selectors only (the search is Serenity's, and for capture the
+// direction is Haiku's: Serenity has no capture). A target is an output converter
+// when device < 0, otherwise an input pin of that device. Fills the path and returns
+// 1, or returns 0.
+fn search(w as *HdaWalk, from as i64, device as i64, path as *HdaPath) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < w.count) {
+        let is *HdaNode as x = node_at(w, w.start + i);
+        x.seen = 0;
+        x.parent = 0;
+        x.via = 0;
+        x.depth = 0;
+        x.qnext = 0;
+        i = i + 1;
+    }
+    let is *HdaNode as first = node_at(w, from);
+    first.seen = 1;
+    let is i64 as head with mut = from;
+    let is i64 as tail with mut = from;
+    while (head != 0) {
+        let is *HdaNode as u = node_at(w, head);
+        let is i64 as k with mut = 0;
+        while (k < u.nconns) {
+            let is *HdaNode as v = node_at(w, u.conns[k]);
+            if (cast(i64, v) != 0 && v.seen == 0) {
+                v.seen = 1;
+                v.parent = u.nid;
+                v.via = k;
+                v.depth = u.depth + 1;
+                let is i64 as hit with mut = 0;
+                if (device < 0) {
+                    if (v.kind == W_OUTPUT && v.conv_ok != 0) { hit = 1; }
+                } else {
+                    if (is_input_pin(v) != 0 && pin_device(v) == device) { hit = 1; }
+                }
+                if (hit != 0) {
+                    // Count back to the start, then fill from the far end.
+                    let is i64 as len = v.depth + 1;
+                    path.n = len;
+                    let is *HdaNode as back with mut = v;
+                    let is i64 as p with mut = len - 1;
+                    path.via[p] = 0;
+                    while (p >= 0) {
+                        path.nids[p] = back.nid;
+                        if (p > 0) { path.via[p - 1] = back.via; }
+                        p = p - 1;
+                        if (p >= 0) { back = node_at(w, back.parent); }
+                    }
+                    return 1;
+                }
+                if (v.depth < MAX_DEPTH && (v.kind == W_MIXER || v.kind == W_SELECTOR)) {
+                    let is *HdaNode as t = node_at(w, tail);
+                    t.qnext = v.nid;
+                    tail = v.nid;
+                }
+            }
+            k = k + 1;
+        }
+        head = u.qnext;
+    }
+    return 0;
+}
+
+// Speaker, then Line Out, then Headphone: a machine that has a speaker wants it,
+// and a headphone jack is the one most likely to have nothing in it. 1 or 0.
+fn choose_output(w as *HdaWalk, path as *HdaPath) as i64 {
+    let is i64 as rank with mut = 0;
+    while (rank < 3) {
+        let is i64 as dev with mut = DEV_HP;
+        if (rank == 0) { dev = DEV_SPEAKER; }
+        if (rank == 1) { dev = DEV_LINE_OUT; }
+        let is i64 as i with mut = 0;
+        while (i < w.count) {
+            let is *HdaNode as n = node_at(w, w.start + i);
+            if (is_output_pin(n) != 0 && pin_device(n) == dev) {
+                if (search(w, n.nid, 0 - 1, path) != 0) { return 1; }
+                say_node(w, " output pin has no route", 24, n);
+                serial.println("", 0);
+            }
+            i = i + 1;
+        }
+        rank = rank + 1;
+    }
+    return 0;
+}
+
+// Mic, then Line In, then CD, searching from each input converter. 1 or 0.
+fn choose_input(w as *HdaWalk, path as *HdaPath) as i64 {
+    let is i64 as rank with mut = 0;
+    while (rank < 3) {
+        let is i64 as dev with mut = DEV_CD;
+        if (rank == 0) { dev = DEV_MIC; }
+        if (rank == 1) { dev = DEV_LINE_IN; }
+        let is i64 as i with mut = 0;
+        while (i < w.count) {
+            let is *HdaNode as n = node_at(w, w.start + i);
+            if (n.kind == W_INPUT && n.conv_ok != 0) {
+                if (search(w, n.nid, dev, path) != 0) { return 1; }
+            }
+            i = i + 1;
+        }
+        rank = rank + 1;
+    }
+    return 0;
+}
+
+// ============================================================
+// The codec: making the route carry sound
+// ============================================================
+
+// The amp capabilities live on the widget when it says so, else on the group.
+// Gain is min(offset, steps): the offset is the step that is 0 dB (FreeBSD's rule).
+// Serenity sets both direction flags at bit 15; output is 15 and input is 14.
+fn set_amp(w as *HdaWalk, n as *HdaNode, output as i64, index as i64, unmute as i64) as void {
+    let is i64 as has with mut = CAP_IN_AMP;
+    if (output != 0) { has = CAP_OUT_AMP; }
+    if ((n.caps & has) == 0) { return; }
+    let is i64 as ac with mut = 0;
+    if ((n.caps & CAP_AMP_OVRD) != 0) {
+        if (output != 0) { ac = param(w, n.nid, P_OUT_AMP); }
+        else { ac = param(w, n.nid, P_IN_AMP); }
+    } else {
+        if (output != 0) { ac = w.out_amp; } else { ac = w.in_amp; }
+    }
+    let is i64 as gain with mut = ac & 0x7F;
+    let is i64 as steps = (ac >> 8) & 0x7F;
+    if (steps < gain) { gain = steps; }
+    let is i64 as word with mut = V_SET_AMP | AMP_BOTH | (index << 8);
+    if (output != 0) { word = word | AMP_OUT; } else { word = word | AMP_IN; }
+    if (unmute != 0) { word = word | gain; } else { word = word | AMP_MUTE; }
+    get(w, n.nid, word);
+    return;
+}
+
+// Walk the route. On each node: its output amp on, then towards the next node.
+//
+// A mixer sums its inputs and has no select verb (Serenity's
+// supports_connection_select_control), so the only way to pick one is with amps: on
+// the path unmuted, every other muted so nothing else leaks in. This is the step
+// Serenity skips, unmuting output amps only, and on a real codec the mixer's input
+// amps can start muted and the sound stops there. A selector, pin or input converter
+// has one active connection, picked by index when there is more than one.
+fn path_apply(w as *HdaWalk, path as *HdaPath, input as i64, tag as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < path.n) {
+        let is *HdaNode as n = node_at(w, path.nids[k]);
+        say_node(w, " path", 5, n);
+        if (k + 1 < path.n) {
+            serial.print(" via=", 5);
+            util.print_num(path.via[k]);
+        }
+        serial.println("", 0);
+        if (n.kind != W_INPUT && (n.kind != W_PIN || input == 0)) { set_amp(w, n, 1, 0, 1); }
+        if (k + 1 < path.n) {
+            let is i64 as via = path.via[k];
+            if (n.kind == W_MIXER) {
+                let is i64 as j with mut = 0;
+                while (j < n.nconns) {
+                    if (j == via) { set_amp(w, n, 0, j, 1); }
+                    else { set_amp(w, n, 0, j, 0); }
+                    j = j + 1;
+                }
+            } else {
+                if (n.kind != W_PIN) { set_amp(w, n, 0, via, 1); }
+                if (n.nconns > 1) { get(w, n.nid, V_SET_SELECT | via); }
+            }
+        } else if (n.kind == W_PIN) {
+            // The far end of a capture route, where the sound comes in.
+            set_amp(w, n, 0, 0, 1);
+        }
+        k = k + 1;
+    }
+
+    // Pin control (the careful rule is FreeBSD's: HP only on a pin that has the
+    // capability and is a headphone; Haiku sets it on every output), and the
+    // converter. FMT at the controller and this have to agree.
+    let is *HdaNode as pin with mut = node_at(w, path.nids[0]);
+    let is *HdaNode as conv with mut = node_at(w, path.nids[path.n - 1]);
+    if (input != 0) {
+        pin = node_at(w, path.nids[path.n - 1]);
+        conv = node_at(w, path.nids[0]);
+    }
+    let is i64 as ctl with mut = get(w, pin.nid, V_GET_PIN) & PIN_KEEP;
+    if (input != 0) {
+        ctl = ctl | PIN_IN;
+    } else {
+        ctl = ctl | PIN_OUT;
+        if ((pin.pincaps & PINCAP_HP) != 0 && pin_device(pin) == DEV_HP) { ctl = ctl | PIN_HP; }
+        // External amplifier power down: laptop speakers often stay off without it.
+        if ((pin.pincaps & PINCAP_EAPD) != 0) {
+            get(w, pin.nid, V_SET_EAPD | ((get(w, pin.nid, V_GET_EAPD) & 0x07) | 0x02));
+        }
+    }
+    get(w, pin.nid, V_SET_PIN | ctl);
+    get(w, conv.nid, V_SET_FORMAT | FMT_48K_S16_STEREO);
+    get(w, conv.nid, V_SET_STREAM | (tag << 4));
+    return;
+}
+
+// ============================================================
+// Registering what was found
+// ============================================================
+
+fn name_of(ad as *audio.AudioDevice) as void {
+    ad.name[0] = cast(u8, 104);   // h
+    ad.name[1] = cast(u8, 100);   // d
+    ad.name[2] = cast(u8, 97);    // a
+    let is i64 as i with mut = 3;
+    while (i < 32) { ad.name[i] = cast(u8, 0); i = i + 1; }
+    return;
+}
+
+fn stream_add(c as *HdaCtrl, input as i64) as void {
+    let is i64 as slot = c.index * 2 + input;
+    let is *HdaStream as s = &strms[slot];
+    let is *audio.AudioDevice as ad = &ads[slot];
+    s.ctrl = cast(i64, c);
+    s.input = input;
+    s.ring_bytes = 0;
+    s.period_count = 0;
+    s.err_logged = 0;
+    if (input != 0) {
+        s.index = 0;
+        s.tag = TAG_IN;
+        s.bdl_virt = c.dma_virt + BDL_OFFSET + BDL_BYTES;
+        s.bdl_phys = c.dma_phys + BDL_OFFSET + BDL_BYTES;
+    } else {
+        s.index = c.iss;
+        s.tag = TAG_OUT;
+        s.bdl_virt = c.dma_virt + BDL_OFFSET;
+        s.bdl_phys = c.dma_phys + BDL_OFFSET;
+    }
+    s.regs = R_STREAMS + s.index * 0x20;
+    s.present = 1;
+    name_of(ad);
+    ad.set_buffer = fn_ptr(ad_set_buffer);
+    ad.start      = fn_ptr(ad_start);
+    ad.stop       = fn_ptr(ad_stop);
+    ad.priv       = cast(*u8, s);
+    let is i64 as dir with mut = abi.AUDIO_DIR_OUT;
+    if (input != 0) { dir = abi.AUDIO_DIR_IN; }
+    let is i64 as ai = audio.register(ad, c.hw, dir, 48000, 2, abi.AUDIO_FMT_S16_LE);
+    if (ai < 0) {
+        s.present = 0;
+        say_bdf(c);
+        serial.print("audio.register refused a stream, rc=", 36);
+        util.print_num(ai);
+        serial.println("", 0);
+        return;
+    }
+    s.audio_index = ai;
+    c.nstreams = c.nstreams + 1;
+    return;
+}
+
+// One audio function group. One stream per direction per controller, the first path
+// found in each, for the reason vsnd gives: which of several converters is policy,
+// and there is nowhere yet for that policy to live.
+fn group_walk(c as *HdaCtrl, cad as i64, fg as i64) as i64 {
+    let is HdaWalk as w with mut;
+    w.c = cast(i64, c);
+    w.cad = cad;
+    w.fg = fg;
+    w.dead = 0;
+    w.out_amp = 0;
+    w.in_amp = 0;
+    w.pcm = 0;
+    w.formats = 0;
+    let is i64 as r = get(&w, fg, V_GET_PARAM | P_SUBNODES);
+    w.start = (r >> 16) & 0xFF;
+    w.count = r & 0xFF;
+    if (w.dead != 0) { return 0 - 1; }
+    if (w.count > MAX_NODES) {
+        say_reg(c, "function group larger than the table, rest ignored", 50, fg, w.count);
+        w.count = MAX_NODES;
+    }
+    w.nodes = heap.kmalloc(sizeof(HdaNode) * w.count + 8, cast(i32, pmm.ALLOC_ZERO));
+    if (w.nodes == 0) {
+        say_bdf(c);
+        serial.println("no memory for the codec walk", 28);
+        return 0 - 2;
+    }
+    group_read(&w);
+
+    let is HdaPath as path with mut;
+    if (w.dead == 0 && c.got_out == 0 && c.oss > 0 && choose_output(&w, &path) != 0) {
+        path_apply(&w, &path, 0, TAG_OUT);
+        c.got_out = 1;
+        if (w.dead == 0) { stream_add(c, 0); }
+    }
+    if (w.dead == 0 && c.got_in == 0 && c.iss > 0 && choose_input(&w, &path) != 0) {
+        path_apply(&w, &path, 1, TAG_IN);
+        c.got_in = 1;
+        if (w.dead == 0) { stream_add(c, 1); }
+    }
+    let is i64 as dead = w.dead;
+    heap.kfree(w.nodes);
+    if (dead != 0) { return 0 - 1; }
+    return 0;
+}
+
+// Every function group of one codec. Modem groups are skipped; a real one exists on
+// some laptops at its own codec address. 0 or negative.
+fn codec_walk(c as *HdaCtrl, cad as i64) as i64 {
+    let is i64 as r with mut = 0;
+    if (verb(c, cad, 0, V_GET_PARAM | P_SUBNODES, &r) != 0) { return 0 - 1; }
+    let is i64 as start = (r >> 16) & 0xFF;
+    let is i64 as count = r & 0xFF;
+    let is i64 as i with mut = 0;
+    while (i < count) {
+        let is i64 as ty with mut = 0;
+        if (verb(c, cad, start + i, V_GET_PARAM | P_FN_TYPE, &ty) != 0) { return 0 - 1; }
+        if ((ty & 0xFF) == 1) {
+            if (group_walk(c, cad, start + i) != 0) { return 0 - 2; }
+        } else {
+            serial.print("hda: cad=", 9);
+            util.print_num(cad);
+            serial.print(" skipping function group nid=", 29);
+            util.print_num(start + i);
+            serial.print(" type=", 6);
+            util.print_num(ty & 0xFF);
+            serial.println("", 0);
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 // ============================================================
@@ -615,7 +1441,13 @@ fn hda_bind(b as *spec.Binding) as i32 {
     }
     let is *HdaCtrl as c = &ctrls[nctrl];
     c.present = 0;
+    c.index = nctrl;
     c.dma = 0;
+    c.got_out = 0;
+    c.got_in = 0;
+    c.nstreams = 0;
+    c.pins_analog = 0;
+    c.pins_digital = 0;
     c.mmio = cast(i64, regs);
     c.hw = cast(i64, b.hardware);
     c.vendor = pci.pci_get_match_field(b.hardware, driver.MATCH_VENDOR);
@@ -691,7 +1523,24 @@ fn hda_bind(b as *spec.Binding) as i32 {
     }
     smoke_bad_address(c);
 
+    // Before the first stream can be opened and interrupt.
     c.present = 1;
+    cad = 0;
+    while (cad < 15) {
+        if ((c.codecs & (cast(i64, 1) << cad)) != 0) {
+            if (codec_walk(c, cad) != 0) {
+                // A stream already registered stays usable; the verbs are what died,
+                // and a running stream needs none.
+                if (c.nstreams == 0) { return bind_fail(b, c, 0 - 8); }
+            }
+        }
+        cad = cad + 1;
+    }
+    if (c.nstreams == 0) {
+        say_bdf(c);
+        serial.println("no usable path, no stream", 25);
+        return bind_fail(b, c, 0 - 9);
+    }
     nctrl = nctrl + 1;
     return 0;
 }
