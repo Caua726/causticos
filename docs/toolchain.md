@@ -62,9 +62,9 @@ it saw.
 
 - **KVM when the host has it.** A round compiles the whole compiler in about
   half a minute under KVM, about ten times that under TCG (`--tcg` forces it).
-- **256M.** The compile's low point is about 121 MB below the memory free when
-  it started; 256M leaves it room. A 64M desktop compiles small programs but
-  cannot rebuild the compiler.
+- **512M.** At the compile's low point the machine is using about 240 MB, so
+  256M runs out. A 64M desktop compiles small programs but cannot rebuild the
+  compiler.
 - **`-smp 2`.** The compile is single-threaded; the driver needs a cpu of its
   own to copy the compiler's output to the serial line while it runs.
 - **No `.s` beside the source.** A normal build no longer writes the generated

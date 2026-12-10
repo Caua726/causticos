@@ -33,11 +33,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ROUNDS=4
-# Measured: the compile's low point is ~121 MB below what was free when it
-# started (the round log says it as "least free memory"), so 256M leaves it
-# about a hundred megabytes of room. The desktop's 64M is enough to compile
-# small programs, not to rebuild the compiler.
-MEM=256M
+# Measured: with 512M the low point leaves about 282 MB free (the round log says
+# it as "least free memory"), so the machine is using about 240 MB by then and
+# 256M runs out. The desktop's 64M is enough to compile small programs, not to
+# rebuild the compiler.
+MEM=512M
 ACCEL=""
 while [ $# -gt 0 ]; do
     case "$1" in
