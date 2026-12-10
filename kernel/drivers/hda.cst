@@ -11,12 +11,14 @@
 // this file is taken from Linux, which is GPL and which this MIT tree may read
 // only to understand the hardware.
 //
-// ONE INTERRUPT IS ONE PERIOD. The ring audio.cst hands down is cut into periods,
-// one buffer descriptor each, each asking for an interrupt on completion, so the
-// contract with audio.irq_period holds by construction. The position register
-// (LPIB) is never read: the owner's HDMI controller is one of those where the
-// interrupt can arrive before LPIB has moved (Linux logs "IRQ timing workaround"
-// for it), and a count of interrupts has no such problem.
+// THE CURSOR IS A COUNT OF INTERRUPTS. The ring audio.cst hands down is cut into
+// periods, one buffer descriptor each, each asking for an interrupt on completion,
+// and each interrupt is at least one period for audio.irq_period. The position
+// register (LPIB) does not set the cursor: the owner's HDMI controller is one of
+// those where the interrupt can arrive before LPIB has moved (Linux logs "IRQ timing
+// workaround" for it). But BCIS is one bit, so periods that finish while an interrupt
+// waits show as one, and a count alone stays behind for good. periods_done recovers
+// those from LPIB, and only when the clock agrees that the time really passed.
 //
 // THE PATH. A codec is a graph of widgets, and sound leaves through a pin only if
 // every widget from the converter to that pin is awake, connected and unmuted.
@@ -87,6 +89,7 @@ let is i64 as RESP_UNSOL    = 0x10;  // upper word of a response
 let is i64 as SD_CTL0 = 0x00;        // 8 bits: SRST 0, RUN 1, IOCE 2, FEIE 3, DEIE 4
 let is i64 as SD_CTL2 = 0x02;        // 8 bits: stream tag in 7:4
 let is i64 as SD_STS  = 0x03;        // 8 bits: BCIS 2, FIFOE 3, DESE 4, write 1 to clear
+let is i64 as SD_LPIB = 0x04;
 let is i64 as SD_CBL  = 0x08;
 let is i64 as SD_LVI  = 0x0C;        // 16 bits
 let is i64 as SD_FMT  = 0x12;        // 16 bits
@@ -106,6 +109,7 @@ let is i64 as INT_STREAMS = 0x3FFFFFFF;
 
 let is i64 as FMT_48K_S16_STEREO = 0x0011;
 let is i64 as BDL_IOC = 1;
+let is i64 as HDA_BYTES_PER_SEC = 192000;    // FMT_48K_S16_STEREO
 
 // The rest of the ring page: CORB at 0, RIRB at 1024, then a descriptor list for
 // each direction. 32 entries is well over the 14 periods audio.cst uses.
@@ -253,6 +257,10 @@ struct HdaStream {
     ring_bytes   as i64;
     period_count as i64;
     err_logged   as i64;
+    period_bytes as i64;
+    at_period    as i64; // the period the count says the engine is inside
+    sync_ns      as i64; // when the engine entered a period LPIB and the count agreed on
+    since_sync   as i64; // periods counted since then
 }
 
 // One widget. Everything a function group walk needs, and the breadth-first search
@@ -724,6 +732,34 @@ fn verb(c as *HdaCtrl, cad as i64, nid as i64, v as i64, out as *i64) as i64 {
 // IRQ
 // ============================================================
 
+
+// How many periods one BCIS stands for, at least one. Whenever LPIB and the count
+// agree, that moment is taken as the reference: when the engine entered this period,
+// from how far into it LPIB is. After that, LPIB saying the engine is `ahead` periods
+// further is believed only if the clock since the reference has room for them, so the
+// cursor never gets more than half a period ahead of the clock, whatever LPIB reads.
+// An LPIB one period behind is the interrupt arriving before LPIB moved, which is
+// agreement too. A stuck one reads as far ahead with no time behind it.
+fn periods_done(s as *HdaStream, pos as i64) as i64 {
+    let is i64 as now = timer.current_time_ns();
+    let is i64 as period_ns = s.period_bytes * 1000000000 / HDA_BYTES_PER_SEC;
+    let is i64 as n with mut = 1;
+    s.at_period = (s.at_period + 1) % s.period_count;
+    s.since_sync = s.since_sync + 1;
+    if (pos < s.ring_bytes) {
+        let is i64 as ahead = (pos / s.period_bytes + s.period_count - s.at_period) % s.period_count;
+        if (ahead == 0 || ahead == s.period_count - 1) {
+            s.sync_ns = now - (pos % s.period_bytes) * period_ns / s.period_bytes;
+            s.since_sync = 0;
+        } else if (s.since_sync + ahead <= (now - s.sync_ns + period_ns / 2) / period_ns) {
+            n = n + ahead;
+            s.at_period = (s.at_period + ahead) % s.period_count;
+            s.since_sync = s.since_sync + ahead;
+        }
+    }
+    return n;
+}
+
 fn hda_irq(hw as *driver.Hardware, ctx as *u8) as i32 {
     let is *spec.Binding as b = cast(*spec.Binding, ctx);
     if (cast(i64, b) == 0) { return 0; }
@@ -751,6 +787,11 @@ fn hda_irq(hw as *driver.Hardware, ctx as *u8) as i32 {
         let is *HdaStream as s = &strms[c.index * 2 + k];
         if (s.present != 0 && (sts & (cast(i64, 1) << s.index)) != 0) {
             handled = 1;
+            // Before the status is cleared. A period ending after this read and
+            // before the clear loses its bit, and the next interrupt finds it here.
+            // Read after the clear, it would be counted here and again by its own
+            // interrupt, and a cursor ahead of the hardware never comes back.
+            let is i64 as pos = rd32(c, s.regs + SD_LPIB);
             let is i64 as st = rd8(c, s.regs + SD_STS);
             // Clear before audio.irq_period, so a period finishing during the call
             // sets the bit again and is seen instead of wiped out.
@@ -767,7 +808,11 @@ fn hda_irq(hw as *driver.Hardware, ctx as *u8) as i32 {
             }
             // No lock of this driver is held here, on purpose: the rule and the
             // reason are at vsnd.cst:io_drain.
-            if ((st & STS_BCIS) != 0) { audio.irq_period(s.audio_index); }
+            if ((st & STS_BCIS) != 0) {
+                let is i64 as n = periods_done(s, pos);
+                let is i64 as d with mut = 0;
+                while (d < n) { audio.irq_period(s.audio_index); d = d + 1; }
+            }
         }
         k = k + 1;
     }
@@ -802,6 +847,7 @@ fn ad_set_buffer(priv as *u8, ring_phys as i64, ring_bytes as i64,
     asm("mfence\n");
     s.ring_bytes = ring_bytes;
     s.period_count = n;
+    s.period_bytes = period_bytes;
     return 0;
 }
 
@@ -835,6 +881,9 @@ fn ad_start(priv as *u8) as i64 {
     wr8(c, sd + SD_CTL2, (rd8(c, sd + SD_CTL2) & 0x0F) | (s.tag << 4));
     wr8(c, sd + SD_STS, STS_ALL);
     s.err_logged = 0;
+    s.at_period = 0;
+    s.sync_ns = timer.current_time_ns();
+    s.since_sync = 0;
 
     let is i64 as fl = lock.acquire_irq(&c.lk);
     wr32(c, R_INTCTL, rd32(c, R_INTCTL) | INTCTL_GIE | (cast(i64, 1) << s.index));
@@ -861,6 +910,17 @@ fn ad_stop(priv as *u8) as i64 {
     lock.release_irq(&c.lk, fl);
     wr8(c, sd + SD_STS, STS_ALL);
     return 0;
+}
+
+fn ad_hold_irqs(priv as *u8, on as i64) as void {
+    let is *HdaStream as s = cast(*HdaStream, priv);
+    let is *HdaCtrl as c = cast(*HdaCtrl, s.ctrl);
+    let is i64 as fl = lock.acquire_irq(&c.lk);
+    let is i64 as bit = cast(i64, 1) << s.index;
+    if (on == 1) { wr32(c, R_INTCTL, rd32(c, R_INTCTL) & (0xFFFFFFFF - bit)); }
+    else { wr32(c, R_INTCTL, rd32(c, R_INTCTL) | bit); }
+    lock.release_irq(&c.lk, fl);
+    return;
 }
 
 // ============================================================
@@ -1301,6 +1361,7 @@ fn stream_add(c as *HdaCtrl, input as i64) as void {
     ad.set_buffer = fn_ptr(ad_set_buffer);
     ad.start      = fn_ptr(ad_start);
     ad.stop       = fn_ptr(ad_stop);
+    ad.hold_irqs  = fn_ptr(ad_hold_irqs);
     ad.priv       = cast(*u8, s);
     let is i64 as dir with mut = abi.AUDIO_DIR_OUT;
     if (input != 0) { dir = abi.AUDIO_DIR_IN; }
