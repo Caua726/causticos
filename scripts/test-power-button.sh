@@ -42,6 +42,7 @@ fail() { # $1 tag, $2 why
 # A program that sleeps forever and never subscribes: the "nobody" /init.
 caustic -q --target=caustic-x86_64 userspace/tests/sleeper.cst -o "$WORK/sleeper.cse"
 "$PY" scripts/mkroot.py --profile desktop --img "$WORK/desktop.img" -q
+cp "$WORK/desktop.img" "$WORK/launcher.img"
 "$PY" scripts/mkroot.py --profile shell   --img "$WORK/shell.img" -q
 "$PY" scripts/mkroot.py --profile shell   --img "$WORK/nobody.img" --add "$WORK/sleeper.cse:/init.cse" -q
 
@@ -53,8 +54,8 @@ if [[ -z "${ROOTED_ISO:-}" ]]; then
     bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0' --out "$ISO" >/dev/null
 fi
 
-run_case() { # tag, ready marker, text typed before the press ("" for none)
-    local tag="$1" ready="$2" typed="$3"
+run_case() { # tag, ready marker, text typed before the press ("" for none), "nopress" to let the text do it
+    local tag="$1" ready="$2" typed="$3" press="${4:-press}"
     QEMU_ISO="$ISO"
     QEMU_DISK="$WORK/$tag.img"
     QEMU_MEM=256M
@@ -66,9 +67,9 @@ run_case() { # tag, ready marker, text typed before the press ("" for none)
         -serial stdio -display none > "$WORK/$tag.log" 2>&1 &
     QPID=$!
     local rc=0
-    "$PY" - "$WORK/$tag" "$ready" "$typed" "${TOUT:-90}" <<'PY' || rc=$?
+    "$PY" - "$WORK/$tag" "$ready" "$typed" "${TOUT:-90}" "$press" <<'PY' || rc=$?
 import json, socket, sys, time
-base, ready, typed, tout = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+base, ready, typed, tout, press = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
 
 def serial():
     with open(base + '.log', 'rb') as f:
@@ -106,7 +107,8 @@ for ch in typed:
     time.sleep(.04)
 if typed:
     time.sleep(1.5)
-qmp('system_powerdown')
+if press == 'press':
+    qmp('system_powerdown')
 PY
     [[ "$rc" = 0 ]] || fail "$tag" "the press could not be made"
     # It has to go down by itself, well inside the kernel's own 15 s deadline.
@@ -127,6 +129,11 @@ run_case desktop 'wm: ready' ''
 grep -q '^power: told the listeners n=1' "$WORK/desktop.clean" || fail desktop "the kernel did not tell the desktop"
 grep -q '^comp: shutdown -> poweroff' "$WORK/desktop.clean" || fail desktop "the desktop did not shut down"
 echo "  told the desktop, and it switched the machine off itself"
+
+echo "--- launcher: a terminal program opened from it runs (poweroff, confirmed)"
+run_case launcher 'wm: ready' $'pow\n\n' nopress
+grep -q '^comp: shutdown -> poweroff' "$WORK/launcher.clean" || fail launcher "the launcher's poweroff did not reach the desktop"
+echo "  the launcher ran poweroff in a terminal, and the desktop switched off"
 
 echo "--- shell: the boot shell listens"
 run_case shell 'shell: ready' $'echo saved before the button\n'
