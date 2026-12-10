@@ -79,6 +79,10 @@ key_of() {
         '<') printf 'shift-comma' ;;
         '&') printf 'shift-7' ;;
         '|') printf 'shift-backslash' ;;
+        '"') printf 'shift-apostrophe' ;;
+        '\') printf 'backslash' ;;
+        '$') printf 'shift-4' ;;
+        ';') printf 'semicolon' ;;
         *) echo "no QEMU key name for '$1'" >&2; return 1 ;;
     esac
 }
@@ -297,6 +301,17 @@ type_line 'cat 0< /hello.txt > /zero-in.out'
 wait_for_file_match zero-in.out '^ola do CausticOS' \
     || fail "0< did not redirect stdin from the file"
 echo "interaction: 1> and 0< work as > and <"
+type_line 'echo "a\"b" > /dq1.out'
+wait_for_file_match dq1.out '^a"b$' || fail 'a \" inside double quotes closed them'
+type_line 'echo "x\\" > /dq2.out'
+wait_for_file_match dq2.out '^x\\$' || fail 'a \\ inside double quotes is not one backslash'
+type_line 'echo "\$home" > /dq3.out'
+wait_for_file_match dq3.out '^\$home$' || fail 'a \$ inside double quotes was expanded'
+type_line 'echo "c\";d" > /dq4.out'
+wait_for_file_match dq4.out '^c";d$' || fail 'a ; after a \" separated commands inside the quotes'
+type_line 'if true begin echo "q\" end" > /dq5.out ; end'
+wait_for_file_match dq5.out '^q" end$' || fail 'the script tokeniser closed the quotes at a \"'
+echo "interaction: backslash escapes inside double quotes"
 
 # A pager whose input has ended must write the file out and exit, as less and
 # more do. Foreground, with its output to a file, so nothing is typed while it
