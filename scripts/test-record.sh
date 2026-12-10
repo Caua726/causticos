@@ -95,7 +95,7 @@ key_of() {
     case "$1" in
         [a-z0-9]) printf '%s' "$1" ;;
         ' ') printf 'spc' ;; '-') printf 'minus' ;;
-        '/') printf 'slash' ;; '.') printf 'dot' ;;
+        '/') printf 'slash' ;; '.') printf 'dot' ;; '>') printf 'shift-dot' ;;
         *) echo "no key name for '$1'" >&2; exit 1 ;;
     esac
 }
@@ -106,15 +106,26 @@ type_line() {
     mon "sendkey ret"
 }
 
+# A refusal touches no file: not one that was there, not one that was not.
+type_line "echo kept > /kept.txt"
+type_line "arecord -t 1 /kept.txt"
+type_line "arecord -t 1 /refused.wav"
+for _ in $(seq 1 100); do
+    [ "$(tr -d '\000' < "$LOG" | grep -c '^arecord: no authority')" -ge 2 ] && break
+    sleep 0.1
+done
+[ "$(tr -d '\000' < "$LOG" | grep -c '^arecord: no authority')" -ge 2 ] \
+    || { echo "FAIL: arecord without the key was not refused (log: $LOG)"; tail -20 "$LOG"; exit 1; }
+
 type_line "hw audio arecord -t $SECS /rec.wav"
 
 DONE=0
 for _ in $(seq 1 400); do
-    if tr -d '\000' < "$LOG" | grep -q "^arecord: "; then DONE=1; break; fi
+    if tr -d '\000' < "$LOG" | grep -v 'no authority' | grep -q "^arecord: "; then DONE=1; break; fi
     kill -0 $QPID 2>/dev/null || break
     sleep 0.1
 done
-LINE=$(tr -d '\000' < "$LOG" | grep "^arecord: " | head -1 || true)
+LINE=$(tr -d '\000' < "$LOG" | grep -v 'no authority' | grep "^arecord: " | head -1 || true)
 echo "guest said: ${LINE:-<nothing>}"
 [ "$DONE" = 1 ] || { echo "FAIL: arecord never finished (log: $LOG)"; tail -20 "$LOG"; exit 1; }
 echo "$LINE" | grep -q "captured" || { echo "FAIL: arecord refused to record"; exit 1; }
@@ -124,6 +135,13 @@ echo "$LINE" | grep -q "captured" || { echo "FAIL: arecord refused to record"; e
 mon "quit"
 for _ in $(seq 1 50); do kill -0 $QPID 2>/dev/null || break; sleep 0.1; done
 kill -9 $QPID 2>/dev/null || true; wait $QPID 2>/dev/null || true
+
+"$PY" scripts/fat32.py "$DISK" get /kept.txt "$W/kept.txt"
+grep -qx kept "$W/kept.txt" || { echo "FAIL: a refused arecord emptied the file it was given"; exit 1; }
+if "$PY" scripts/fat32.py "$DISK" get /refused.wav "$W/refused.wav" >/dev/null 2>&1; then
+    echo "FAIL: a refused arecord created its output"; exit 1
+fi
+echo "refused arecord left the disk alone"
 
 "$PY" scripts/fat32.py "$DISK" get /rec.wav "$GOT"
 
