@@ -91,6 +91,13 @@ bin  timezone
 mirror userspace/lib/tz/zoneinfo /etc/zoneinfo
 text /etc/timezone UTC\n
 
+# the colours. /etc/look holds the dark and the light palette and says which is
+# in use; /var/look (written by `look dark|light`) is the user's over it. The
+# window manager, the launcher, the terminal and the toolkit's programs all
+# paint from it (lib/look).
+bin  look
+file userspace/lib/look/look.default /etc/look
+
 # network. netd is a daemon, not a command: the compositor starts it (it is
 # /init, so it is the one process that may), and everything else asks it for an
 # endpoint. It is loaded by absolute path from userspace, so it has to be here

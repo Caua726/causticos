@@ -164,6 +164,13 @@ def pictogram(c, kind):
         c.circle(28, 19, 14, GOLD)
         c.rect(24, 3, 8, 14, (0, 0, 0, 0))
         c.rect(27, 2, 2, 18, GOLD)
+    elif kind == 'contrast':
+        # Half a disc and the line it is cut on: dark and light.
+        c.circle(28, 18, 14, GOLD)
+        c.rect(14, 3, 14, 31, (0, 0, 0, 0))
+        c.line(27, 4, 27, 32, GOLD)
+        c.line(14, 18, 27, 4, GOLD)
+        c.line(14, 18, 27, 32, GOLD)
     elif kind == 'clock':
         c.circle(28, 18, 15, GOLD)
         c.line(28, 7, 28, 18, GOLD)
