@@ -105,6 +105,9 @@ After that it is a loop: write 32-bit pixels into the mapping, send
 | `MSG_SPAWN_REQ` | please open another terminal |
 | `MSG_SPAWN_NAMED` | open a complete root filename, optionally on a file: `wmp.spawn_named(name, len)`, `wmp.spawn_named_arg(fd, name, len, file, flen)` |
 | `MSG_POINTER_TRACK` | `a=1` subscribes to pointer motion without a button held; `a=0` stops it |
+| `MSG_SET_FRAME` | `a=0`: the program draws its own title bar and borders, the WM none; `a=1` the WM's again |
+| `MSG_MOVE_RESIZE` | while a press in the window is held: the WM drags it — `a=0` a move, else `EDGE_*` bits a resize |
+| `MSG_SET_STATE` | `a` = `SET_MINIMIZE`, `SET_MAXIMIZE` or `SET_RESTORE`, as a frame's buttons do |
 
 | You receive | Meaning |
 |---|---|
@@ -116,6 +119,7 @@ After that it is a loop: write 32-bit pixels into the mapping, send
 | `MSG_RESIZE` | your new size |
 | `MSG_FOCUS` | 0 or 1 |
 | `MSG_CLOSE_REQ` | please exit |
+| `MSG_STATE` | `a` = `STATE_MAXIMIZED` / `STATE_MINIMIZED` bits, sent when they change |
 
 Protocol version 3 sends `MSG_SPAWN_NAMED` filenames in a segment before the
 message (`a=filename byte length`, `b=c=0`), following the same FD-send ordering
