@@ -95,6 +95,7 @@ fn win_fill(i as i64, chan as i64, pid as i64, px as i64, py as i64, w as i64, h
     s.wins[i].dec_pages = 0;
     s.wins[i].dec_attached = 0;
     s.wins[i].extra = 0;
+    s.wins[i].pend_dnd = 0;
     return;
 }
 
@@ -304,6 +305,187 @@ fn window_new(o as i64, m as *i64) as void {
     return;
 }
 
+// ---- drag and drop ---------------------------------------------------------
+//
+// The WM holds the drag: who started it, what it offers, which window is under
+// the pointer and what that window said it would take. The data itself never
+// passes through here — the source's segment is handed to the target as it
+// came, once, at the drop.
+
+let is i64 as DND_DATA_NS with imut = 5000000000;   // a source has this long to send its data
+
+fn dnd_icon_drop() as void {
+    if (s.dnd_icon == 1) {
+        cp.msg_send(s.wc_fd, cp.MSG_WC_DRAG_ICON, 0, 0, 0);
+        s.dnd_icon = 0;
+    }
+    return;
+}
+
+fn _dnd_reset() as void {
+    s.dnd_on = 0;
+    s.dnd_src = 0 - 1;
+    s.dnd_tgt = 0 - 1;
+    s.dnd_drop_tgt = 0 - 1;
+    s.dnd_fmt = 0;
+    s.dnd_act = 0;
+    dnd_icon_drop();
+    s.cursor_dirty = 1;
+    return;
+}
+
+// dnd_cancel — the drag ends with nothing dropped: the window under it is told
+// it left, the source that nothing happened (result 0) or that it was refused.
+fn dnd_cancel(result as i64) as void {
+    if (s.dnd_on == 0) { return; }
+    let is i64 as t = s.dnd_tgt;
+    if (t >= 0 && s.wins[t].used == 1) { queue_msg(t, wmp.MSG_DRAG_LEAVE, 0, 0, 0); s.wins[t].pend_dnd = 0; }
+    let is i64 as src = s.dnd_src;
+    if (src >= 0 && s.wins[src].used == 1) { queue_msg(src, wmp.MSG_DRAG_END, result, 0, 0); }
+    _dnd_reset();
+    return;
+}
+
+// MSG_DRAG_ICON from window i: shown while the drag it is about to start goes on.
+fn drag_icon(i as i64, m as *i64) as void {
+    let is i64 as fd = sys.fd_recv(s.wins[i].chan);
+    if (fd < 0) { return; }
+    let is i64 as dragging = s.dnd_on == 1 && s.dnd_src == i;
+    if (s.ptr_grab != i && dragging == 0) {
+        wmp.log_kv(cast(*u8, "wm: drag image refused, grab="), 30, s.ptr_grab);
+        sys.close(fd);
+        return;
+    }
+    dnd_icon_drop();
+    let is i64 as rc = sys.fd_send(s.wc_fd, fd);
+    sys.close(fd);
+    if (rc != 0) {                                // no image this time; the drag works without
+        wmp.log_kv(cast(*u8, "wm: drag image not handed over rc="), 34, rc);
+        return;
+    }
+    cp.msg_send(s.wc_fd, cp.MSG_WC_DRAG_ICON, m[1], m[2], 0);
+    s.dnd_icon = 1;
+    return;
+}
+
+// MSG_DRAG_START from window i, which holds a button down.
+fn drag_start(i as i64, m as *i64, target as i64) as void {
+    if (s.dnd_on != 0 || s.ptr_grab != i || (m[1] & 0xFFFF) == 0) {
+        queue_msg(i, wmp.MSG_DRAG_END, 0 - 1, 0, 0);
+        return;
+    }
+    s.dnd_on = 1;
+    s.dnd_src = i;
+    s.dnd_fmts = m[1] & 0xFFFF;
+    s.dnd_acts = m[2] & (wmp.DND_COPY | wmp.DND_MOVE);
+    if (s.dnd_acts == 0) { s.dnd_acts = wmp.DND_COPY; }
+    s.dnd_tgt = 0 - 1;
+    s.dnd_fmt = 0; s.dnd_act = 0;
+    s.ptr_grab = 0 - 1;                           // the pointer is the drag's now
+    dnd_motion(target);
+    return;
+}
+
+// The pointer moved during a drag; t is the window under it (-1: none).
+fn dnd_motion(t as i64) as void {
+    if (s.dnd_on != 1) { return; }
+    let is i64 as tt with mut = t;
+    if (tt >= 0 && (s.wins[tt].state != 2 || win.win_modal_over(tt) >= 0)) { tt = 0 - 1; }
+    if (tt != s.dnd_tgt) {
+        let is i64 as old = s.dnd_tgt;
+        if (old >= 0 && s.wins[old].used == 1) { queue_msg(old, wmp.MSG_DRAG_LEAVE, 0, 0, 0); s.wins[old].pend_dnd = 0; }
+        s.dnd_tgt = tt;
+        s.dnd_fmt = 0; s.dnd_act = 0;
+        if (tt >= 0) {
+            queue_msg(tt, wmp.MSG_DRAG_ENTER, s.dnd_fmts | (s.dnd_acts << 16), rel_x(tt), rel_y(tt));
+        }
+        s.cursor_dirty = 1;
+        return;
+    }
+    if (tt >= 0) { s.wins[tt].pend_dnd = 1; }
+    return;
+}
+
+// MSG_DRAG_ANSWER from window i: what it would take of the drag over it.
+fn drag_answer(i as i64, m as *i64) as void {
+    if (s.dnd_on != 1 || i != s.dnd_tgt) { return; }
+    let is i64 as f = m[1] & s.dnd_fmts;
+    let is i64 as a with mut = m[2] & s.dnd_acts;
+    // One format, and an action the source allows; anything else is "no".
+    if (f == 0 || (f & (f - 1)) != 0 || a == 0) { s.dnd_fmt = 0; s.dnd_act = 0; }
+    else {
+        if (a == (wmp.DND_COPY | wmp.DND_MOVE)) { a = wmp.DND_COPY; }
+        s.dnd_fmt = f; s.dnd_act = a;
+    }
+    s.cursor_dirty = 1;
+    return;
+}
+
+// The buttons came up during a drag: a drop where the target said yes, and the
+// source is asked for the data; nothing anywhere else.
+fn dnd_release() as void {
+    if (s.dnd_on != 1) { return; }
+    let is i64 as t = s.dnd_tgt;
+    if (t < 0 || s.dnd_fmt == 0 || s.wins[t].used == 0) { dnd_cancel(0); return; }
+    s.dnd_on = 2;
+    s.dnd_drop_tgt = t;
+    s.dnd_deadline = sys.time_ns() + DND_DATA_NS;
+    dnd_icon_drop();
+    queue_msg(s.dnd_src, wmp.MSG_DRAG_SEND, s.dnd_fmt, s.dnd_act, 0);
+    s.cursor_dirty = 1;
+    return;
+}
+
+// MSG_DRAG_DATA from the source: its segment goes to the target as it came.
+fn drag_data(i as i64, m as *i64) as void {
+    let is i64 as fd with mut = 0 - 1;
+    if (m[2] > 0) { fd = sys.fd_recv(s.wins[i].chan); }
+    if (s.dnd_on != 2 || i != s.dnd_src || m[1] != s.dnd_fmt) {
+        if (fd >= 0) { sys.close(fd); }
+        return;
+    }
+    let is i64 as t = s.dnd_drop_tgt;
+    if (fd < 0 || t < 0 || s.wins[t].used == 0) {
+        if (fd >= 0) { sys.close(fd); }
+        dnd_cancel(0);
+        return;
+    }
+    let is i64 as rc = sys.fd_send(s.wins[t].chan, fd);
+    sys.close(fd);
+    if (rc != 0) {
+        wmp.log_kv(cast(*u8, "wm: drop not handed over rc="), 28, rc);
+        dnd_cancel(0);
+        return;
+    }
+    queue_msg(t, wmp.MSG_DROP, s.dnd_fmt, m[2], s.dnd_act);
+    queue_msg(i, wmp.MSG_DRAG_END, s.dnd_act, 0, 0);
+    s.dnd_tgt = 0 - 1;                            // it was dropped there: no leave
+    _dnd_reset();
+    return;
+}
+
+// Each pass: a source that does not send its data in time loses the drop.
+fn dnd_check(now as i64) as void {
+    if (s.dnd_on == 2 && now > s.dnd_deadline) { dnd_cancel(0); }
+    return;
+}
+
+// Window i is going: a drag it was in ends or goes on without it.
+fn dnd_forget(i as i64) as void {
+    if (s.dnd_on == 0) { return; }
+    if (i == s.dnd_src) { dnd_cancel(0); return; }
+    if (i == s.dnd_tgt) { s.dnd_tgt = 0 - 1; s.dnd_fmt = 0; s.dnd_act = 0; s.cursor_dirty = 1; }
+    if (i == s.dnd_drop_tgt) { s.dnd_drop_tgt = 0 - 1; }
+    return;
+}
+
+// The cursor a drag shows: what dropping here would do.
+fn dnd_cursor() as i64 {
+    if (s.dnd_fmt == 0) { return wmp.CURSOR_NO_DROP; }
+    if (s.dnd_act == wmp.DND_MOVE) { return wmp.CURSOR_GRABBING; }
+    return wmp.CURSOR_COPY;
+}
+
 fn spawn_client_path(cpath as *u8, cname as *u8, cnlen as i64,
                      swal_from as i64, run as *u8, run_len as i64, scratch as i64) as void {
     spawn_client_args(cpath, cname, cnlen, swal_from, run, run_len, cast(*u8, 0), 0, scratch);
@@ -509,6 +691,7 @@ fn spawn_named(name as *u8, nlen as i64) as void {
 fn reap_window(i as i64, do_wait as i64) as void {
     if (s.wins[i].used == 0) { return; }
     if (s.wins[i].closing == 1) { return; }
+    dnd_forget(i);
     // What belongs to it: a popup goes with it (its program is told), a dialog
     // stays as a window of its own.
     let is i64 as k with mut = 0;
@@ -821,6 +1004,14 @@ fn handle_msg(i as i64, m as *i64) as void {
         if (cw > 0 && ch > 0) {
             dmg.dmg_add(s.wins[i].x + s.BORDER + cx, s.wins[i].y + s.BORDER + s.TITLE_H + cy, cw, ch);
         }
+    } else if (m[0] == wmp.MSG_DRAG_ICON) {
+        drag_icon(i, m);
+    } else if (m[0] == wmp.MSG_DRAG_START) {
+        drag_start(i, m, s.dnd_hover);
+    } else if (m[0] == wmp.MSG_DRAG_ANSWER) {
+        drag_answer(i, m);
+    } else if (m[0] == wmp.MSG_DRAG_DATA) {
+        drag_data(i, m);
     } else if (m[0] == wmp.MSG_WINDOW_NEW) {
         window_new(i, m);
     } else if (m[0] == wmp.MSG_POPUP_PLACE) {
@@ -957,7 +1148,8 @@ fn queue_msg(i as i64, mtype as i64, a as i64, b as i64, c as i64) as void {
 // Anything owed to window i's client: a control message or queued input.
 fn has_output(i as i64) as i64 {
     if (s.outq_n[i] > 0 || s.wins[i].pend_close == 1 || s.wins[i].pend_resize_w > 0
-        || s.wins[i].pend_focus >= 0 || s.wins[i].pend_clip >= 0 || s.wins[i].pend_move == 1) { return 1; }
+        || s.wins[i].pend_focus >= 0 || s.wins[i].pend_clip >= 0 || s.wins[i].pend_move == 1
+        || s.wins[i].pend_dnd == 1) { return 1; }
     return 0;
 }
 
@@ -1003,6 +1195,11 @@ fn flush_out(i as i64) as void {
     if (room > 0 && s.wins[i].pend_move == 1) {
         wmp.msg_send(s.wins[i].chan, wmp.MSG_MOUSE_MOVE, mouse_a(s.mbuttons), rel_x(i), rel_y(i));
         s.wins[i].pend_move = 0;
+        room = room - 1;
+    }
+    if (room > 0 && s.wins[i].pend_dnd == 1) {
+        wmp.msg_send(s.wins[i].chan, wmp.MSG_DRAG_MOTION, 0, rel_x(i), rel_y(i));
+        s.wins[i].pend_dnd = 0;
     }
     return;
 }

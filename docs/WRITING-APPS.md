@@ -205,6 +205,21 @@ underlined, not yet typed; `a=0` removes it) and `MSG_IME_COMMIT a=len` (type
 this), the text in `MSG_TEXT` before each. The WM's own method is Ctrl+Shift+U,
 the code in hex, Enter. `TI_PURPOSE_PASSWORD` turns it off for that field.
 
+**Drag and drop.** While a button is held down in your window, `MSG_DRAG_START
+a = formats b = actions` starts a drag (`wmp.DND_FILES` — absolute paths, one a
+line —, `DND_TEXT`, `DND_PNG`, `DND_HTML`; `DND_COPY`, `DND_MOVE`, the bits of
+caustic-media's `window/transfer.cst`). `MSG_DRAG_ICON` just before it, with an
+ARGB segment, puts an image under the pointer. The window under the pointer gets
+`MSG_DRAG_ENTER a = formats | actions << 16`, then `MSG_DRAG_MOTION` (the latest
+position only) and `MSG_DRAG_LEAVE`, and answers each with `MSG_DRAG_ANSWER a = the
+one format it takes b = the action` (0: not here); the cursor shows the answer. On
+the drop, the source gets `MSG_DRAG_SEND a = format b = action` and answers with
+`wmp.drag_data(fd, format, bytes, n)` — the data is made only now, only in the
+format taken — and the WM hands that segment to the target with `MSG_DROP a =
+format b = bytes c = action` (`sys.fd_recv`). The source then gets `MSG_DRAG_END
+a = what was done` (0: nothing was dropped). Escape gives up. A terminal takes
+files and text as words on its command line, quoted, never as Enter.
+
 **Opening a program on a file.** `wmp.spawn_named_arg(fd, "imgview.cse", 11,
 path, plen)`: a window program gets the path as `argv[1]`; a terminal program runs
 in a new terminal with it as its argument. From a terminal, `fd` is
