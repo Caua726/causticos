@@ -201,6 +201,13 @@ goes when its owner closes (a dialog stays, as a window of its own). One program
 may have 16 windows; closing one of them neither ends the program nor waits for
 it — the last one does.
 
+A popup that takes the keyboard leaves the window it hangs from active, as on
+Wayland and X11: that window is not sent `MSG_FOCUS a=0` for it, only when the
+keyboard goes somewhere else altogether — a toolkit closes its menus when its
+window stops being the active one. And a window is only ever told about the
+buttons pressed in it: a menu opened by a press, under a pointer whose button is
+still down, gets its motion with no button held, not a press it never had.
+
 **Input method.** While a text field of yours has the focus, say where its caret
 is: `MSG_TEXT_INPUT a = 1 | (purpose << 8) b = pack_wh(x, y) c = pack_wh(w, h)`, again
 when it moves, `a = 0` when the field loses the focus. The input method then sends
@@ -346,10 +353,29 @@ waveform gaps and startup/steady RMS level on an adequately fast source.
 
 ---
 
+### On caustic-media's toolkit
+
+A program with menus, dialogs, tables and laid-out text can use
+[caustic-media](https://github.com/Caua726/caustic-media)'s toolkit (`ui/`),
+whose CausticOS backend speaks protocol 4. `userspace/apps/files` (the file
+manager) and `userspace/apps/imgview` (the image viewer) are built that way:
+`use "caustic-media/ui/ui.cst" as ui;`, the target in `userspace/Causticfile`
+with `--window` and without `-lbase` (the toolkit brings the std it builds on),
+and `caustic-media` is a `depend` of the userspace project, which brings
+caustic-image, caustic-compact and caustic-unicode with it. The toolkit finds
+its fonts in `/fonts`, which the `media` profile ships, with the programs and
+`memory 256M` — a profile's `memory` is the least RAM `caustic-mk run run` and
+`run libvirt` boot it with when no `-m` is given:
+
+```sh
+caustic-mk run run -- --profile media
+```
+
 ## Where things live
 
 ```
 userspace/
+  apps/          programs on caustic-media's toolkit: files, imgview
   coreutils/     cat, ls, grep, sort, …  (the ~45 small ones)
   sysutils/      ps, top, df, wget, ping, aplay, …
   editors/       vic, pager, hexedit

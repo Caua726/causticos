@@ -1,0 +1,1691 @@
+// apps/files/files.cst — the file manager, on caustic-media's toolkit.
+//
+//   files [FOLDER]
+//
+// Folders on one side as a tree, read as they are opened; the folder shown on
+// the other as a table — name, size, when it changed — folders first. Above
+// them Back, Forward, Up and the path, which can be typed (Ctrl+L).
+//
+//   Enter, double click   a folder: gone into. An image: the image viewer.
+//                         A program (.cse): run. Anything else: vic, in a
+//                         terminal.
+//   Ctrl+C, Ctrl+X        copied, cut — and the paths put on the clipboard
+//   Ctrl+V                pasted here
+//   F2                    renamed
+//   Ctrl+Shift+N          a new folder
+//   Delete                deleted, once asked: there is no trash
+//   Ctrl+A, Ctrl+H, F5    all chosen; hidden files shown; read again
+//   Alt+Left/Right/Up     back, forward, up; Backspace: up
+//   the right button      all of the above, for what is under it
+//   files dropped on it   copied here
+//
+// How the work is done:
+//
+//   - A folder is read in a few SYS_DIR_LIST calls, every entry with its size
+//     and date (ui/dirmodel through sys/file): no stat per name.
+//   - The folder shown is watched (SYS_WATCH). Whatever changes it — this
+//     program, a terminal, another one — it is read again, once for a burst
+//     of changes, not once per change.
+//   - Copying is planned first: the trees walked once, what to make and what
+//     to copy listed, the bytes added up. Then it is done a slice at a time
+//     from the window's own loop, so the window keeps answering and says how
+//     far it got. The bytes are copied by the kernel (SYS_FILE_COPY): they
+//     never pass through this program. Escape stops it; the file being
+//     copied then goes.
+//   - Moving is a rename, which costs the same whatever the size. Only when
+//     the name cannot be moved is it copied and the original deleted — and
+//     only when every copy succeeded.
+//   - Nothing is ever written over: a name taken already gets " (copy)", or
+//     " (copy 2)" and on, before its extension.
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/time.cst" as time;
+use "std/os/causticos.cst" as cos;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/input/keys.cst" as keys;
+use "caustic-media/window/device.cst" as device;
+use "caustic-media/window/positioner.cst" as positioner;
+use "caustic-media/sys/file.cst" as file;
+use "../../lib/wmproto/wmproto.cst" as wmp;
+
+// CausticOS takes paths of at most 255 bytes.
+let is i64 as PM with imut = 256;
+
+// The menus' items.
+let is i64 as M_OPEN    with imut = 1;
+let is i64 as M_CUT     with imut = 2;
+let is i64 as M_COPY    with imut = 3;
+let is i64 as M_PASTE   with imut = 4;
+let is i64 as M_RENAME  with imut = 5;
+let is i64 as M_DELETE  with imut = 6;
+let is i64 as M_NEWDIR  with imut = 7;
+let is i64 as M_ALL     with imut = 8;
+let is i64 as M_HIDDEN  with imut = 9;
+let is i64 as M_REFRESH with imut = 10;
+let is i64 as M_BACK    with imut = 11;
+let is i64 as M_FWD     with imut = 12;
+let is i64 as M_UP      with imut = 13;
+let is i64 as M_ROOT    with imut = 14;
+let is i64 as M_QUIT    with imut = 15;
+
+fn _slen(s as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+
+fn _same(a as *u8, an as i64, b as *u8, bn as i64) as i32 {
+    if (an != bn) { return 0; }
+    return cast(i32, mem.memcmp(a, b, an) == 0);
+}
+
+fn _digits(v as i64, to as *u8) as i64 {
+    let is [24]u8 as r;
+    let is i64 as n with mut = 0;
+    let is i64 as x with mut = v;
+    if (x <= 0) {
+        r[0] = cast(u8, 48);
+        n = 1;
+    }
+    while (x > 0) {
+        r[n] = cast(u8, 48 + x % 10);
+        x = x / 10;
+        n = n + 1;
+    }
+    let is i64 as k with mut = 0;
+    while (k < n) {
+        to[k] = r[n - 1 - k];
+        k = k + 1;
+    }
+    return n;
+}
+
+// s, n bytes, at to + at: where it ends.
+fn _put(to as *u8, at as i64, s as *u8, n as i64) as i64 {
+    mem.memcpy(cast(*u8, cast(i64, to) + at), s, n);
+    return at + n;
+}
+
+fn _puts(to as *u8, at as i64, s as *u8) as i64 { return _put(to, at, s, _slen(s)); }
+
+// dir (dn bytes), "/", name (nl bytes) into out, zero-terminated: its length,
+// or -1 when it is longer than a path can be.
+fn join(dir as *u8, dn as i64, name as *u8, nl as i64, out as *u8) as i64 {
+    let is i64 as k with mut = dn;
+    if (dn == 1 && dir[0] == cast(u8, 47)) { k = 0; }
+    if (k + 1 + nl >= PM) { return 0 - 1; }
+    mem.memcpy(out, dir, k);
+    out[k] = cast(u8, 47);
+    mem.memcpy(cast(*u8, cast(i64, out) + k + 1), name, nl);
+    out[k + 1 + nl] = cast(u8, 0);
+    return k + 1 + nl;
+}
+
+// Where the last part of p (n bytes) starts.
+fn base_at(p as *u8, n as i64) as i64 {
+    let is i64 as k with mut = n;
+    while (k > 0 && p[k - 1] != cast(u8, 47)) { k = k - 1; }
+    return k;
+}
+
+fn exists(p as *u8) as i32 {
+    let is [5]i64 as st;
+    return cast(i32, cos.statx(p, cast(*u8, &st[0])) >= 0);
+}
+
+fn is_dir(p as *u8) as i32 {
+    let is [5]i64 as st;
+    if (cos.statx(p, cast(*u8, &st[0])) < 0) { return 0; }
+    return cast(i32, st[3] != 0);
+}
+
+// --- The window ---
+
+struct Browser {
+    a       as *ui.app.App;
+    hs      as *ui.host.Host;
+    win     as i64;
+    t       as *ui.tree.Tree;
+    r       as *ui.router.Router;
+    dir     as *ui.dirmodel.Dir;
+    folders as i64;   // the tree view
+    table   as i64;
+    list    as i64;   // the table's list
+    pane    as i64;   // what holds the table, and hears its right button
+    path    as i64;   // the entry
+    status  as i64;
+    back_b  as i64;
+    fwd_b   as i64;
+    menu    as i64;   // the right button's
+    hidden_item as i64;
+    hidden  as i64;
+    problem as ui.dialog.Ref;
+    asking  as ui.dialog.Ref;   // delete?
+    naming  as ui.dialog.Ref;   // rename, new folder
+    name_e  as i64;             // its entry
+    naming_what as i64;         // M_RENAME or M_NEWDIR
+    rename_from as [256]u8;
+    watch_fd as i64;
+    reload_timer as i64;
+}
+
+let is ui.program.Program as prog with mut;
+let is Browser as br with mut;
+let is ui.tree.Kind as pane_kind with mut;
+
+fn cur() as *u8 { return ui.dirmodel.path(br.dir); }
+fn cur_n() as i64 { return ui.dirmodel.path_length(br.dir); }
+
+// A message box over the window.
+fn tell(title as *u8, say as *u8) as void {
+    if (ui.dialog.ref_valid(&br.problem) == 1) { ui.dialog.dispose(&br.problem); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(br.t);
+    let is i64 as w = ui.dialog.message(dt, ui.dialog.ERROR, title, _slen(title), say, _slen(say), ui.dialog.OK_ONLY);
+    br.problem = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+}
+
+// --- The tree of folders, a model of the program's own ---
+//
+// A node is a folder: its path in the pool, its parent, and its children —
+// read when it is first opened, made nodes one after another, so a child's
+// place among them is its id less the first's.
+
+let is i64 as MAX_NODES with imut = 8192;
+let is i64 as POOL      with imut = 1048576;
+
+struct Node {
+    off    as i64;
+    len    as i64;
+    parent as i64;   // 0 for the root
+    first  as i64;
+    n      as i64;
+    loaded as i64;
+}
+
+struct Folders {
+    nodes as *Node;   // ids from 1
+    count as i64;
+    pool  as *u8;
+    used  as i64;
+    m     as ui.model.Model;
+}
+
+let is Folders as fo with mut;
+
+fn _node(id as i64) as *Node { return cast(*Node, cast(i64, fo.nodes) + id * sizeof(Node)); }
+
+fn _new_node(parent as i64, p as *u8, n as i64) as i64 {
+    if (fo.count + 1 >= MAX_NODES || fo.used + n > POOL) { return 0; }
+    fo.count = fo.count + 1;
+    let is *Node as d = _node(fo.count);
+    mem.memcpy(cast(*u8, cast(i64, fo.pool) + fo.used), p, n);
+    d.off = fo.used;
+    d.len = n;
+    fo.used = fo.used + n;
+    d.parent = parent;
+    d.first = 0;
+    d.n = 0;
+    d.loaded = 0;
+    return fo.count;
+}
+
+fn _path_of(id as i64) as *u8 { return cast(*u8, cast(i64, fo.pool) + _node(id).off); }
+
+// A folder's folders read, as nodes after the last.
+fn _load(id as i64) as void {
+    let is *Node as d = _node(id);
+    if (d.loaded == 1) { return; }
+    d.loaded = 1;
+    let is *ui.dirmodel.Dir as dir = ui.dirmodel.open(_path_of(id), d.len);
+    if (cast(i64, dir) == 0) { return; }
+    ui.dirmodel.set_folders_only(dir, 1);
+    ui.dirmodel.reload(dir);
+    let is i64 as k with mut = 0;
+    while (k < ui.dirmodel.count(dir)) {
+        let is [256]u8 as p;
+        let is i64 as pn = ui.dirmodel.full_path(dir, k, cast(*u8, &p[0]), PM);
+        let is i64 as c = _new_node(id, cast(*u8, &p[0]), pn);
+        if (c == 0) { k = ui.dirmodel.count(dir); } else {
+            if (_node(id).n == 0) { _node(id).first = c; }
+            _node(id).n = _node(id).n + 1;
+            k = k + 1;
+        }
+    }
+    ui.dirmodel.close(dir);
+}
+
+fn f_count(self as *u8, parent as i64) as i64 {
+    if (parent == 0) { return cast(i64, fo.count > 0); }
+    if (parent < 1 || parent > fo.count) { return 0; }
+    _load(parent);
+    return _node(parent).n;
+}
+
+fn f_row_id(self as *u8, parent as i64, index as i64) as i64 {
+    if (parent == 0) {
+        if (index == 0 && fo.count > 0) { return 1; }
+        return 0;
+    }
+    if (parent > fo.count || index < 0 || index >= f_count(self, parent)) { return 0; }
+    return _node(parent).first + index;
+}
+
+fn f_cell(self as *u8, id as i64, column as i64, role as i32, out as *ui.model.Value) as i64 {
+    if (id < 1 || id > fo.count || column != 0) { return 0; }
+    if (role == ui.model.ICON) {
+        *out = ui.model.integer(cast(i64, ui.icons.FOLDER));
+        if (id == 1) { *out = ui.model.integer(cast(i64, ui.icons.COMPUTER)); }
+        return 1;
+    }
+    if (role != ui.model.TEXT) { return 0; }
+    let is *Node as d = _node(id);
+    let is *u8 as p = _path_of(id);
+    if (d.parent == 0) {
+        *out = ui.model.text(p, d.len);
+        return 1;
+    }
+    let is i64 as k = base_at(p, d.len);
+    *out = ui.model.text(cast(*u8, cast(i64, p) + k), d.len - k);
+    return 1;
+}
+
+fn f_parent_of(self as *u8, id as i64) as i64 {
+    if (id < 1 || id > fo.count) { return 0; }
+    return _node(id).parent;
+}
+
+fn f_index_of(self as *u8, id as i64) as i64 {
+    if (id < 1 || id > fo.count) { return 0 - 1; }
+    let is i64 as parent = _node(id).parent;
+    if (parent == 0) { return 0; }
+    return id - _node(parent).first;
+}
+
+fn f_has_children(self as *u8, id as i64) as i64 {
+    if (id < 1 || id > fo.count) { return 0; }
+    if (_node(id).loaded == 0) { return 1; }
+    return cast(i64, _node(id).n > 0);
+}
+
+// --- What is shown ---
+
+// The status bar: how many, how many chosen and their size — or the work
+// going on.
+fn status_text(s as *u8) as void {
+    ui.statusbar.pop(br.t, br.status, 1);
+    ui.statusbar.push(br.t, br.status, 1, s, _slen(s));
+}
+
+fn _size_into(v as i64, to as *u8, at as i64) as i64 {
+    let is [40]u8 as s;
+    let is i64 as n = ui.dirmodel.size_text(v, ui.tree.language(br.t), cast(*u8, &s[0]));
+    return _put(to, at, cast(*u8, &s[0]), n);
+}
+
+fn counted() as void {
+    if (job_running() == 1) { return; }
+    let is [160]u8 as s;
+    let is *u8 as sp = cast(*u8, &s[0]);
+    let is i64 as c = ui.dirmodel.count(br.dir);
+    let is i64 as n with mut = _digits(c, sp);
+    if (c == 1) { n = _puts(sp, n, " item"); } else { n = _puts(sp, n, " items"); }
+    let is i64 as k = ui.listview.selected_count(br.t, br.list);
+    if (k > 0) {
+        n = _puts(sp, n, ", ");
+        n = n + _digits(k, cast(*u8, &s[n]));
+        n = _puts(sp, n, " selected");
+        let is i64 as bytes with mut = 0;
+        let is i64 as files with mut = 0;
+        let is i64 as i with mut = ui.listview.next_selected(br.t, br.list, 0);
+        while (i >= 0) {
+            if (ui.dirmodel.is_dir(br.dir, i) == 0) {
+                bytes = bytes + _size_of(i);
+                files = files + 1;
+            }
+            i = ui.listview.next_selected(br.t, br.list, i + 1);
+        }
+        if (files > 0) {
+            n = _puts(sp, n, " (");
+            n = _size_into(bytes, sp, n);
+            n = _puts(sp, n, ")");
+        }
+    }
+    s[n] = cast(u8, 0);
+    status_text(sp);
+}
+
+// Entry i's size, as the folder's listing said it: no stat.
+fn _size_of(i as i64) as i64 {
+    if (i < 0 || i >= br.dir.n) { return 0; }
+    let is *ui.dirmodel.Ent as e = cast(*ui.dirmodel.Ent, cast(i64, br.dir.ents) + i * sizeof(ui.dirmodel.Ent));
+    return e.size;
+}
+
+// The path in the entry, the title, the buttons, the status bar.
+fn shown() as void {
+    let is *u8 as p = cur();
+    let is i64 as n = cur_n();
+    ui.entry.set_text(br.t, br.path, p, n);
+    let is [320]u8 as title;
+    let is *u8 as tp = cast(*u8, &title[0]);
+    let is i64 as k with mut = base_at(p, n);
+    let is i64 as m with mut = n - k;
+    if (m <= 0) {
+        k = 0;
+        m = n;
+    }
+    let is i64 as tn with mut = _put(tp, 0, cast(*u8, cast(i64, p) + k), m);
+    tn = _puts(tp, tn, " \xe2\x80\x94 Files");
+    ui.app.set_title(br.a, br.win, tp, tn);
+    ui.tree.set_enabled(br.t, br.back_b, cast(i32, hist_at > 0));
+    ui.tree.set_enabled(br.t, br.fwd_b, cast(i32, hist_at + 1 < hist_n));
+    counted();
+}
+
+// --- History ---
+
+let is i64 as HIST with imut = 64;
+let is [16384]u8 as hist with mut;    // HIST paths of PM bytes
+let is [64]i64 as hist_len with mut;
+let is i64 as hist_n with mut = 0;
+let is i64 as hist_at with mut = 0;
+
+fn _hist_path(i as i64) as *u8 { return cast(*u8, cast(i64, &hist[0]) + i * PM); }
+
+fn _hist_push(p as *u8, n as i64) as void {
+    if (n <= 0 || n >= PM) { return; }
+    if (hist_n > 0 && _same(_hist_path(hist_at), hist_len[hist_at], p, n) == 1) { return; }
+    if (hist_n > 0) { hist_n = hist_at + 1; }
+    if (hist_n >= HIST) {
+        mem.memcpy(_hist_path(0), _hist_path(1), (HIST - 1) * PM);
+        let is i64 as i with mut = 0;
+        while (i < HIST - 1) {
+            hist_len[i] = hist_len[i + 1];
+            i = i + 1;
+        }
+        hist_n = HIST - 1;
+    }
+    mem.memcpy(_hist_path(hist_n), p, n);
+    hist_len[hist_n] = n;
+    hist_at = hist_n;
+    hist_n = hist_n + 1;
+}
+
+// --- Watching the folder ---
+
+fn _reload_now(user as *u8) as void {
+    br.reload_timer = 0;
+    reload_keep();
+}
+
+// The folder changed: read again shortly, once for however many changes
+// come meanwhile.
+fn _watched(user as *u8, fd as i64) as void {
+    cos.watch_changes(fd);
+    if (br.reload_timer != 0 || job_running() == 1) { return; }
+    br.reload_timer = ui.timer.add(ui.app.timers(br.a), time.now_ms(), 120, 0, fn_ptr(_reload_now), cast(*u8, 0));
+}
+
+fn watch_folder() as void {
+    if (br.watch_fd >= 0) {
+        ui.host.unwatch(br.hs, br.watch_fd);
+        cos.close(br.watch_fd);
+        br.watch_fd = 0 - 1;
+    }
+    let is [256]u8 as z;
+    if (cur_n() <= 0 || cur_n() >= PM) { return; }
+    mem.memcpy(cast(*u8, &z[0]), cur(), cur_n());
+    z[cur_n()] = cast(u8, 0);
+    let is i64 as fd = cos.watch(cast(*u8, &z[0]));
+    if (fd < 0) { return; }
+    if (ui.host.watch(br.hs, fd, fn_ptr(_watched), cast(*u8, 0)) == 0) {
+        cos.close(fd);
+        return;
+    }
+    br.watch_fd = fd;
+}
+
+// --- Going places ---
+
+// The folder at p (n bytes) shown: 1, or 0 — told so — when it cannot be read.
+fn go_to(p as *u8, n as i64, remember as i32) as i32 {
+    if (n <= 0 || n >= PM) { return 0; }
+    let is [256]u8 as z;
+    mem.memcpy(cast(*u8, &z[0]), p, n);
+    z[n] = cast(u8, 0);
+    if (is_dir(cast(*u8, &z[0])) == 0) {
+        tell("This folder cannot be opened", "It is not there any more, or it is not a folder.");
+        shown();
+        return 0;
+    }
+    if (ui.dirmodel.set_path(br.dir, p, n) == 0) {
+        tell("This folder cannot be opened", "It could not be read.");
+        shown();
+        return 0;
+    }
+    if (remember == 1) { _hist_push(cur(), cur_n()); }
+    watch_folder();
+    if (ui.dirmodel.count(br.dir) > 0) { ui.listview.set_cursor(br.t, br.list, 0); }
+    shown();
+    return 1;
+}
+
+fn back() as void {
+    if (hist_at <= 0) { return; }
+    hist_at = hist_at - 1;
+    go_to(_hist_path(hist_at), hist_len[hist_at], 0);
+}
+
+fn forward() as void {
+    if (hist_at + 1 >= hist_n) { return; }
+    hist_at = hist_at + 1;
+    go_to(_hist_path(hist_at), hist_len[hist_at], 0);
+}
+
+fn up() as void {
+    let is i64 as n = cur_n();
+    if (n <= 1) { return; }
+    let is [256]u8 as was;
+    mem.memcpy(cast(*u8, &was[0]), cur(), n);
+    let is i64 as k with mut = base_at(cast(*u8, &was[0]), n);
+    let is i64 as pn with mut = k - 1;
+    if (pn <= 0) { pn = 1; }
+    if (go_to(cast(*u8, &was[0]), pn, 1) == 1) {
+        // The folder come out of chosen.
+        let is i64 as i = ui.dirmodel.index_of_name(br.dir, cast(*u8, &was[k]), n - k);
+        if (i >= 0) {
+            ui.listview.unselect_all(br.t, br.list);
+            ui.listview.set_cursor(br.t, br.list, i);
+            ui.listview.select(br.t, br.list, i);
+        }
+    }
+}
+
+// The same folder read again, the cursor and what was chosen kept by name.
+fn reload_keep() as void {
+    let is [8192]u8 as keep;
+    let is i64 as kn with mut = 0;
+    let is i64 as kc with mut = 0;
+    let is [256]u8 as cname;
+    let is i64 as cn with mut = 0;
+    let is i64 as c = ui.listview.cursor(br.t, br.list);
+    if (c >= 0 && c < ui.dirmodel.count(br.dir)) {
+        cn = ui.dirmodel.name_length(br.dir, c);
+        if (cn > 255) { cn = 255; }
+        mem.memcpy(cast(*u8, &cname[0]), ui.dirmodel.name(br.dir, c), cn);
+    }
+    let is i64 as i with mut = ui.listview.next_selected(br.t, br.list, 0);
+    while (i >= 0) {
+        let is i64 as nl = ui.dirmodel.name_length(br.dir, i);
+        if (kn + nl + 1 <= 8192) {
+            mem.memcpy(cast(*u8, &keep[kn]), ui.dirmodel.name(br.dir, i), nl);
+            keep[kn + nl] = cast(u8, 0);
+            kn = kn + nl + 1;
+            kc = kc + 1;
+        }
+        i = ui.listview.next_selected(br.t, br.list, i + 1);
+    }
+    if (ui.dirmodel.reload(br.dir) == 0) {
+        // The folder itself went: up until one is there.
+        up();
+        return;
+    }
+    ui.model.reset(ui.dirmodel.model_of(br.dir));
+    select_names(cast(*u8, &keep[0]), kc);
+    if (cn > 0) {
+        let is i64 as j = ui.dirmodel.index_of_name(br.dir, cast(*u8, &cname[0]), cn);
+        if (j >= 0) { ui.listview.set_cursor(br.t, br.list, j); }
+    }
+    shown();
+}
+
+// The names back to back at s, each zero-terminated, chosen — those there.
+fn select_names(s as *u8, count as i64) as void {
+    ui.listview.unselect_all(br.t, br.list);
+    let is i64 as at with mut = 0;
+    let is i64 as k with mut = 0;
+    let is i64 as first with mut = 0 - 1;
+    while (k < count) {
+        let is i64 as nl = _slen(cast(*u8, cast(i64, s) + at));
+        let is i64 as j = ui.dirmodel.index_of_name(br.dir, cast(*u8, cast(i64, s) + at), nl);
+        if (j >= 0) {
+            ui.listview.select(br.t, br.list, j);
+            if (first < 0) { first = j; }
+        }
+        at = at + nl + 1;
+        k = k + 1;
+    }
+    if (first >= 0) { ui.listview.scroll_to_row(br.t, br.list, first); }
+}
+
+fn set_hidden(on as i64) as void {
+    br.hidden = on;
+    ui.dirmodel.set_hidden(br.dir, cast(i32, on));
+    ui.dirmodel.reload(br.dir);
+    ui.model.reset(ui.dirmodel.model_of(br.dir));
+    ui.menu.set_checked(br.t, br.hidden_item, cast(i32, on));
+    shown();
+}
+
+// --- Opening ---
+
+fn _ext_is(n as *u8, len as i64, ext as *u8) as i32 {
+    let is i64 as k = _slen(ext);
+    if (len <= k + 1 || n[len - k - 1] != cast(u8, 46)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < k) {
+        let is i64 as c with mut = cast(i64, n[len - k + i]);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != cast(i64, ext[i])) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn is_image(n as *u8, len as i64) as i32 {
+    if (_ext_is(n, len, "png") == 1 || _ext_is(n, len, "jpg") == 1 || _ext_is(n, len, "jpeg") == 1) { return 1; }
+    if (_ext_is(n, len, "gif") == 1 || _ext_is(n, len, "webp") == 1 || _ext_is(n, len, "bmp") == 1) { return 1; }
+    if (_ext_is(n, len, "tif") == 1 || _ext_is(n, len, "tiff") == 1 || _ext_is(n, len, "ico") == 1) { return 1; }
+    if (_ext_is(n, len, "qoi") == 1 || _ext_is(n, len, "csif") == 1 || _ext_is(n, len, "ppm") == 1) { return 1; }
+    if (_ext_is(n, len, "pgm") == 1 || _ext_is(n, len, "pbm") == 1 || _ext_is(n, len, "pnm") == 1) { return 1; }
+    return 0;
+}
+
+// The window manager asked to start the program at /prog (the name, pn
+// bytes, a path under / without its first slash) with arg as its argument:
+// a window program opens as itself, a terminal one in a terminal. 1 when
+// asked.
+fn start(prog_name as *u8, pn as i64, arg as *u8, an as i64) as i32 {
+    let is *device.Window as nw = ui.host.native(br.hs, br.win);
+    if (cast(i64, nw) == 0) { return 0; }
+    let is i64 as ch = device.connection_fd(nw);
+    if (ch < 0) { return 0; }
+    return cast(i32, wmp.spawn_named_arg(ch, prog_name, pn, arg, an) >= 0);
+}
+
+// Row i: a folder gone into; a file opened by what opens it.
+fn activate(i as i64) as void {
+    if (i < 0 || i >= ui.dirmodel.count(br.dir)) { return; }
+    let is [256]u8 as p;
+    let is i64 as n = ui.dirmodel.full_path(br.dir, i, cast(*u8, &p[0]), PM);
+    if (n <= 0 || n >= PM) { return; }
+    p[n] = cast(u8, 0);
+    if (ui.dirmodel.is_dir(br.dir, i) == 1) {
+        go_to(cast(*u8, &p[0]), n, 1);
+        return;
+    }
+    let is i32 as ok with mut = 0;
+    if (_ext_is(cast(*u8, &p[0]), n, "cse") == 1) {
+        ok = start(cast(*u8, &p[1]), n - 1, cast(*u8, 0), 0);
+    } else if (is_image(cast(*u8, &p[0]), n) == 1) {
+        ok = start("imgview.cse", 11, cast(*u8, &p[0]), n);
+    } else {
+        ok = start("vic.cse", 7, cast(*u8, &p[0]), n);
+    }
+    if (ok == 0) { tell("This file could not be opened", "The window manager did not take the request; try again."); }
+}
+
+fn _row_activated(t as *ui.tree.Tree, l as i64, arg as *u8, user as *u8) as void { activate(ui.listview.cursor(t, l)); }
+
+fn open_chosen() as void {
+    let is i64 as c = ui.listview.cursor(br.t, br.list);
+    if (c >= 0 && ui.listview.is_selected(br.t, br.list, c) == 1) {
+        activate(c);
+        return;
+    }
+    activate(ui.listview.next_selected(br.t, br.list, 0));
+}
+
+// --- The work: copying, moving, deleting ---
+
+let is i64 as OP_MKDIR  with imut = 1;
+let is i64 as OP_COPY   with imut = 2;
+let is i64 as OP_RMFILE with imut = 3;
+let is i64 as OP_RMDIR  with imut = 4;
+
+let is i64 as JOB_COPY   with imut = 1;
+let is i64 as JOB_MOVE   with imut = 2;
+let is i64 as JOB_DELETE with imut = 3;
+
+// One slice of work at a time: this much copied, or this long spent.
+let is i64 as SLICE_BYTES with imut = 4194304;
+let is i64 as SLICE_MS    with imut = 12;
+
+struct Op {
+    kind as i64;
+    src  as i64;     // offsets of zero-terminated paths in the pool
+    dst  as i64;
+    size as i64;
+    after_copy as i64;   // a move's deletion: only when every copy succeeded
+}
+
+struct Job {
+    ops    as *Op;
+    cap    as i64;
+    n      as i64;
+    at     as i64;
+    pool   as *u8;
+    pcap   as i64;
+    pn     as i64;
+    kind   as i64;
+    total  as i64;    // bytes to copy
+    done   as i64;
+    files  as i64;    // things to do
+    fdone  as i64;
+    sfd    as i64;    // the file being copied, open
+    dfd    as i64;
+    timer  as i64;
+    running as i64;
+    errors as i64;
+    first_err as i64;  // its path in the pool, -1 for none
+    err_code as i64;
+    tops   as [8192]u8;   // the names made here, to choose once done
+    tn     as i64;
+    tc     as i64;
+}
+
+let is Job as job with mut;
+
+fn job_running() as i32 { return cast(i32, job.running == 1); }
+
+fn _job_room(ops as i64, bytes as i64) as i32 {
+    if (ops > job.cap) {
+        let is i64 as cap with mut = 256;
+        while (cap < ops) { cap = cap * 2; }
+        let is *u8 as p = mem.core.mmap_anon(cap * sizeof(Op));
+        if (cast(i64, p) <= 0) { return 0; }
+        if (job.cap > 0) {
+            mem.memcpy(p, cast(*u8, job.ops), job.n * sizeof(Op));
+            mem.core.munmap(cast(*u8, job.ops), job.cap * sizeof(Op));
+        }
+        job.ops = cast(*Op, p);
+        job.cap = cap;
+    }
+    if (bytes > job.pcap) {
+        let is i64 as cap with mut = 65536;
+        while (cap < bytes) { cap = cap * 2; }
+        let is *u8 as p = mem.core.mmap_anon(cap);
+        if (cast(i64, p) <= 0) { return 0; }
+        if (job.pcap > 0) {
+            mem.memcpy(p, job.pool, job.pn);
+            mem.core.munmap(job.pool, job.pcap);
+        }
+        job.pool = p;
+        job.pcap = cap;
+    }
+    return 1;
+}
+
+fn _pool_str(s as *u8) as i64 {
+    let is i64 as n = _slen(s);
+    let is i64 as at = job.pn;
+    mem.memcpy(cast(*u8, cast(i64, job.pool) + at), s, n + 1);
+    job.pn = job.pn + n + 1;
+    return at;
+}
+
+fn _jstr(off as i64) as *u8 { return cast(*u8, cast(i64, job.pool) + off); }
+
+fn _op(kind as i64, src as *u8, dst as *u8, size as i64, after as i64) as i32 {
+    let is i64 as need with mut = 2;
+    if (cast(i64, src) != 0) { need = need + _slen(src); }
+    if (cast(i64, dst) != 0) { need = need + _slen(dst); }
+    if (_job_room(job.n + 1, job.pn + need) == 0) { return 0; }
+    let is *Op as o = cast(*Op, cast(i64, job.ops) + job.n * sizeof(Op));
+    o.kind = kind;
+    o.src = 0 - 1;
+    o.dst = 0 - 1;
+    if (cast(i64, src) != 0) { o.src = _pool_str(src); }
+    if (cast(i64, dst) != 0) { o.dst = _pool_str(dst); }
+    o.size = size;
+    o.after_copy = after;
+    job.n = job.n + 1;
+    job.files = job.files + 1;
+    if (kind == OP_COPY) { job.total = job.total + size; }
+    return 1;
+}
+
+// A tree's copy planned: src to dst, folders made before what is in them.
+// 0 when there was no memory for the plan.
+fn plan_copy(src as *u8, dst as *u8) as i32 {
+    let is [5]i64 as st;
+    if (cos.statx(src, cast(*u8, &st[0])) < 0) { return 1; }
+    if (st[3] == 0) { return _op(OP_COPY, src, dst, st[0], 0); }
+    if (_op(OP_MKDIR, cast(*u8, 0), dst, 0, 0) == 0) { return 0; }
+    let is i64 as fd = cos.open_read(src);
+    if (fd < 0) { return 1; }
+    let is [4096]u8 as lb;
+    let is i32 as ok with mut = 1;
+    let is i64 as got with mut = cos.dir_list(fd, cast(*u8, &lb[0]), 4096);
+    while (got > 0 && ok == 1) {
+        let is i64 as off with mut = 0;
+        while (off < got && ok == 1) {
+            let is *i64 as rec = cast(*i64, cast(i64, &lb[0]) + off);
+            let is *u8 as nm = cast(*u8, cast(i64, &lb[0]) + off + cos.DIR_LIST_HDR);
+            let is i64 as nl = rec[5];
+            let is i32 as dot = cast(i32, (nl == 1 && nm[0] == cast(u8, 46)) || (nl == 2 && nm[0] == cast(u8, 46) && nm[1] == cast(u8, 46)));
+            if (dot == 0) {
+                let is [256]u8 as s2;
+                let is [256]u8 as d2;
+                if (join(src, _slen(src), nm, nl, cast(*u8, &s2[0])) > 0 && join(dst, _slen(dst), nm, nl, cast(*u8, &d2[0])) > 0) {
+                    ok = plan_copy(cast(*u8, &s2[0]), cast(*u8, &d2[0]));
+                }
+            }
+            off = off + rec[0];
+        }
+        if (ok == 1) { got = cos.dir_list(fd, cast(*u8, &lb[0]), 4096); }
+    }
+    cos.close(fd);
+    return ok;
+}
+
+// A tree's deletion planned: what is in a folder before the folder.
+fn plan_delete(p as *u8, after as i64) as i32 {
+    let is [5]i64 as st;
+    if (cos.statx(p, cast(*u8, &st[0])) < 0) { return 1; }
+    if (st[3] == 0) { return _op(OP_RMFILE, p, cast(*u8, 0), 0, after); }
+    let is i64 as fd = cos.open_read(p);
+    let is i32 as ok with mut = 1;
+    if (fd >= 0) {
+        let is [4096]u8 as lb;
+        let is i64 as got with mut = cos.dir_list(fd, cast(*u8, &lb[0]), 4096);
+        while (got > 0 && ok == 1) {
+            let is i64 as off with mut = 0;
+            while (off < got && ok == 1) {
+                let is *i64 as rec = cast(*i64, cast(i64, &lb[0]) + off);
+                let is *u8 as nm = cast(*u8, cast(i64, &lb[0]) + off + cos.DIR_LIST_HDR);
+                let is i64 as nl = rec[5];
+                let is i32 as dot = cast(i32, (nl == 1 && nm[0] == cast(u8, 46)) || (nl == 2 && nm[0] == cast(u8, 46) && nm[1] == cast(u8, 46)));
+                if (dot == 0) {
+                    let is [256]u8 as c;
+                    if (join(p, _slen(p), nm, nl, cast(*u8, &c[0])) > 0) { ok = plan_delete(cast(*u8, &c[0]), after); }
+                }
+                off = off + rec[0];
+            }
+            if (ok == 1) { got = cos.dir_list(fd, cast(*u8, &lb[0]), 4096); }
+        }
+        cos.close(fd);
+    }
+    if (ok == 0) { return 0; }
+    return _op(OP_RMDIR, p, cast(*u8, 0), 0, after);
+}
+
+fn job_reset(kind as i64) as void {
+    job.n = 0;
+    job.at = 0;
+    job.pn = 0;
+    job.kind = kind;
+    job.total = 0;
+    job.done = 0;
+    job.files = 0;
+    job.fdone = 0;
+    job.sfd = 0 - 1;
+    job.dfd = 0 - 1;
+    job.errors = 0;
+    job.first_err = 0 - 1;
+    job.err_code = 0;
+    job.tn = 0;
+    job.tc = 0;
+}
+
+// A name made here, kept to be chosen once the work is done.
+fn job_top(dst as *u8) as void {
+    let is i64 as n = _slen(dst);
+    let is i64 as b = base_at(dst, n);
+    if (job.tn + n - b + 1 > 8192) { return; }
+    mem.memcpy(cast(*u8, &job.tops[job.tn]), cast(*u8, cast(i64, dst) + b), n - b);
+    job.tops[job.tn + n - b] = cast(u8, 0);
+    job.tn = job.tn + n - b + 1;
+    job.tc = job.tc + 1;
+}
+
+fn _failed(path_off as i64, code as i64) as void {
+    job.errors = job.errors + 1;
+    if (job.first_err < 0) {
+        job.first_err = path_off;
+        job.err_code = code;
+    }
+}
+
+fn _close_copy() as void {
+    if (job.sfd >= 0) { cos.close(job.sfd); }
+    let is i64 as rc with mut = 0;
+    if (job.dfd >= 0) { rc = cos.close(job.dfd); }
+    job.sfd = 0 - 1;
+    job.dfd = 0 - 1;
+    if (rc < 0) {
+        let is *Op as o = cast(*Op, cast(i64, job.ops) + job.at * sizeof(Op));
+        _failed(o.dst, rc);
+    }
+}
+
+// The work said in the status bar: what it does, how far.
+fn job_said() as void {
+    let is [200]u8 as s;
+    let is *u8 as sp = cast(*u8, &s[0]);
+    let is i64 as n with mut = 0;
+    if (job.kind == JOB_DELETE) { n = _puts(sp, 0, "Deleting "); }
+    if (job.kind == JOB_COPY) { n = _puts(sp, 0, "Copying "); }
+    if (job.kind == JOB_MOVE) { n = _puts(sp, 0, "Moving "); }
+    n = n + _digits(job.fdone, cast(*u8, &s[n]));
+    n = _puts(sp, n, " of ");
+    n = n + _digits(job.files, cast(*u8, &s[n]));
+    if (job.total > 0) {
+        n = _puts(sp, n, " \xe2\x80\x94 ");
+        n = _size_into(job.done, sp, n);
+        n = _puts(sp, n, " of ");
+        n = _size_into(job.total, sp, n);
+    }
+    n = _puts(sp, n, " \xe2\x80\x94 Escape stops");
+    s[n] = cast(u8, 0);
+    status_text(sp);
+}
+
+fn job_end(stopped as i32) as void {
+    _close_copy();
+    if (job.timer != 0) { ui.timer.cancel(ui.app.timers(br.a), job.timer); }
+    job.timer = 0;
+    job.running = 0;
+    if (br.reload_timer != 0) {
+        ui.timer.cancel(ui.app.timers(br.a), br.reload_timer);
+        br.reload_timer = 0;
+    }
+    ui.dirmodel.reload(br.dir);
+    ui.model.reset(ui.dirmodel.model_of(br.dir));
+    if (job.tc > 0) { select_names(cast(*u8, &job.tops[0]), job.tc); }
+    shown();
+    if (stopped == 1) {
+        status_text("Stopped.");
+        return;
+    }
+    if (job.errors > 0) {
+        let is [512]u8 as s;
+        let is *u8 as sp = cast(*u8, &s[0]);
+        let is i64 as n with mut = _digits(job.errors, sp);
+        if (job.errors == 1) { n = _puts(sp, n, " thing could not be done. "); } else { n = _puts(sp, n, " things could not be done. "); }
+        if (job.first_err >= 0) {
+            n = _puts(sp, n, "The first: ");
+            let is *u8 as p = _jstr(job.first_err);
+            let is i64 as pl with mut = _slen(p);
+            if (pl > 300) { pl = 300; }
+            n = _put(sp, n, p, pl);
+            n = _puts(sp, n, " (");
+            n = _puts(sp, n, cos.err_text(job.err_code));
+            n = _puts(sp, n, ").");
+        }
+        s[n] = cast(u8, 0);
+        tell("Not everything was done", sp);
+    }
+}
+
+// One slice of the work.
+fn job_step(user as *u8) as void {
+    if (job.running == 0) { return; }
+    let is i64 as until = time.now_ms() + SLICE_MS;
+    let is i64 as moved with mut = 0;
+    while (job.at < job.n && moved < SLICE_BYTES && time.now_ms() <= until) {
+        let is *Op as o = cast(*Op, cast(i64, job.ops) + job.at * sizeof(Op));
+        let is i32 as next with mut = 1;
+        if (o.kind == OP_MKDIR) {
+            let is i32 as rc = cos.mkdir(_jstr(o.dst));
+            if (rc < 0 && (rc != cast(i32, cos.E_EXIST) || is_dir(_jstr(o.dst)) == 0)) { _failed(o.dst, cast(i64, rc)); }
+        } else if (o.kind == OP_COPY) {
+            if (job.sfd < 0) {
+                job.sfd = cos.open_read(_jstr(o.src));
+                if (job.sfd < 0) {
+                    _failed(o.src, job.sfd);
+                    job.sfd = 0 - 1;
+                } else {
+                    job.dfd = cos.open_write(_jstr(o.dst));
+                    if (job.dfd < 0) {
+                        _failed(o.dst, job.dfd);
+                        job.dfd = 0 - 1;
+                        cos.close(job.sfd);
+                        job.sfd = 0 - 1;
+                    }
+                }
+            }
+            if (job.sfd >= 0) {
+                let is i64 as got = cos.file_copy(job.sfd, job.dfd, SLICE_BYTES - moved);
+                if (got > 0) {
+                    moved = moved + got;
+                    job.done = job.done + got;
+                    next = 0;
+                } else {
+                    if (got < 0) { _failed(o.dst, got); }
+                    _close_copy();
+                }
+            }
+        } else if (o.kind == OP_RMFILE || o.kind == OP_RMDIR) {
+            if (o.after_copy == 0 || job.errors == 0) {
+                let is i32 as rc with mut = 0;
+                if (o.kind == OP_RMFILE) { rc = cos.unlink(_jstr(o.src)); } else { rc = cos.rmdir(_jstr(o.src)); }
+                if (rc < 0) { _failed(o.src, cast(i64, rc)); }
+            }
+        }
+        if (next == 1) {
+            job.at = job.at + 1;
+            job.fdone = job.fdone + 1;
+        }
+    }
+    if (job.at >= job.n) {
+        job_end(0);
+        return;
+    }
+    job_said();
+}
+
+// Escape: what is left not done; the file half copied deleted.
+fn job_stop() as void {
+    if (job.running == 0) { return; }
+    let is i32 as half = cast(i32, job.sfd >= 0);
+    let is *Op as o = cast(*Op, cast(i64, job.ops) + job.at * sizeof(Op));
+    _close_copy();
+    if (half == 1 && o.kind == OP_COPY) { cos.unlink(_jstr(o.dst)); }
+    job_end(1);
+}
+
+fn job_start() as void {
+    if (job.n == 0) {
+        job_end(0);
+        return;
+    }
+    job.running = 1;
+    job_said();
+    job.timer = ui.timer.add(ui.app.timers(br.a), time.now_ms(), 0, 1, fn_ptr(job_step), cast(*u8, 0));
+}
+
+// --- Names ---
+
+// A name not taken in folder dir (dn bytes) for name (nl bytes) into out: the
+// name itself, else " (copy)", " (copy 2)" and on before its extension. Its
+// path's length, -1 when none fits.
+fn free_name(dir as *u8, dn as i64, name as *u8, nl as i64, out as *u8) as i64 {
+    let is i64 as n = join(dir, dn, name, nl, out);
+    if (n < 0) { return 0 - 1; }
+    if (exists(out) == 0) { return n; }
+    // The extension: from the last dot, not a leading one.
+    let is i64 as dot with mut = nl;
+    let is i64 as k with mut = nl - 1;
+    while (k > 0) {
+        if (name[k] == cast(u8, 46)) {
+            dot = k;
+            k = 0;
+        }
+        k = k - 1;
+    }
+    let is i64 as tries with mut = 1;
+    while (tries < 1000) {
+        let is [256]u8 as nm;
+        let is *u8 as np = cast(*u8, &nm[0]);
+        let is i64 as m with mut = _put(np, 0, name, dot);
+        m = _puts(np, m, " (copy");
+        if (tries > 1) {
+            m = _puts(np, m, " ");
+            m = m + _digits(tries, cast(*u8, &nm[m]));
+        }
+        m = _puts(np, m, ")");
+        if (m + nl - dot >= PM) { return 0 - 1; }
+        m = _put(np, m, cast(*u8, cast(i64, name) + dot), nl - dot);
+        let is i64 as r = join(dir, dn, np, m, out);
+        if (r < 0) { return 0 - 1; }
+        if (exists(out) == 0) { return r; }
+        tries = tries + 1;
+    }
+    return 0 - 1;
+}
+
+// Whether folder d (dn bytes) is p or inside it: what p cannot be put in.
+fn inside(d as *u8, dn as i64, p as *u8, pn as i64) as i32 {
+    if (dn < pn || mem.memcmp(d, p, pn) != 0) { return 0; }
+    return cast(i32, dn == pn || d[pn] == cast(u8, 47));
+}
+
+// --- The clipboard of files ---
+
+struct Clip {
+    pool  as [65536]u8;   // paths, zero-terminated, back to back
+    n     as i64;
+    count as i64;
+    cut   as i64;
+}
+
+let is Clip as cb with mut;
+
+fn _clip_path(i as i64) as *u8 {
+    let is i64 as at with mut = 0;
+    let is i64 as k with mut = 0;
+    while (k < i) {
+        at = at + _slen(cast(*u8, &cb.pool[at])) + 1;
+        k = k + 1;
+    }
+    return cast(*u8, &cb.pool[at]);
+}
+
+// What is chosen — or the row under the cursor — kept to be pasted; its
+// paths, a line each, put on the clipboard for other programs.
+fn clip_take(cut as i64) as void {
+    cb.n = 0;
+    cb.count = 0;
+    cb.cut = cut;
+    let is i64 as i with mut = ui.listview.next_selected(br.t, br.list, 0);
+    if (i < 0) { i = ui.listview.cursor(br.t, br.list); }
+    let is i32 as one = cast(i32, ui.listview.selected_count(br.t, br.list) == 0);
+    while (i >= 0 && i < ui.dirmodel.count(br.dir)) {
+        if (cb.n + PM + 1 <= 65536) {
+            let is i64 as n = ui.dirmodel.full_path(br.dir, i, cast(*u8, &cb.pool[cb.n]), PM);
+            if (n > 0 && n < PM) {
+                cb.pool[cb.n + n] = cast(u8, 0);
+                cb.n = cb.n + n + 1;
+                cb.count = cb.count + 1;
+            }
+        }
+        if (one == 1) { i = 0 - 1; } else { i = ui.listview.next_selected(br.t, br.list, i + 1); }
+    }
+    if (cb.count == 0) { return; }
+    // As text: the paths, one a line.
+    let is ui.clip.Content as c with mut;
+    ui.clip.init(&c);
+    let is [65536]u8 as text;
+    mem.memcpy(cast(*u8, &text[0]), cast(*u8, &cb.pool[0]), cb.n);
+    let is i64 as k with mut = 0;
+    while (k < cb.n - 1) {
+        if (text[k] == cast(u8, 0)) { text[k] = cast(u8, 10); }
+        k = k + 1;
+    }
+    ui.clip.add_text(&c, cast(*u8, &text[0]), cb.n - 1);
+    ui.app.clipboard_set(br.a, ui.tree.CLIPBOARD, &c);
+    ui.clip.free(&c);
+    let is [96]u8 as s;
+    let is *u8 as sp = cast(*u8, &s[0]);
+    let is i64 as m with mut = _digits(cb.count, sp);
+    if (cb.count == 1) { m = _puts(sp, m, " item "); } else { m = _puts(sp, m, " items "); }
+    if (cut == 1) { m = _puts(sp, m, "cut"); } else { m = _puts(sp, m, "copied"); }
+    s[m] = cast(u8, 0);
+    status_text(sp);
+}
+
+// What was copied or cut, here: planned, then done a slice at a time.
+fn paste() as void {
+    if (job.running == 1 || cb.count == 0) { return; }
+    let is [256]u8 as here;
+    let is i64 as hn = cur_n();
+    mem.memcpy(cast(*u8, &here[0]), cur(), hn);
+    here[hn] = cast(u8, 0);
+    let is i64 as kind with mut = JOB_COPY;
+    if (cb.cut == 1) { kind = JOB_MOVE; }
+    job_reset(kind);
+    let is i64 as i with mut = 0;
+    let is i32 as ok with mut = 1;
+    let is i64 as refused with mut = 0;
+    while (i < cb.count && ok == 1) {
+        let is *u8 as src = _clip_path(i);
+        let is i64 as sn = _slen(src);
+        let is i64 as b = base_at(src, sn);
+        // A folder into itself, or into one inside it: not done.
+        if (is_dir(src) == 1 && inside(cast(*u8, &here[0]), hn, src, sn) == 1) {
+            refused = refused + 1;
+        } else if (exists(src) == 1) {
+            let is i64 as pn with mut = b - 1;
+            if (pn <= 0) { pn = 1; }
+            let is i32 as same_place = cast(i32, pn == hn && mem.memcmp(src, cast(*u8, &here[0]), hn) == 0);
+            if (cb.cut == 1 && same_place == 1) {
+                // Moved where it is: nothing to do.
+                job_top(src);
+            } else {
+                let is [256]u8 as dst;
+                let is i64 as dn = free_name(cast(*u8, &here[0]), hn, cast(*u8, cast(i64, src) + b), sn - b, cast(*u8, &dst[0]));
+                if (dn < 0) {
+                    refused = refused + 1;
+                } else if (cb.cut == 1 && cos.rename(src, cast(*u8, &dst[0])) >= 0) {
+                    job_top(cast(*u8, &dst[0]));
+                } else {
+                    ok = plan_copy(src, cast(*u8, &dst[0]));
+                    if (ok == 1 && cb.cut == 1) { ok = plan_delete(src, 1); }
+                    job_top(cast(*u8, &dst[0]));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (cb.cut == 1) {
+        // Cut once, pasted once: what was cut is where it went.
+        cb.count = 0;
+        cb.n = 0;
+    }
+    if (ok == 0) {
+        tell("Not pasted", "There is not enough memory to plan this copy.");
+        job_reset(kind);
+        return;
+    }
+    if (refused > 0) { tell("Some items were not pasted", "A folder cannot go inside itself, and a name must fit in 255 bytes."); }
+    job_start();
+}
+
+// Files from another program, let go over the table: copied here.
+fn _files_dropped(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is *ui.dnd.Payload as p = cast(*ui.dnd.Payload, arg);
+    if (job.running == 1 || p.files_n <= 0) { return; }
+    cb.n = 0;
+    cb.count = 0;
+    cb.cut = 0;
+    let is i64 as i with mut = 0;
+    while (i < p.files_n) {
+        let is *u8 as f = ui.dnd.file_at(p, i);
+        if (cast(i64, f) != 0) {
+            let is i64 as n = _slen(f);
+            if (n > 0 && n < PM && cb.n + n + 1 <= 65536) {
+                mem.memcpy(cast(*u8, &cb.pool[cb.n]), f, n + 1);
+                cb.n = cb.n + n + 1;
+                cb.count = cb.count + 1;
+            }
+        }
+        i = i + 1;
+    }
+    paste();
+}
+
+// --- Deleting ---
+
+fn _delete_answered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer != ui.dialog.YES || job.running == 1) { return; }
+    job_reset(JOB_DELETE);
+    let is i32 as ok with mut = 1;
+    let is i64 as i with mut = ui.listview.next_selected(br.t, br.list, 0);
+    let is i32 as one = cast(i32, i < 0);
+    if (one == 1) { i = ui.listview.cursor(br.t, br.list); }
+    while (i >= 0 && i < ui.dirmodel.count(br.dir) && ok == 1) {
+        let is [256]u8 as p;
+        let is i64 as n = ui.dirmodel.full_path(br.dir, i, cast(*u8, &p[0]), PM);
+        if (n > 0 && n < PM) {
+            p[n] = cast(u8, 0);
+            ok = plan_delete(cast(*u8, &p[0]), 0);
+        }
+        if (one == 1) { i = 0 - 1; } else { i = ui.listview.next_selected(br.t, br.list, i + 1); }
+    }
+    if (ok == 0) {
+        tell("Not deleted", "There is not enough memory to plan this.");
+        job_reset(JOB_DELETE);
+        return;
+    }
+    job_start();
+}
+
+fn ask_delete() as void {
+    if (job.running == 1) { return; }
+    let is i64 as k with mut = ui.listview.selected_count(br.t, br.list);
+    let is i64 as c = ui.listview.cursor(br.t, br.list);
+    if (k == 0 && c >= 0 && c < ui.dirmodel.count(br.dir)) { k = 1; }
+    if (k == 0) { return; }
+    let is [400]u8 as q;
+    let is *u8 as qp = cast(*u8, &q[0]);
+    let is i64 as n with mut = 0;
+    if (k == 1) {
+        let is i64 as i with mut = ui.listview.next_selected(br.t, br.list, 0);
+        if (i < 0) { i = c; }
+        n = _puts(qp, 0, "Delete \xe2\x80\x9c");
+        let is i64 as nl with mut = ui.dirmodel.name_length(br.dir, i);
+        if (nl > 255) { nl = 255; }
+        n = _put(qp, n, ui.dirmodel.name(br.dir, i), nl);
+        n = _puts(qp, n, "\xe2\x80\x9d?");
+    } else {
+        n = _puts(qp, 0, "Delete ");
+        n = n + _digits(k, cast(*u8, &q[n]));
+        n = _puts(qp, n, " items?");
+    }
+    if (ui.dialog.ref_valid(&br.asking) == 1) { ui.dialog.dispose(&br.asking); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(br.t);
+    let is *u8 as say = "It is deleted for good, folders with everything in them: there is no trash to take it back from.";
+    let is i64 as w = ui.dialog.message(dt, ui.dialog.WARNING, qp, n, say, _slen(say), ui.dialog.YES_NO);
+    ui.on(dt, w, ui.signal.ACTIVATED, fn_ptr(_delete_answered));
+    br.asking = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+}
+
+// --- Renaming, a new folder ---
+
+// A name as one part of a path: something, no '/', not "." or "..".
+fn name_ok(s as *u8, n as i64) as i32 {
+    if (n <= 0 || n > 255) { return 0; }
+    if (n == 1 && s[0] == cast(u8, 46)) { return 0; }
+    if (n == 2 && s[0] == cast(u8, 46) && s[1] == cast(u8, 46)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (s[i] == cast(u8, 47) || s[i] == cast(u8, 0)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn _named(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer != ui.dialog.OK) { return; }
+    let is *u8 as s = ui.entry.text(br.naming.t, br.name_e);
+    let is i64 as n = ui.entry.length(br.naming.t, br.name_e);
+    if (name_ok(s, n) == 0) {
+        tell("Not a name", "A name has something in it, no \xe2\x80\x9c/\xe2\x80\x9d, and is not \xe2\x80\x9c.\xe2\x80\x9d or \xe2\x80\x9c..\xe2\x80\x9d.");
+        return;
+    }
+    let is [256]u8 as to;
+    if (join(cur(), cur_n(), s, n, cast(*u8, &to[0])) < 0) {
+        tell("This name is too long", "A whole path is at most 255 bytes here.");
+        return;
+    }
+    if (br.naming_what == M_RENAME) {
+        let is *u8 as from = cast(*u8, &br.rename_from[0]);
+        if (_same(from, _slen(from), cast(*u8, &to[0]), _slen(cast(*u8, &to[0]))) == 1) { return; }
+        if (exists(cast(*u8, &to[0])) == 1) {
+            tell("This name is taken", "Something in this folder is called that already.");
+            return;
+        }
+        let is i32 as rc = cos.rename(from, cast(*u8, &to[0]));
+        if (rc < 0) {
+            tell("Not renamed", cos.err_text(cast(i64, rc)));
+            return;
+        }
+    } else {
+        let is i32 as rc = cos.mkdir(cast(*u8, &to[0]));
+        if (rc < 0) {
+            if (rc == cast(i32, cos.E_EXIST)) { tell("This name is taken", "Something in this folder is called that already."); }
+            else { tell("The folder was not made", cos.err_text(cast(i64, rc))); }
+            return;
+        }
+    }
+    ui.dirmodel.reload(br.dir);
+    ui.model.reset(ui.dirmodel.model_of(br.dir));
+    let is [257]u8 as one;
+    mem.memcpy(cast(*u8, &one[0]), s, n);
+    one[n] = cast(u8, 0);
+    select_names(cast(*u8, &one[0]), 1);
+    let is i64 as j = ui.dirmodel.index_of_name(br.dir, s, n);
+    if (j >= 0) { ui.listview.set_cursor(br.t, br.list, j); }
+    shown();
+}
+
+// Enter in the name: the dialog answered as its default button would.
+fn _name_entered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    if (ui.dialog.ref_valid(&br.naming) == 1) { ui.dialog.respond(br.naming.t, br.naming.w, ui.dialog.OK); }
+}
+
+// A dialog asking for a name: title, the button's words, the name it starts
+// with (sel bytes of it chosen — the part before an extension).
+fn ask_name(what as i64, title as *u8, button as *u8, start as *u8, sn as i64, sel as i64) as void {
+    if (ui.dialog.ref_valid(&br.naming) == 1) { ui.dialog.dispose(&br.naming); }
+    br.naming_what = what;
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(br.t);
+    let is i64 as w = ui.dialog.create(dt, title, _slen(title));
+    let is i64 as box = ui.dialog.content(dt, w);
+    br.name_e = ui.entry.create(dt, box);
+    ui.layout.set_min_size(dt, br.name_e, 320.0, 0.0);
+    ui.entry.set_max_length(dt, br.name_e, 255);
+    ui.entry.set_text(dt, br.name_e, start, sn);
+    ui.dialog.add_button(dt, w, "_Cancel", 7, ui.dialog.CANCEL);
+    ui.dialog.add_button(dt, w, button, _slen(button), ui.dialog.OK);
+    ui.dialog.set_default_response(dt, w, ui.dialog.OK);
+    ui.on(dt, w, ui.signal.ACTIVATED, fn_ptr(_named));
+    ui.on(dt, br.name_e, ui.signal.ACTIVATED, fn_ptr(_name_entered));
+    br.naming = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+    // Focused by keyboard, an entry chooses all of itself: the part to type
+    // over chosen after that.
+    ui.router.focus(dt, ui.router.of(dt), br.name_e, 1);
+    ui.entry.select(dt, br.name_e, 0, sel);
+}
+
+fn ask_rename() as void {
+    if (job.running == 1) { return; }
+    let is i64 as i with mut = ui.listview.cursor(br.t, br.list);
+    if (i < 0 || ui.listview.is_selected(br.t, br.list, i) == 0) {
+        let is i64 as s = ui.listview.next_selected(br.t, br.list, 0);
+        if (s >= 0) { i = s; }
+    }
+    if (i < 0 || i >= ui.dirmodel.count(br.dir)) { return; }
+    let is i64 as n = ui.dirmodel.full_path(br.dir, i, cast(*u8, &br.rename_from[0]), PM);
+    if (n <= 0 || n >= PM) { return; }
+    br.rename_from[n] = cast(u8, 0);
+    let is *u8 as nm = ui.dirmodel.name(br.dir, i);
+    let is i64 as nl = ui.dirmodel.name_length(br.dir, i);
+    // The name before its extension chosen, as one usually renames.
+    let is i64 as sel with mut = nl;
+    if (ui.dirmodel.is_dir(br.dir, i) == 0) {
+        let is i64 as k with mut = nl - 1;
+        while (k > 0) {
+            if (nm[k] == cast(u8, 46)) {
+                sel = k;
+                k = 0;
+            }
+            k = k - 1;
+        }
+    }
+    ask_name(M_RENAME, "Rename", "_Rename", nm, nl, sel);
+}
+
+fn ask_new_folder() as void {
+    if (job.running == 1) { return; }
+    let is [256]u8 as p;
+    let is i64 as n = free_name(cur(), cur_n(), "New folder", 10, cast(*u8, &p[0]));
+    let is *u8 as nm with mut = "New folder";
+    let is i64 as nl with mut = 10;
+    if (n > 0) {
+        let is i64 as b = base_at(cast(*u8, &p[0]), n);
+        nm = cast(*u8, &p[b]);
+        nl = n - b;
+    }
+    ask_name(M_NEWDIR, "New folder", "C_reate", nm, nl, nl);
+}
+
+// --- The menus ---
+
+fn act(id as i64) as void {
+    if (id == M_OPEN) { open_chosen(); }
+    if (id == M_CUT) { clip_take(1); }
+    if (id == M_COPY) { clip_take(0); }
+    if (id == M_PASTE) { paste(); }
+    if (id == M_RENAME) { ask_rename(); }
+    if (id == M_DELETE) { ask_delete(); }
+    if (id == M_NEWDIR) { ask_new_folder(); }
+    if (id == M_ALL) { ui.listview.select_all(br.t, br.list); counted(); }
+    if (id == M_HIDDEN) { set_hidden(1 - br.hidden); }
+    if (id == M_REFRESH) { reload_keep(); }
+    if (id == M_BACK) { back(); }
+    if (id == M_FWD) { forward(); }
+    if (id == M_UP) { up(); }
+    if (id == M_ROOT) { go_to("/", 1, 1); }
+    if (id == M_QUIT) { ui.app.window_close(br.a, br.win); }
+}
+
+fn _menu_chosen(t as *ui.tree.Tree, m as i64, arg as *u8, user as *u8) as void {
+    let is i64 as id = *cast(*i64, arg);
+    if (id == M_HIDDEN) {
+        set_hidden(cast(i64, ui.menu.checked(t, br.hidden_item)));
+        return;
+    }
+    act(id);
+}
+
+let is [16]i64 as ctx_items with mut;   // the right button's menu, by id
+
+// The right button over the table: the row under it chosen when it was not,
+// and the menu for what is chosen there.
+fn context_at(x as f64, y as f64) as void {
+    let is i64 as row = ui.listview.row_at(br.t, br.list, x, y);
+    if (row >= 0 && ui.listview.is_selected(br.t, br.list, row) == 0) {
+        ui.listview.unselect_all(br.t, br.list);
+        ui.listview.select(br.t, br.list, row);
+        ui.listview.set_cursor(br.t, br.list, row);
+    }
+    if (row < 0) { ui.listview.unselect_all(br.t, br.list); }
+    counted();
+    let is i32 as some = cast(i32, row >= 0);
+    let is i32 as idle = cast(i32, job.running == 0);
+    ui.tree.set_enabled(br.t, ctx_items[M_OPEN], some);
+    ui.tree.set_enabled(br.t, ctx_items[M_CUT], some & idle);
+    ui.tree.set_enabled(br.t, ctx_items[M_COPY], some);
+    ui.tree.set_enabled(br.t, ctx_items[M_RENAME], some & idle);
+    ui.tree.set_enabled(br.t, ctx_items[M_DELETE], some & idle);
+    ui.tree.set_enabled(br.t, ctx_items[M_PASTE], cast(i32, cb.count > 0) & idle);
+    ui.tree.set_enabled(br.t, ctx_items[M_NEWDIR], idle);
+    let is math.rect.Rect as at = math.rect.rect(x, y, 1.0, 1.0);
+    ui.menu.popup_at(br.t, br.r, br.menu, at, positioner.BOTTOM_RIGHT, positioner.BOTTOM_RIGHT, 0);
+}
+
+// What holds the table: it lays it out whole, and hears the right button.
+fn _pane_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.layout.overlay_measure(t, w, c, out);
+}
+
+fn _pane_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    ui.layout.overlay_arrange(t, w, r);
+}
+
+fn _pane_event(t as *ui.tree.Tree, w as i64, data as *u8, e as *ui.event.Event) as i64 {
+    if (e.kind == ui.event.CONTEXT_MENU) {
+        let is f64 as x with mut = e.x;
+        let is f64 as y with mut = e.y;
+        if (e.button == 0) {
+            // From the keyboard: at the cursor's row.
+            let is math.rect.Rect as lr = ui.layout.window_rect(t, br.list);
+            x = lr.x + 40.0;
+            y = lr.y + 30.0;
+            let is i64 as c = ui.listview.cursor(t, br.list);
+            if (c >= 0) { y = lr.y + 30.0 + cast(f64, c) * ui.listview.row_height(t, br.list); }
+        }
+        context_at(x, y);
+        return 1;
+    }
+    return 0;
+}
+
+fn _item(m as i64, s as *u8, id as i64, k as i32, mods as i32) as i64 {
+    let is i64 as it = ui.menu_item(br.t, m, s, id);
+    if (k != 0) { ui.menu.set_accel(br.t, it, k, mods); }
+    return it;
+}
+
+fn _short(k as i32, mods as i32, cb as ui.router.ShortcutFn) as void {
+    ui.router.add_shortcut(br.r, k, mods, cb, cast(*u8, 0));
+}
+
+fn _k_copy(user as *u8) as void { act(M_COPY); }
+fn _k_cut(user as *u8) as void { act(M_CUT); }
+fn _k_paste(user as *u8) as void { act(M_PASTE); }
+fn _k_rename(user as *u8) as void { act(M_RENAME); }
+fn _k_delete(user as *u8) as void { act(M_DELETE); }
+fn _k_newdir(user as *u8) as void { act(M_NEWDIR); }
+fn _k_all(user as *u8) as void { act(M_ALL); }
+fn _k_hidden(user as *u8) as void { act(M_HIDDEN); }
+fn _k_refresh(user as *u8) as void { act(M_REFRESH); }
+fn _k_back(user as *u8) as void { act(M_BACK); }
+fn _k_fwd(user as *u8) as void { act(M_FWD); }
+fn _k_up(user as *u8) as void { act(M_UP); }
+fn _k_quit(user as *u8) as void { act(M_QUIT); }
+fn _k_stop(user as *u8) as void { job_stop(); }
+fn _k_location(user as *u8) as void {
+    ui.router.focus(br.t, br.r, br.path, 1);
+    ui.entry.select(br.t, br.path, 0, ui.entry.length(br.t, br.path));
+}
+
+fn _up_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { up(); }
+fn _back_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { back(); }
+fn _fwd_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { forward(); }
+
+fn _path_typed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is *u8 as s = ui.entry.text(t, br.path);
+    let is i64 as n with mut = ui.entry.length(t, br.path);
+    // Its slashes at the end dropped; the top stays "/".
+    while (n > 1 && s[n - 1] == cast(u8, 47)) { n = n - 1; }
+    if (n > 0 && s[0] == cast(u8, 47) && go_to(s, n, 1) == 1) { ui.router.focus(br.t, br.r, br.list, 0); }
+}
+
+fn _folder_chosen(t as *ui.tree.Tree, l as i64, arg as *u8, user as *u8) as void {
+    let is i64 as i = ui.listview.cursor(t, l);
+    if (i < 0) { return; }
+    let is *ui.flatten.Flat as f = ui.treeview.flat(t, br.folders);
+    let is i64 as id = ui.model.row_id(ui.flatten.model_of(f), 0, i);
+    if (id < 1 || id > fo.count) { return; }
+    go_to(_path_of(id), _node(id).len, 1);
+}
+
+fn _chosen_changed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { counted(); }
+
+fn build(start as *u8, n as i64) as void {
+    let is *ui.tree.Tree as t = br.t;
+    let is i64 as col = ui.box.create(t, ui.tree.root(t), ui.box.COLUMN);
+
+    // The menu bar.
+    let is i64 as bar = ui.menubar.create(t, col);
+    let is i64 as file_m = ui.menu.create(t);
+    _item(file_m, "_Open", M_OPEN, keys.RETURN, 0);
+    _item(file_m, "New _folder", M_NEWDIR, keys.N, keys.MOD_CONTROL | keys.MOD_SHIFT);
+    ui.menu.add_separator(t, file_m);
+    _item(file_m, "_Rename\xe2\x80\xa6", M_RENAME, keys.F2, 0);
+    _item(file_m, "_Delete\xe2\x80\xa6", M_DELETE, keys.DELETE, 0);
+    ui.menu.add_separator(t, file_m);
+    _item(file_m, "_Close", M_QUIT, keys.W, keys.MOD_CONTROL);
+    let is i64 as edit_m = ui.menu.create(t);
+    _item(edit_m, "Cu_t", M_CUT, keys.X, keys.MOD_CONTROL);
+    _item(edit_m, "_Copy", M_COPY, keys.C, keys.MOD_CONTROL);
+    _item(edit_m, "_Paste", M_PASTE, keys.V, keys.MOD_CONTROL);
+    ui.menu.add_separator(t, edit_m);
+    _item(edit_m, "Select _all", M_ALL, keys.A, keys.MOD_CONTROL);
+    let is i64 as view_m = ui.menu.create(t);
+    br.hidden_item = ui.menu_check(t, view_m, "Show _hidden files", M_HIDDEN, 0);
+    ui.menu.set_accel(t, br.hidden_item, keys.H, keys.MOD_CONTROL);
+    _item(view_m, "_Reload", M_REFRESH, keys.F5, 0);
+    let is i64 as go_m = ui.menu.create(t);
+    _item(go_m, "_Back", M_BACK, keys.LEFT, keys.MOD_ALT);
+    _item(go_m, "_Forward", M_FWD, keys.RIGHT, keys.MOD_ALT);
+    _item(go_m, "_Up", M_UP, keys.UP, keys.MOD_ALT);
+    _item(go_m, "_Top folder", M_ROOT, 0, 0);
+    ui.menu_title(t, bar, "_File", file_m);
+    ui.menu_title(t, bar, "_Edit", edit_m);
+    ui.menu_title(t, bar, "_View", view_m);
+    ui.menu_title(t, bar, "_Go", go_m);
+    ui.menubar.bind(t, br.r, bar);
+    ui.on(t, file_m, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.on(t, edit_m, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.on(t, view_m, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.on(t, go_m, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+
+    // The right button's menu.
+    br.menu = ui.menu.create(t);
+    ctx_items[M_OPEN] = _item(br.menu, "_Open", M_OPEN, 0, 0);
+    ui.menu.add_separator(t, br.menu);
+    ctx_items[M_CUT] = _item(br.menu, "Cu_t", M_CUT, 0, 0);
+    ctx_items[M_COPY] = _item(br.menu, "_Copy", M_COPY, 0, 0);
+    ctx_items[M_PASTE] = _item(br.menu, "_Paste", M_PASTE, 0, 0);
+    ui.menu.add_separator(t, br.menu);
+    ctx_items[M_RENAME] = _item(br.menu, "_Rename\xe2\x80\xa6", M_RENAME, 0, 0);
+    ctx_items[M_DELETE] = _item(br.menu, "_Delete\xe2\x80\xa6", M_DELETE, 0, 0);
+    ui.menu.add_separator(t, br.menu);
+    ctx_items[M_NEWDIR] = _item(br.menu, "New _folder", M_NEWDIR, 0, 0);
+    ui.on(t, br.menu, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+
+    // Back, Forward, Up, the path.
+    let is i64 as tools = ui.box.create(t, col, ui.box.ROW);
+    ui.box.set_spacing(t, tools, 6.0);
+    ui.layout.set_margin(t, tools, 6.0, 4.0, 6.0, 4.0);
+    let is i64 as tb = ui.toolbar.create(t, tools);
+    br.back_b = ui.tool_button(t, tb, "Back");
+    br.fwd_b = ui.tool_button(t, tb, "Forward");
+    let is i64 as up_b = ui.tool_button(t, tb, "Up");
+    ui.on(t, br.back_b, ui.signal.CLICKED, fn_ptr(_back_clicked));
+    ui.on(t, br.fwd_b, ui.signal.CLICKED, fn_ptr(_fwd_clicked));
+    ui.on(t, up_b, ui.signal.CLICKED, fn_ptr(_up_clicked));
+    br.path = ui.entry.create(t, tools);
+    ui.entry.set_max_length(t, br.path, 255);
+    ui.layout.set_stretch(t, br.path, 1.0, 0.0);
+    ui.on(t, br.path, ui.signal.ACTIVATED, fn_ptr(_path_typed));
+
+    // The tree of folders, the table.
+    let is i64 as split = ui.splitter.create(t, col, ui.splitter.ROW);
+    ui.layout.set_stretch(t, split, 1.0, 1.0);
+    fo.m = ui.model.make(cast(*u8, 0), fn_ptr(f_count), fn_ptr(f_row_id), fn_ptr(f_cell));
+    fo.m.parent_of = fn_ptr(f_parent_of);
+    fo.m.index_of = fn_ptr(f_index_of);
+    fo.m.has_children = fn_ptr(f_has_children);
+    _new_node(0, "/", 1);
+    br.folders = ui.treeview.create(t, split, &fo.m);
+    ui.layout.set_min_size(t, br.folders, 160.0, 0.0);
+    let is i64 as tl = ui.treeview.list(t, br.folders);
+    ui.listview.set_single_click(t, tl, 1);
+    ui.on(t, tl, ui.signal.ACTIVATED, fn_ptr(_folder_chosen));
+
+    pane_kind = ui.widget.kind("files-pane", 8);
+    pane_kind.measure = fn_ptr(_pane_measure);
+    pane_kind.arrange = fn_ptr(_pane_arrange);
+    pane_kind.event = fn_ptr(_pane_event);
+    br.pane = ui.tree.create(t, &pane_kind, split);
+    ui.dirmodel.set_icons(br.dir, cast(i64, ui.icons.FOLDER), cast(i64, ui.icons.DOCUMENT));
+    br.table = ui.tableview.create(t, br.pane, ui.dirmodel.model_of(br.dir));
+    ui.column(t, br.table, "Name", 300.0);
+    ui.column(t, br.table, "Size", 90.0);
+    ui.column(t, br.table, "Modified", 150.0);
+    br.list = ui.tableview.list(t, br.table);
+    ui.listview.set_selection_mode(t, br.list, ui.listview.MULTIPLE);
+    ui.on(t, br.list, ui.signal.ACTIVATED, fn_ptr(_row_activated));
+    ui.on(t, br.list, ui.signal.SELECTION_CHANGED, fn_ptr(_chosen_changed));
+    ui.router.add_drop_target(br.r, br.table, ui.dnd.FILES);
+    ui.on(t, br.table, ui.signal.DROPPED, fn_ptr(_files_dropped));
+    ui.splitter.set_position(t, split, 0, 190.0);
+
+    br.status = ui.statusbar.create(t, col);
+
+    _short(keys.C, keys.MOD_CONTROL, fn_ptr(_k_copy));
+    _short(keys.X, keys.MOD_CONTROL, fn_ptr(_k_cut));
+    _short(keys.V, keys.MOD_CONTROL, fn_ptr(_k_paste));
+    _short(keys.A, keys.MOD_CONTROL, fn_ptr(_k_all));
+    _short(keys.F2, 0, fn_ptr(_k_rename));
+    _short(keys.DELETE, 0, fn_ptr(_k_delete));
+    _short(keys.DELETE, keys.MOD_SHIFT, fn_ptr(_k_delete));
+    _short(keys.N, keys.MOD_CONTROL | keys.MOD_SHIFT, fn_ptr(_k_newdir));
+    _short(keys.H, keys.MOD_CONTROL, fn_ptr(_k_hidden));
+    _short(keys.F5, 0, fn_ptr(_k_refresh));
+    _short(keys.LEFT, keys.MOD_ALT, fn_ptr(_k_back));
+    _short(keys.RIGHT, keys.MOD_ALT, fn_ptr(_k_fwd));
+    _short(keys.UP, keys.MOD_ALT, fn_ptr(_k_up));
+    _short(keys.BACKSPACE, 0, fn_ptr(_k_up));
+    _short(keys.L, keys.MOD_CONTROL, fn_ptr(_k_location));
+    _short(keys.W, keys.MOD_CONTROL, fn_ptr(_k_quit));
+    _short(keys.Q, keys.MOD_CONTROL, fn_ptr(_k_quit));
+    _short(keys.ESCAPE, 0, fn_ptr(_k_stop));
+    ui.router.focus(t, br.r, br.list, 0);
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        cos.write(2, "files: no fonts on this system\n", 31);
+        return 1;
+    }
+    br.watch_fd = 0 - 1;
+    job.sfd = 0 - 1;
+    job.dfd = 0 - 1;
+    fo.nodes = cast(*Node, mem.core.mmap_anon(MAX_NODES * sizeof(Node)));
+    fo.pool = mem.core.mmap_anon(POOL);
+    if (cast(i64, fo.nodes) <= 0 || cast(i64, fo.pool) <= 0) {
+        cos.write(2, "files: no memory\n", 17);
+        return 1;
+    }
+    let is [256]u8 as start;
+    let is i64 as sn with mut = 1;
+    start[0] = cast(u8, 47);
+    if (env.argc() > 1) {
+        let is [256]u8 as asked;
+        let is i64 as n = file.whole(env.argv(1), cast(*u8, &asked[0]));
+        if (n > 0 && is_dir(cast(*u8, &asked[0])) == 1) {
+            mem.memcpy(cast(*u8, &start[0]), cast(*u8, &asked[0]), n);
+            sn = n;
+        }
+    }
+    br.dir = ui.dirmodel.open(cast(*u8, &start[0]), sn);
+    if (cast(i64, br.dir) == 0) {
+        sn = 1;
+        br.dir = ui.dirmodel.open("/", 1);
+    }
+    if (cast(i64, br.dir) == 0) {
+        cos.write(2, "files: the folder cannot be read\n", 33);
+        ui.program.close(&prog);
+        return 1;
+    }
+    br.a = ui.program.app(&prog);
+    br.hs = ui.program.host(&prog);
+    br.win = ui.app.window_open(br.a, 860.0, 520.0);
+    br.t = ui.app.tree(br.a, br.win);
+    br.r = ui.app.router(br.a, br.win);
+    ui.dirmodel.set_language(br.dir, ui.tree.language(br.t));
+    build(cast(*u8, &start[0]), sn);
+    _hist_push(cur(), cur_n());
+    watch_folder();
+    if (ui.dirmodel.count(br.dir) > 0) { ui.listview.set_cursor(br.t, br.list, 0); }
+    shown();
+    ui.program.run(&prog);
+    if (job.running == 1) { job_stop(); }
+    if (br.watch_fd >= 0) { cos.close(br.watch_fd); }
+    ui.program.close(&prog);
+    ui.dirmodel.close(br.dir);
+    return 0;
+}

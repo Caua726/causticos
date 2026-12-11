@@ -1,0 +1,835 @@
+// apps/imgview/imgview.cst — an image viewer, on caustic-media's toolkit.
+//
+//   imgview [FILE]
+//
+// PNG, JPEG, GIF, WebP, BMP, TIFF, ICO, QOI, PNM and CSIF, recognised by
+// their content (caustic-image). The image starts fitted to the window — never
+// made bigger than it is — and from there:
+//
+//   wheel, + and -         zoom, about the pointer (the keys: the middle)
+//   0 / double click       fit; 1 / double click again: its own size
+//   drag                   move it, when it is bigger than the window
+//   Left, Right            the image before, the one after, in its folder
+//   Home, End              the first, the last
+//   Ctrl+W, Ctrl+Q         close
+//   a file dropped on it   shown
+//
+// The file is read once, decoded once, and its pixels handed to the GPU device
+// as a texture with a chain of halves below it — each level a box filter of
+// the one above — so an image shown smaller is drawn from the level nearest its
+// size: no shimmer, and no more texels touched than pixels drawn. The decoded
+// copy is let go as soon as the textures hold it. Panning and zooming redraw the
+// view and nothing else; nothing is decoded again.
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/os/causticos.cst" as cos;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/gpu/gpu.cst" as gpu;
+use "caustic-media/render/draw2d.cst" as draw2d;
+use "caustic-media/input/keys.cst" as keys;
+use "caustic-media/sys/file.cst" as file;
+use "caustic-image/decode.cst" as cdecode;
+use "caustic-image/core/image.cst" as cimage;
+use "caustic-image/core/pixfmt.cst" as pixfmt;
+use "caustic-image/ops/ops.cst" as ops;
+
+let is i64 as MAX_LEVELS with imut = 16;
+let is i64 as MAX_PATH   with imut = 4096;
+let is f64 as ZOOM_MIN   with imut = 0.015625;   // 1/64
+let is f64 as ZOOM_MAX   with imut = 32.0;
+let is f64 as STEP       with imut = 1.25;
+
+// --- The image ---
+
+struct Pic {
+    w       as i64;                // its size, pixels; 0 for none
+    h       as i64;
+    levels  as i64;
+    tex     as [16]i64;            // level k: w >> k by h >> k, at least 1
+    lw      as [16]i64;
+    lh      as [16]i64;
+}
+
+// --- What is shown ---
+
+struct View {
+    zoom    as f64;
+    ox      as f64;                // the image's centre from the view's, screen pixels
+    oy      as f64;
+    fit     as i64;                // zoom follows the window
+    drag    as i64;
+    lx      as f64;                // where the drag was last
+    ly      as f64;
+    rx      as f64;                // the view's rectangle, window coordinates
+    ry      as f64;
+    rw      as f64;
+    rh      as f64;
+}
+
+// The folder's images, for Left and Right: names back to back in a pool.
+struct Folder {
+    dir     as [4096]u8;
+    dn      as i64;
+    pool    as *u8;
+    pcap    as i64;
+    pn      as i64;
+    at      as *i64;               // offset of each name in the pool
+    len     as *i64;
+    cap     as i64;
+    n       as i64;
+    cur     as i64;                // the one shown, -1 for none
+}
+
+struct Viewer {
+    a       as *ui.app.App;
+    hs      as *ui.host.Host;
+    win     as i64;
+    t       as *ui.tree.Tree;
+    r       as *ui.router.Router;
+    stack   as i64;
+    view    as i64;
+    msg     as i64;
+    path    as [4096]u8;
+    pn      as i64;
+}
+
+let is ui.program.Program as prog with mut;
+let is Viewer as vw with mut;
+let is Pic as pic with mut;
+let is View as v with mut;
+let is Folder as fo with mut;
+
+let is ui.tree.Kind as view_kind with mut;
+
+fn dev() as *gpu.device.Device { return &prog.dv; }
+
+fn _slen(s as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+
+fn _fabs(x as f64) as f64 { if (x < 0.0) { return 0.0 - x; } return x; }
+
+// --- Decoding ---
+
+fn pic_free() as void {
+    let is i64 as k with mut = 0;
+    while (k < pic.levels) {
+        if (pic.tex[k] != 0) { gpu.texture.destroy(dev(), pic.tex[k]); }
+        pic.tex[k] = 0;
+        k = k + 1;
+    }
+    pic.levels = 0;
+    pic.w = 0;
+    pic.h = 0;
+}
+
+// The whole file at path into memory of its own: its address, its length into
+// *n; null when it cannot be read.
+fn _slurp(path as *u8, n as *i64) as *u8 {
+    let is [5]i64 as st;
+    if (cos.statx(path, cast(*u8, &st[0])) < 0 || st[3] != 0 || st[0] <= 0) { return cast(*u8, 0); }
+    let is i64 as size = st[0];
+    let is i64 as fd = cos.open_read(path);
+    if (fd < 0) { return cast(*u8, 0); }
+    let is *u8 as buf = mem.core.mmap_anon(size);
+    if (cast(i64, buf) <= 0) {
+        cos.close(fd);
+        return cast(*u8, 0);
+    }
+    let is i64 as got with mut = 0;
+    let is i64 as r with mut = 1;
+    while (r > 0 && got < size) {
+        r = cos.read(fd, cast(*u8, cast(i64, buf) + got), size - got);
+        if (r > 0) { got = got + r; }
+    }
+    cos.close(fd);
+    if (got <= 0) {
+        mem.core.munmap(buf, size);
+        return cast(*u8, 0);
+    }
+    *n = got;
+    return buf;
+}
+
+// src (any format) as RGBA8 rows, w * 4 bytes apart, into a block of its own;
+// null with no memory. Gray and RGB go by a loop of their own, the rest by
+// caustic-image's converter.
+fn _rgba(src as *cimage.Image) as *u8 {
+    let is i64 as w = src.width;
+    let is i64 as h = src.height;
+    let is *u8 as out = mem.core.mmap_anon(w * h * 4);
+    if (cast(i64, out) <= 0) { return cast(*u8, 0); }
+    if (src.fmt == pixfmt.FMT_RGBA8 || src.fmt == pixfmt.FMT_RGB8 || src.fmt == pixfmt.FMT_GRAY8) {
+        let is i64 as y with mut = 0;
+        while (y < h) {
+            let is *u8 as s = cast(*u8, cast(i64, src.pixels) + y * src.stride);
+            let is *u8 as d = cast(*u8, cast(i64, out) + y * w * 4);
+            if (src.fmt == pixfmt.FMT_RGBA8) {
+                mem.memcpy(d, s, w * 4);
+            } else if (src.fmt == pixfmt.FMT_RGB8) {
+                let is i64 as x with mut = 0;
+                while (x < w) {
+                    d[x * 4] = s[x * 3];
+                    d[x * 4 + 1] = s[x * 3 + 1];
+                    d[x * 4 + 2] = s[x * 3 + 2];
+                    d[x * 4 + 3] = cast(u8, 255);
+                    x = x + 1;
+                }
+            } else {
+                let is i64 as x with mut = 0;
+                while (x < w) {
+                    let is u8 as g = s[x];
+                    d[x * 4] = g;
+                    d[x * 4 + 1] = g;
+                    d[x * 4 + 2] = g;
+                    d[x * 4 + 3] = cast(u8, 255);
+                    x = x + 1;
+                }
+            }
+            y = y + 1;
+        }
+        return out;
+    }
+    let is cimage.Image as conv;
+    if (ops.op_convert(src, pixfmt.FMT_RGBA8, &conv) < 0) {
+        mem.core.munmap(out, w * h * 4);
+        return cast(*u8, 0);
+    }
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        mem.memcpy(cast(*u8, cast(i64, out) + y * w * 4), cast(*u8, cast(i64, conv.pixels) + y * conv.stride), w * 4);
+        y = y + 1;
+    }
+    cimage.image_free(&conv);
+    return out;
+}
+
+// The level below px (w by h, RGBA8): each pixel the mean of the two by two
+// above it — the last row or column alone where the size is odd. Its pixels,
+// (w+1)/2 by (h+1)/2; null with no memory.
+fn _half(px as *u8, w as i64, h as i64) as *u8 {
+    let is i64 as hw = (w + 1) / 2;
+    let is i64 as hh = (h + 1) / 2;
+    let is *u8 as out = mem.core.mmap_anon(hw * hh * 4);
+    if (cast(i64, out) <= 0) { return cast(*u8, 0); }
+    let is i64 as y with mut = 0;
+    while (y < hh) {
+        let is i64 as y0 = y * 2;
+        let is i64 as y1 with mut = y0 + 1;
+        if (y1 >= h) { y1 = y0; }
+        let is *u8 as r0 = cast(*u8, cast(i64, px) + y0 * w * 4);
+        let is *u8 as r1 = cast(*u8, cast(i64, px) + y1 * w * 4);
+        let is *u8 as d = cast(*u8, cast(i64, out) + y * hw * 4);
+        let is i64 as x with mut = 0;
+        while (x < hw) {
+            let is i64 as a = x * 8;
+            let is i64 as b with mut = a + 4;
+            if (x * 2 + 1 >= w) { b = a; }
+            let is i64 as c with mut = 0;
+            while (c < 4) {
+                let is i64 as s = cast(i64, r0[a + c]) + cast(i64, r0[b + c]) + cast(i64, r1[a + c]) + cast(i64, r1[b + c]);
+                d[x * 4 + c] = cast(u8, (s + 2) / 4);
+                c = c + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+fn _texture(px as *u8, w as i64, h as i64) as i64 {
+    let is gpu.texture.Desc as td = gpu.texture.desc(w, h, gpu.texture.RGBA8, gpu.texture.SAMPLED);
+    let is i64 as tex = gpu.texture.create(dev(), &td);
+    if (tex == 0) { return 0; }
+    if (gpu.texture.upload_region(dev(), tex, 0, 0, w, h, px, w * 4) == 0) {
+        gpu.texture.destroy(dev(), tex);
+        return 0;
+    }
+    return tex;
+}
+
+// The file at path decoded and put on the device: 0, or why not — a message,
+// zero-terminated.
+fn pic_load(path as *u8) as *u8 {
+    let is i64 as n with mut = 0;
+    let is *u8 as data = _slurp(path, &n);
+    if (cast(i64, data) == 0) { return "This file cannot be read."; }
+    let is cimage.Image as img;
+    let is i64 as rc = cdecode.decode(data, n, &img);
+    mem.core.munmap(data, n);
+    if (rc < 0) { return "This is not an image this viewer can read."; }
+    let is *u8 as px = _rgba(&img);
+    let is i64 as w = img.width;
+    let is i64 as h = img.height;
+    cimage.image_free(&img);
+    if (cast(i64, px) == 0) { return "There is not enough memory for this image."; }
+    pic_free();
+    let is *u8 as cur with mut = px;
+    let is i64 as cw with mut = w;
+    let is i64 as ch with mut = h;
+    let is i64 as k with mut = 0;
+    let is i32 as ok with mut = 1;
+    while (ok == 1 && k < MAX_LEVELS) {
+        let is i64 as tex = _texture(cur, cw, ch);
+        if (tex == 0) {
+            ok = 0;
+        } else {
+            pic.tex[k] = tex;
+            pic.lw[k] = cw;
+            pic.lh[k] = ch;
+            k = k + 1;
+            pic.levels = k;
+            // Halves down to about a thumbnail: below that a level saves
+            // nothing worth its texture.
+            if (cw <= 64 || ch <= 64) {
+                ok = 2;
+            } else {
+                let is *u8 as nxt = _half(cur, cw, ch);
+                mem.core.munmap(cur, cw * ch * 4);
+                cur = nxt;
+                cw = (cw + 1) / 2;
+                ch = (ch + 1) / 2;
+                if (cast(i64, cur) == 0) { ok = 2; }
+            }
+        }
+    }
+    if (cast(i64, cur) != 0) { mem.core.munmap(cur, cw * ch * 4); }
+    if (pic.levels == 0) { return "There is not enough memory for this image."; }
+    pic.w = w;
+    pic.h = h;
+    return cast(*u8, 0);
+}
+
+// --- Geometry ---
+
+fn _fit_zoom() as f64 {
+    if (pic.w == 0 || v.rw <= 0.0 || v.rh <= 0.0) { return 1.0; }
+    let is f64 as zx = v.rw / cast(f64, pic.w);
+    let is f64 as zy = v.rh / cast(f64, pic.h);
+    let is f64 as z with mut = zx;
+    if (zy < z) { z = zy; }
+    if (z > 1.0) { z = 1.0; }
+    return z;
+}
+
+// The offsets kept so the image covers the view where it can, and is centred
+// where it is smaller.
+fn _clamp() as void {
+    let is f64 as iw = cast(f64, pic.w) * v.zoom;
+    let is f64 as ih = cast(f64, pic.h) * v.zoom;
+    if (iw <= v.rw) { v.ox = 0.0; } else {
+        let is f64 as m = (iw - v.rw) / 2.0;
+        if (v.ox > m) { v.ox = m; }
+        if (v.ox < 0.0 - m) { v.ox = 0.0 - m; }
+    }
+    if (ih <= v.rh) { v.oy = 0.0; } else {
+        let is f64 as m = (ih - v.rh) / 2.0;
+        if (v.oy > m) { v.oy = m; }
+        if (v.oy < 0.0 - m) { v.oy = 0.0 - m; }
+    }
+}
+
+fn _digits(x as i64, out as *u8) as i64 {
+    let is [24]u8 as r;
+    let is i64 as n with mut = 0;
+    let is i64 as k with mut = x;
+    if (k <= 0) {
+        r[0] = cast(u8, 48);
+        n = 1;
+    }
+    while (k > 0) {
+        r[n] = cast(u8, 48 + k % 10);
+        k = k / 10;
+        n = n + 1;
+    }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        out[i] = r[n - 1 - i];
+        i = i + 1;
+    }
+    return n;
+}
+
+fn _put(out as *u8, at as i64, s as *u8, n as i64) as i64 {
+    mem.memcpy(cast(*u8, cast(i64, out) + at), s, n);
+    return at + n;
+}
+
+// The title: the file's name, its size, the zoom.
+fn retitle() as void {
+    let is [600]u8 as t;
+    let is *u8 as tp = cast(*u8, &t[0]);
+    let is i64 as n with mut = 0;
+    if (vw.pn == 0) {
+        n = _put(tp, 0, "Images", 6);
+    } else {
+        let is i64 as b with mut = vw.pn;
+        while (b > 0 && vw.path[b - 1] != cast(u8, 47)) { b = b - 1; }
+        let is i64 as m with mut = vw.pn - b;
+        if (m > 400) { m = 400; }
+        n = _put(tp, 0, cast(*u8, &vw.path[b]), m);
+        if (pic.w > 0) {
+            n = _put(tp, n, " \xe2\x80\x94 ", 5);
+            n = n + _digits(pic.w, cast(*u8, &t[n]));
+            n = _put(tp, n, " \xc3\x97 ", 4);
+            n = n + _digits(pic.h, cast(*u8, &t[n]));
+            n = _put(tp, n, " \xe2\x80\x94 ", 5);
+            n = n + _digits(cast(i64, v.zoom * 100.0 + 0.5), cast(*u8, &t[n]));
+            n = _put(tp, n, "%", 1);
+        }
+    }
+    ui.app.set_title(vw.a, vw.win, tp, n);
+}
+
+fn redraw() as void { ui.tree.invalidate_paint(vw.t, vw.view); }
+
+// Zoom z, the point px, py of the window staying where it is.
+fn zoom_at(z0 as f64, px as f64, py as f64) as void {
+    if (pic.w == 0) { return; }
+    let is f64 as z with mut = z0;
+    if (z < ZOOM_MIN) { z = ZOOM_MIN; }
+    if (z > ZOOM_MAX) { z = ZOOM_MAX; }
+    let is f64 as cx = v.rx + v.rw / 2.0 + v.ox;
+    let is f64 as cy = v.ry + v.rh / 2.0 + v.oy;
+    // The image's point under px, py, from its centre, in its own pixels.
+    let is f64 as ix = (px - cx) / v.zoom;
+    let is f64 as iy = (py - cy) / v.zoom;
+    v.zoom = z;
+    v.fit = 0;
+    v.ox = px - ix * z - v.rx - v.rw / 2.0;
+    v.oy = py - iy * z - v.ry - v.rh / 2.0;
+    _clamp();
+    retitle();
+    redraw();
+}
+
+fn fit() as void {
+    v.fit = 1;
+    v.zoom = _fit_zoom();
+    v.ox = 0.0;
+    v.oy = 0.0;
+    retitle();
+    redraw();
+}
+
+fn zoom_in() as void { zoom_at(v.zoom * STEP, v.rx + v.rw / 2.0, v.ry + v.rh / 2.0); }
+fn zoom_out() as void { zoom_at(v.zoom / STEP, v.rx + v.rw / 2.0, v.ry + v.rh / 2.0); }
+fn actual() as void { zoom_at(1.0, v.rx + v.rw / 2.0, v.ry + v.rh / 2.0); }
+
+// --- The view, a widget of its own ---
+
+fn _view_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    out.max_w = ui.layout.UNBOUNDED;
+    out.max_h = ui.layout.UNBOUNDED;
+}
+
+fn _view_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    let is math.rect.Rect as r = p.rect;
+    let is i32 as moved = cast(i32, r.w != v.rw || r.h != v.rh || r.x != v.rx || r.y != v.ry);
+    v.rx = r.x;
+    v.ry = r.y;
+    v.rw = r.w;
+    v.rh = r.h;
+    if (moved == 1) {
+        if (v.fit == 1) {
+            let is f64 as z = _fit_zoom();
+            if (z != v.zoom) {
+                v.zoom = z;
+                retitle();
+            }
+        }
+        _clamp();
+    }
+    draw2d.replace_rect(p.canvas, r.x, r.y, r.w, r.h, math.color.rgb(0.11, 0.11, 0.12));
+    if (pic.w == 0) { return; }
+    let is f64 as dw = cast(f64, pic.w) * v.zoom;
+    let is f64 as dh = cast(f64, pic.h) * v.zoom;
+    let is f64 as x = r.x + (r.w - dw) / 2.0 + v.ox;
+    let is f64 as y = r.y + (r.h - dh) / 2.0 + v.oy;
+    // The level nearest the size shown, from above: level k is drawn at most
+    // twice as small as it is.
+    let is i64 as k with mut = 0;
+    let is f64 as s with mut = v.zoom;
+    while (k + 1 < pic.levels && s * 2.0 <= 1.0) {
+        s = s * 2.0;
+        k = k + 1;
+    }
+    // Filtered while smaller or a little bigger; past three times, its pixels.
+    let is i32 as smooth with mut = 1;
+    if (v.zoom >= 3.0) { smooth = 0; }
+    draw2d.push_clip(p.canvas, r.x, r.y, r.w, r.h);
+    draw2d.image(p.canvas, pic.tex[k], smooth, x, y, dw, dh, 0.0, 0.0, 1.0, 1.0, math.color.white());
+    draw2d.pop_clip(p.canvas);
+}
+
+fn _pannable() as i32 {
+    return cast(i32, pic.w > 0 && (cast(f64, pic.w) * v.zoom > v.rw + 0.5 || cast(f64, pic.h) * v.zoom > v.rh + 0.5));
+}
+
+fn _view_shape(t as *ui.tree.Tree, w as i64, data as *u8, at as *math.vec.Vec2) as i32 {
+    if (v.drag == 1) { return ui.tree.SHAPE_GRABBING; }
+    if (_pannable() == 1) { return ui.tree.SHAPE_GRAB; }
+    return ui.tree.SHAPE_DEFAULT;
+}
+
+fn _view_event(t as *ui.tree.Tree, w as i64, data as *u8, e as *ui.event.Event) as i64 {
+    if (e.kind == ui.event.POINTER_DOWN && e.button == 1) {
+        if (e.clicks == 2 && pic.w > 0) {
+            // Fitted: its own size, about the click; else fitted again.
+            if (v.fit == 1 && _fit_zoom() < 1.0) { zoom_at(1.0, e.x, e.y); } else { fit(); }
+            return 1;
+        }
+        v.drag = 1;
+        v.lx = e.x;
+        v.ly = e.y;
+        return 1;
+    }
+    if (e.kind == ui.event.POINTER_MOVE && v.drag == 1) {
+        if (_pannable() == 1) {
+            v.ox = v.ox + e.x - v.lx;
+            v.oy = v.oy + e.y - v.ly;
+            _clamp();
+            redraw();
+        }
+        v.lx = e.x;
+        v.ly = e.y;
+        return 1;
+    }
+    if ((e.kind == ui.event.POINTER_UP || e.kind == ui.event.POINTER_CANCEL) && v.drag == 1) {
+        v.drag = 0;
+        return 1;
+    }
+    if (e.kind == ui.event.SCROLL && pic.w > 0) {
+        let is f64 as d = e.dy;
+        if (d < 0.0) { zoom_at(v.zoom * STEP, e.x, e.y); }
+        if (d > 0.0) { zoom_at(v.zoom / STEP, e.x, e.y); }
+        return 1;
+    }
+    return 0;
+}
+
+// --- The folder, for Left and Right ---
+
+fn _ext_is(n as *u8, len as i64, ext as *u8) as i32 {
+    let is i64 as k = _slen(ext);
+    if (len <= k + 1 || n[len - k - 1] != cast(u8, 46)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < k) {
+        let is i64 as c with mut = cast(i64, n[len - k + i]);
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != cast(i64, ext[i])) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn is_image_name(n as *u8, len as i64) as i32 {
+    if (_ext_is(n, len, "png") == 1 || _ext_is(n, len, "jpg") == 1 || _ext_is(n, len, "jpeg") == 1) { return 1; }
+    if (_ext_is(n, len, "gif") == 1 || _ext_is(n, len, "webp") == 1 || _ext_is(n, len, "bmp") == 1) { return 1; }
+    if (_ext_is(n, len, "tif") == 1 || _ext_is(n, len, "tiff") == 1 || _ext_is(n, len, "ico") == 1) { return 1; }
+    if (_ext_is(n, len, "qoi") == 1 || _ext_is(n, len, "csif") == 1 || _ext_is(n, len, "ppm") == 1) { return 1; }
+    if (_ext_is(n, len, "pgm") == 1 || _ext_is(n, len, "pbm") == 1 || _ext_is(n, len, "pnm") == 1) { return 1; }
+    return 0;
+}
+
+fn _name(i as i64) as *u8 { return cast(*u8, cast(i64, fo.pool) + fo.at[i]); }
+
+fn _fold(c as i64) as i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+// Name i before name j: case aside, then by their bytes.
+fn _before(i as i64, j as i64) as i32 {
+    let is *u8 as a = _name(i);
+    let is *u8 as b = _name(j);
+    let is i64 as k with mut = 0;
+    while (k < fo.len[i] && k < fo.len[j]) {
+        let is i64 as p = _fold(cast(i64, a[k]));
+        let is i64 as q = _fold(cast(i64, b[k]));
+        if (p != q) { return cast(i32, p < q); }
+        k = k + 1;
+    }
+    if (fo.len[i] != fo.len[j]) { return cast(i32, fo.len[i] < fo.len[j]); }
+    return cast(i32, mem.memcmp(a, b, fo.len[i]) < 0);
+}
+
+fn _swap(i as i64, j as i64) as void {
+    let is i64 as a = fo.at[i];
+    let is i64 as l = fo.len[i];
+    fo.at[i] = fo.at[j];
+    fo.len[i] = fo.len[j];
+    fo.at[j] = a;
+    fo.len[j] = l;
+}
+
+// Sorted in place: a heap, so a folder of thousands costs n log n and no
+// memory.
+fn _sift(root0 as i64, n as i64) as void {
+    let is i64 as root with mut = root0;
+    while (root * 2 + 1 < n) {
+        let is i64 as c with mut = root * 2 + 1;
+        if (c + 1 < n && _before(c, c + 1) == 1) { c = c + 1; }
+        if (_before(root, c) == 0) { return; }
+        _swap(root, c);
+        root = c;
+    }
+}
+
+fn _sort() as void {
+    let is i64 as i with mut = fo.n / 2 - 1;
+    while (i >= 0) {
+        _sift(i, fo.n);
+        i = i - 1;
+    }
+    let is i64 as end with mut = fo.n - 1;
+    while (end > 0) {
+        _swap(0, end);
+        _sift(0, end);
+        end = end - 1;
+    }
+}
+
+fn _grow_names(names as i64, bytes as i64) as i32 {
+    if (names > fo.cap) {
+        let is i64 as cap with mut = 64;
+        while (cap < names) { cap = cap * 2; }
+        let is *u8 as a = mem.core.mmap_anon(cap * 16);
+        if (cast(i64, a) <= 0) { return 0; }
+        if (fo.cap > 0) {
+            mem.memcpy(a, cast(*u8, fo.at), fo.n * 8);
+            mem.memcpy(cast(*u8, cast(i64, a) + cap * 8), cast(*u8, fo.len), fo.n * 8);
+            mem.core.munmap(cast(*u8, fo.at), fo.cap * 16);
+        }
+        fo.at = cast(*i64, a);
+        fo.len = cast(*i64, cast(i64, a) + cap * 8);
+        fo.cap = cap;
+    }
+    if (bytes > fo.pcap) {
+        let is i64 as cap with mut = 4096;
+        while (cap < bytes) { cap = cap * 2; }
+        let is *u8 as p = mem.core.mmap_anon(cap);
+        if (cast(i64, p) <= 0) { return 0; }
+        if (fo.pcap > 0) {
+            mem.memcpy(p, fo.pool, fo.pn);
+            mem.core.munmap(fo.pool, fo.pcap);
+        }
+        fo.pool = p;
+        fo.pcap = cap;
+    }
+    return 1;
+}
+
+// The images of the folder vw.path is in, in order, and which one it is.
+fn folder_read() as void {
+    fo.n = 0;
+    fo.pn = 0;
+    fo.cur = 0 - 1;
+    let is i64 as b with mut = vw.pn;
+    while (b > 0 && vw.path[b - 1] != cast(u8, 47)) { b = b - 1; }
+    if (b == 0) { return; }
+    let is i64 as dn with mut = b - 1;
+    if (dn == 0) { dn = 1; }
+    mem.memcpy(cast(*u8, &fo.dir[0]), cast(*u8, &vw.path[0]), dn);
+    fo.dir[dn] = cast(u8, 0);
+    fo.dn = dn;
+    let is file.Lister as l;
+    if (file.open_dir(&l, cast(*u8, &fo.dir[0])) == 0) { return; }
+    let is [1024]u8 as nm;
+    let is file.Info as info;
+    let is i64 as nl with mut = file.next(&l, cast(*u8, &nm[0]), 1024, &info);
+    while (nl >= 0) {
+        if (info.kind == file.FILE && is_image_name(cast(*u8, &nm[0]), nl) == 1 && _grow_names(fo.n + 1, fo.pn + nl) == 1) {
+            fo.at[fo.n] = fo.pn;
+            fo.len[fo.n] = nl;
+            mem.memcpy(cast(*u8, cast(i64, fo.pool) + fo.pn), cast(*u8, &nm[0]), nl);
+            fo.pn = fo.pn + nl;
+            fo.n = fo.n + 1;
+        }
+        nl = file.next(&l, cast(*u8, &nm[0]), 1024, &info);
+    }
+    file.close_dir(&l);
+    _sort();
+    let is i64 as m = vw.pn - b;
+    let is i64 as i with mut = 0;
+    while (i < fo.n) {
+        if (fo.len[i] == m && mem.memcmp(_name(i), cast(*u8, &vw.path[b]), m) == 0) { fo.cur = i; }
+        i = i + 1;
+    }
+}
+
+// --- Showing ---
+
+fn say(s as *u8) as void {
+    ui.label.set_text(vw.t, vw.msg, s, _slen(s));
+    ui.stack.set_current(vw.t, vw.stack, vw.msg);
+}
+
+// The file at p, n bytes, shown: its folder read again only when it is
+// another folder's.
+fn show(p as *u8, n as i64, same_folder as i32) as void {
+    if (n <= 0 || n >= MAX_PATH) { return; }
+    mem.memcpy(cast(*u8, &vw.path[0]), p, n);
+    vw.path[n] = cast(u8, 0);
+    vw.pn = n;
+    let is *u8 as why = pic_load(cast(*u8, &vw.path[0]));
+    if (cast(i64, why) != 0) {
+        pic_free();
+        say(why);
+    } else {
+        ui.stack.set_current(vw.t, vw.stack, vw.view);
+    }
+    if (same_folder == 0) { folder_read(); }
+    v.drag = 0;
+    fit();
+}
+
+// The image k places on from the one shown, in the folder's order.
+fn step(k as i64) as void {
+    if (fo.n == 0) { return; }
+    let is i64 as i with mut = fo.cur + k;
+    if (fo.cur < 0) { i = 0; }
+    if (i < 0) { i = 0; }
+    if (i >= fo.n) { i = fo.n - 1; }
+    if (i == fo.cur) { return; }
+    let is [4096]u8 as p;
+    let is i64 as n with mut = fo.dn;
+    mem.memcpy(cast(*u8, &p[0]), cast(*u8, &fo.dir[0]), n);
+    if (n > 1) {
+        p[n] = cast(u8, 47);
+        n = n + 1;
+    }
+    if (n + fo.len[i] >= MAX_PATH) { return; }
+    mem.memcpy(cast(*u8, &p[n]), _name(i), fo.len[i]);
+    n = n + fo.len[i];
+    fo.cur = i;
+    show(cast(*u8, &p[0]), n, 1);
+}
+
+fn _k_in(user as *u8) as void { zoom_in(); }
+fn _k_out(user as *u8) as void { zoom_out(); }
+fn _k_fit(user as *u8) as void { fit(); }
+fn _k_actual(user as *u8) as void { actual(); }
+fn _k_prev(user as *u8) as void { step(0 - 1); }
+fn _k_next(user as *u8) as void { step(1); }
+fn _k_first(user as *u8) as void { step(0 - fo.n); }
+fn _k_last(user as *u8) as void { step(fo.n); }
+fn _k_close(user as *u8) as void { ui.app.window_close(vw.a, vw.win); }
+
+// A file let go over the window: shown.
+fn _dropped(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is *ui.dnd.Payload as p = cast(*ui.dnd.Payload, arg);
+    if (p.files_n < 1) { return; }
+    let is *u8 as f = ui.dnd.file_at(p, 0);
+    if (cast(i64, f) == 0) { return; }
+    show(f, _slen(f), 0);
+}
+
+fn _key(k as i32, mods as i32, cb as ui.router.ShortcutFn) as void {
+    ui.router.add_shortcut(vw.r, k, mods, cb, cast(*u8, 0));
+}
+
+fn build() as void {
+    view_kind = ui.widget.kind("imgview", 8);
+    view_kind.measure = fn_ptr(_view_measure);
+    view_kind.paint = fn_ptr(_view_paint);
+    view_kind.event = fn_ptr(_view_event);
+    view_kind.shape = fn_ptr(_view_shape);
+    view_kind.role = ui.access.ROLE_IMAGE;
+    let is *ui.tree.Tree as t = vw.t;
+    vw.stack = ui.stack.create(t, ui.tree.root(t));
+    vw.view = ui.tree.create(t, &view_kind, vw.stack);
+    ui.layout.set_stretch(t, vw.view, 1.0, 1.0);
+    vw.msg = ui.label.create(t, vw.stack, "", 0);
+    ui.layout.set_align(t, vw.msg, ui.layout.CENTER, ui.layout.CENTER);
+    ui.router.add_drop_target(vw.r, vw.view, ui.dnd.FILES);
+    ui.router.add_drop_target(vw.r, vw.msg, ui.dnd.FILES);
+    ui.on(t, vw.view, ui.signal.DROPPED, fn_ptr(_dropped));
+    ui.on(t, vw.msg, ui.signal.DROPPED, fn_ptr(_dropped));
+    _key(keys.EQUAL, 0, fn_ptr(_k_in));
+    _key(keys.EQUAL, keys.MOD_SHIFT, fn_ptr(_k_in));
+    _key(cast(i32, 43), 0, fn_ptr(_k_in));
+    _key(cast(i32, 43), keys.MOD_SHIFT, fn_ptr(_k_in));
+    _key(keys.MINUS, 0, fn_ptr(_k_out));
+    _key(keys.NUM_0, 0, fn_ptr(_k_fit));
+    _key(keys.NUM_1, 0, fn_ptr(_k_actual));
+    _key(keys.LEFT, 0, fn_ptr(_k_prev));
+    _key(keys.PAGE_UP, 0, fn_ptr(_k_prev));
+    _key(keys.BACKSPACE, 0, fn_ptr(_k_prev));
+    _key(keys.RIGHT, 0, fn_ptr(_k_next));
+    _key(keys.PAGE_DOWN, 0, fn_ptr(_k_next));
+    _key(cast(i32, 32), 0, fn_ptr(_k_next));
+    _key(keys.HOME, 0, fn_ptr(_k_first));
+    _key(keys.END, 0, fn_ptr(_k_last));
+    _key(keys.W, keys.MOD_CONTROL, fn_ptr(_k_close));
+    _key(keys.Q, keys.MOD_CONTROL, fn_ptr(_k_close));
+}
+
+// A path made whole: under / as it is, else under the folder the program was
+// started in.
+fn _whole(s as *u8, out as *u8) as i64 {
+    let is i64 as n = file.whole(s, out);
+    if (n > 0) { return n; }
+    let is i64 as k with mut = _slen(s);
+    if (k >= MAX_PATH) { k = MAX_PATH - 1; }
+    mem.memcpy(out, s, k);
+    return k;
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        cos.write(2, "imgview: no fonts on this system\n", 33);
+        return 1;
+    }
+    vw.a = ui.program.app(&prog);
+    vw.hs = ui.program.host(&prog);
+    let is [4096]u8 as start;
+    let is i64 as sn with mut = 0;
+    if (env.argc() > 1) { sn = _whole(env.argv(1), cast(*u8, &start[0])); }
+    // Decoded before the window opens, so it opens at the image's size.
+    let is *u8 as why with mut = cast(*u8, 0);
+    if (sn > 0) {
+        mem.memcpy(cast(*u8, &vw.path[0]), cast(*u8, &start[0]), sn);
+        vw.path[sn] = cast(u8, 0);
+        vw.pn = sn;
+        why = pic_load(cast(*u8, &vw.path[0]));
+    }
+    let is f64 as ww with mut = 640.0;
+    let is f64 as wh with mut = 420.0;
+    if (pic.w > 0) {
+        ww = cast(f64, pic.w);
+        wh = cast(f64, pic.h);
+        let is f64 as k with mut = 1.0;
+        if (ww > 960.0) { k = 960.0 / ww; }
+        if (wh * k > 540.0) { k = 540.0 / wh; }
+        ww = ww * k;
+        wh = wh * k;
+        if (ww < 360.0) { ww = 360.0; }
+        if (wh < 240.0) { wh = 240.0; }
+    }
+    vw.win = ui.app.window_open(vw.a, ww, wh);
+    vw.t = ui.app.tree(vw.a, vw.win);
+    vw.r = ui.app.router(vw.a, vw.win);
+    build();
+    v.fit = 1;
+    v.zoom = 1.0;
+    if (sn == 0) {
+        say("Drop an image here, or open one from Files.");
+    } else if (cast(i64, why) != 0) {
+        say(why);
+    }
+    if (sn > 0) { folder_read(); }
+    retitle();
+    ui.router.focus(vw.t, vw.r, vw.view, 0);
+    ui.program.run(&prog);
+    // The textures are the device's: let go before it closes.
+    pic_free();
+    ui.program.close(&prog);
+    return 0;
+}

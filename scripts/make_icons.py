@@ -109,6 +109,13 @@ def pictogram(c, kind):
         c.box(7, 10, 42, 23, GOLD)
         c.box(7, 4, 19, 8, GOLD)
         c.rect(12, 17, 30, 2, INK)
+    elif kind == 'image':
+        c.box(7, 3, 42, 30)
+        c.circle(38, 11, 4, GOLD, True)
+        c.line(9, 30, 21, 15, GREEN)
+        c.line(21, 15, 30, 25, GREEN)
+        c.line(30, 25, 35, 20, GREEN)
+        c.line(35, 20, 46, 30, GREEN)
     elif kind == 'text':
         for y, width in ((7, 36), (15, 28), (23, 36), (31, 20)):
             c.rect(10, y, width, 2)
