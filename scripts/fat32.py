@@ -184,9 +184,21 @@ def build_short_name(name, existing_shorts=()):
         else:
             base, ext = s, ""
         base = base.replace(".", "")[:6]
+        # The kernel's tail (kernel/fs/fat32_ent.cst): BASE6~1 .. BASE6~4,
+        # then two characters of the base, four hex digits of an FNV-1a of
+        # the whole long name and ~1, the hash moving on by one while even
+        # that is taken. ~10 and up does not fit in eight bytes: cut to eight,
+        # "BASE6~10" was "BASE6~1" again, taken, and the loop never ended.
+        h = 2166136261
+        for byte in name.encode("utf-8"):
+            h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+        h = (h ^ (h >> 16)) & 0xFFFF
         n = 1
         while True:
-            trial = "{}~{}".format(base, n)
+            if n <= 4:
+                trial = "{}~{}".format(base, n)
+            else:
+                trial = "{}{:04X}~1".format(base[:2], (h + n - 5) & 0xFFFF)
             if (trial.ljust(8)[:8] + ext.ljust(3)[:3]).encode("ascii") not in existing_shorts:
                 break
             n += 1
