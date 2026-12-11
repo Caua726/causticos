@@ -219,7 +219,9 @@ shell↔terminal, and all future IPC fall out of it.
   hardware key** covering the class (`E_PERM` without one): `/init` receives one
   covering every class (`KEY_HW`), every other key is narrowed from one a process
   holds (`SYS_HW_NARROW`) and handed on at spawn. The terminal's `hw CLASSES cmd`
-  is how a person grants one command a device. Counting and describing devices
+  is how a person grants one command a device. The same key has one class that is
+  not a device: `HW_PROC` (`hw proc htop`) lets `SYS_PROC_KILL` end what the caller
+  did not start, except `/init` and what `/init` started. Counting and describing devices
   (`DEV_COUNT`, `QUERY_DEVS`, `DEV_INFO`) needs no key.
 - **Exclusive ownership, but preemptible.** One holder per physical device at a time
   (you cannot have two owners of the scanout, nor two readers of the raw key stream).

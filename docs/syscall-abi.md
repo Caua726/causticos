@@ -246,7 +246,7 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
 
-ABI_MAJOR = 0   ABI_MINOR = 11  KERN_INFO_SIZE = 48
+ABI_MAJOR = 0   ABI_MINOR = 12  KERN_INFO_SIZE = 48
 ```
 
 ---
