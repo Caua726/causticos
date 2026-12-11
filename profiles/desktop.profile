@@ -24,3 +24,14 @@ bin  wmprobe
 # saved layout. The directory has to exist for either to work.
 file userspace/wm/wm.default.cst  /etc/wm.cst
 dir  /var/wm
+
+# Fonts for the programs that lay out text themselves — caustic-media's
+# toolkit finds them in /fonts. Noto Sans and Noto Sans Mono, SIL Open Font
+# License 1.1 (OFL.txt beside them).
+dir  /fonts
+file assets/fonts/NotoSans-Regular.ttf     /fonts/NotoSans-Regular.ttf
+file assets/fonts/NotoSans-Bold.ttf        /fonts/NotoSans-Bold.ttf
+file assets/fonts/NotoSans-Italic.ttf      /fonts/NotoSans-Italic.ttf
+file assets/fonts/NotoSans-BoldItalic.ttf  /fonts/NotoSans-BoldItalic.ttf
+file assets/fonts/NotoSansMono-Regular.ttf /fonts/NotoSansMono-Regular.ttf
+file assets/fonts/OFL.txt                  /fonts/OFL.txt
