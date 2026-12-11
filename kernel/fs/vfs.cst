@@ -119,11 +119,22 @@ struct VfsDirEntry {
 // Thin per-entry result the FS layer writes into. Kept separate from
 // VfsDirEntry so the filesystem adapter doesn't need to know about the
 // VFS's own 256-byte name buffer — we pass the buffer as a *u8 + cap.
+//
+// pos_* is the filesystem's place in the directory, in and out. The VFS hands
+// back what the last call left there; a filesystem that finds pos_idx equal to
+// the index asked for may start reading at that place instead of at the
+// directory's first entry, and leaves the place after the entry it returns.
+// Without it, listing n entries reads the directory n times. A filesystem
+// with no use for it leaves the words alone. pos_idx -1 = no place yet.
 struct ReaddirOut {
     name_len as i64;
     attr as i64;
     first_cluster as i64;
     size as i64;
+    mtime as i64;            // Unix seconds of the last write; 0 = not recorded
+    pos_idx as i64;
+    pos_a as i64;
+    pos_b as i64;
 }
 
 // Filesystem vtable. Every op takes `priv` (the FS-private state) as
@@ -238,6 +249,10 @@ struct VfsFile {
     // once its waiting bytes land; disk_size is what the filesystem holds now.
     wb_err as i64;           // a deferred write that failed, not yet reported
     disk_size as i64;
+    // Where the filesystem stopped in this directory (ReaddirOut.pos_*).
+    readdir_pos_idx as i64;
+    readdir_pos_a as i64;
+    readdir_pos_b as i64;
 }
 
 // ============================================================
@@ -418,6 +433,9 @@ fn pool_alloc() as *VfsFile {
             file_pool[i].attr = 0;
             file_pool[i].is_dir = 0;
             file_pool[i].readdir_idx = 0;
+            file_pool[i].readdir_pos_idx = 0 - 1;
+            file_pool[i].readdir_pos_a = 0;
+            file_pool[i].readdir_pos_b = 0;
             file_pool[i].hint0 = 0;
             file_pool[i].hint1 = 0;
             file_pool[i].hint2 = 0;
@@ -885,16 +903,33 @@ fn readdir_inner(f as *VfsFile, out as *VfsDirEntry) as i32 {
     if (cast(i64, f) == 0 || f.in_use == 0) { return VFS_EBADF; }
     if (f.is_dir == 0) { return VFS_ENOTDIR; }
     let is ReaddirOut as ro;
-    let is i32 as rc = call(f.mount.ops.readdir,
-                            f.mount.priv, f.first_cluster, f.readdir_idx,
-                            cast(*u8, &out.name[0]), cast(i64, 256), &ro);
+    let is i32 as rc = readdir_next(f, cast(*u8, &out.name[0]), 256, &ro);
     if (rc != 0) { return rc; }
     out.name_len = ro.name_len;
     out.first_cluster = ro.first_cluster;
     out.size = ro.size;
     out.attr = ro.attr;
     if ((ro.attr & ATTR_DIR) != 0) { out.is_dir = 1; } else { out.is_dir = 0; }
+    return VFS_OK;
+}
+
+// readdir_next — the directory's next entry into ro (its name into name_buf,
+// cap bytes), starting where the last one ended. Under fs_lock.
+fn readdir_next(f as *VfsFile, name_buf as *u8, cap as i64, ro as *ReaddirOut) as i32 {
+    if (cast(i64, f) == 0 || f.in_use == 0) { return VFS_EBADF; }
+    if (f.is_dir == 0) { return VFS_ENOTDIR; }
+    ro.mtime = 0;
+    ro.pos_idx = f.readdir_pos_idx;
+    ro.pos_a = f.readdir_pos_a;
+    ro.pos_b = f.readdir_pos_b;
+    let is i32 as rc = call(f.mount.ops.readdir,
+                            f.mount.priv, f.first_cluster, f.readdir_idx,
+                            name_buf, cap, ro);
+    if (rc != 0) { return rc; }
     f.readdir_idx = f.readdir_idx + 1;
+    f.readdir_pos_idx = ro.pos_idx;
+    f.readdir_pos_a = ro.pos_a;
+    f.readdir_pos_b = ro.pos_b;
     return VFS_OK;
 }
 
@@ -1056,6 +1091,100 @@ fn rename(src as *u8, src_len as i64, dst as *u8, dst_len as i64) as i32 {
     }
     return r;
 }
+// file_copy — up to len bytes from src (at its offset) to dst (at its
+// offset), both moving on by what was copied, through buf (cap bytes) a piece
+// at a time. The lock is let go between pieces, so a long copy does not hold
+// every other file user, and a process being ended stops between them. The
+// bytes copied: fewer than len at src's end or on a short write, 0 at src's
+// end, or a negative VFS errno when nothing could be copied.
+fn file_copy(src as *VfsFile, dst as *VfsFile, len as i64, buf as *u8, cap as i64) as i64 {
+    if (src == dst) { return cast(i64, VFS_EINVAL); }
+    let is i64 as total with mut = 0;
+    while (total < len) {
+        if (total > 0 && sched.kill_requested() != 0) { return total; }
+        let is i64 as want with mut = len - total;
+        if (want > cap) { want = cap; }
+        mutex.acquire(&fs_lock);
+        if (frozen != 0) {
+            mutex.release(&fs_lock);
+            if (total > 0) { return total; }
+            return cast(i64, VFS_EIO);
+        }
+        let is i64 as got = read_inner(src, buf, want);
+        if (got <= 0) {
+            mutex.release(&fs_lock);
+            if (total > 0 || got == 0) { return total; }
+            return got;
+        }
+        let is i64 as put = write_inner(dst, buf, got);
+        if (put < got) {
+            // What was read and not written is src's still: step back over it.
+            let is i64 as kept with mut = put;
+            if (kept < 0) { kept = 0; }
+            src.offset = src.offset - (got - kept);
+            mutex.release(&fs_lock);
+            total = total + kept;
+            if (total > 0) { return total; }
+            return put;
+        }
+        mutex.release(&fs_lock);
+        total = total + got;
+        if (got < want) { return total; }
+    }
+    return total;
+}
+
+// dir_list — as many of the directory's next entries as fit in out[0..cap),
+// one abi.DIR_LIST record each (see SYS_DIR_LIST), under one hold of the lock.
+// The bytes written, 0 at the end, or a negative VFS errno when not even the
+// first entry could be read. cap must be at least abi.DIR_LIST_MIN.
+fn dir_list(f as *VfsFile, out as *u8, cap as i64) as i64 {
+    if (cap < abi.DIR_LIST_MIN) { return cast(i64, VFS_EINVAL); }
+    mutex.acquire(&fs_lock);
+    wb_flush();
+    let is i64 as used with mut = 0;
+    let is [256]u8 as name;
+    let is ReaddirOut as ro;
+    while (1 == 1) {
+        let is i64 as idx = f.readdir_idx;
+        let is i64 as pi = f.readdir_pos_idx;
+        let is i64 as pa = f.readdir_pos_a;
+        let is i64 as pb = f.readdir_pos_b;
+        let is i32 as rc = readdir_next(f, cast(*u8, &name[0]), 256, &ro);
+        if (rc != 0) {
+            mutex.release(&fs_lock);
+            if (used > 0 || rc == VFS_ENOENT) { return used; }
+            return cast(i64, rc);
+        }
+        let is i64 as nl = ro.name_len;
+        let is i64 as rec = (abi.DIR_LIST_HDR + nl + 1 + 7) / 8 * 8;
+        if (used + rec > cap) {
+            // Not this call's: the next one starts with it.
+            f.readdir_idx = idx;
+            f.readdir_pos_idx = pi;
+            f.readdir_pos_a = pa;
+            f.readdir_pos_b = pb;
+            mutex.release(&fs_lock);
+            return used;
+        }
+        let is *i64 as w = cast(*i64, cast(i64, out) + used);
+        w[0] = rec;
+        w[1] = ro.size;
+        w[2] = ro.mtime;
+        w[3] = ro.attr;
+        if ((ro.attr & ATTR_DIR) != 0) { w[4] = 1; } else { w[4] = 0; }
+        w[5] = nl;
+        w[6] = ro.first_cluster;
+        let is *u8 as nb = cast(*u8, cast(i64, out) + used + abi.DIR_LIST_HDR);
+        let is i64 as k with mut = 0;
+        while (k < nl) { nb[k] = name[k]; k = k + 1; }
+        while (k < rec - abi.DIR_LIST_HDR) { nb[k] = cast(u8, 0); k = k + 1; }
+        used = used + rec;
+    }
+    mutex.release(&fs_lock);
+    return used;
+}
+
 fn readdir(f as *VfsFile, out as *VfsDirEntry) as i32 {
     mutex.acquire(&fs_lock);
     wb_flush();
