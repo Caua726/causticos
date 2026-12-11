@@ -260,10 +260,13 @@ line should.
 
 `base` includes `icons assets/apps.tsv`, so shell, desktop, dev and verify
 images all carry the icons. Each TSV row contains the executable basename,
-pictogram family, readable badge and description. `scripts/make_icons.py`
-renders the original 56×56 pixel artwork using only Python's standard library
-and the existing CSIF encoder; no downloaded icon pack or generated binary
-needs to be checked in.
+icon family, short badge and description. The icons are vector drawings, one
+per family, in `assets/icons/*.svg`: a rounded tile in the family's colours
+with its pictogram in white. `scripts/make_icons.py` draws each at 56×56 with
+`scripts/svgicon.py` — a rasteriser of the part of SVG they use, antialiased
+4×4, in Python's standard library alone — and encodes it with the CSIF encoder.
+Drawn families are cached in `build/icon-cache` by the drawing's and the
+rasteriser's hash. No icon pack is downloaded and no binary is checked in.
 
 The base profile also installs the same catalogue at `/etc/apps.tsv`. The
 launcher (`userspace/apps/launcher`, on caustic-media's toolkit) shows on its
