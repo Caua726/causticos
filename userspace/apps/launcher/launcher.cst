@@ -1,0 +1,724 @@
+// launcher — every program on the system, a click away, on caustic-media's
+// toolkit.
+//
+// The first page holds the programs that open a window of their own; the
+// ones that run in a terminal are in the Terminal folder, the first tile, its
+// four first icons on it. Which is which the program says itself: the CSE
+// header's window bit (`caustic --window`), so there is no list to keep. A
+// service or a fixture (the header's other bits) is not shown at all.
+//
+// Typing searches every program, in or out of the folder, by name and by what
+// /etc/apps.tsv says it does. The arrows move the selection, Enter opens it,
+// Backspace on an empty search leaves the folder, Escape clears the search,
+// leaves the folder, or closes. A click opens; powering off or restarting
+// asks for a second click first.
+//
+// Icons are /icons/<name>.csif, decoded the first time their tile is drawn —
+// a tile scrolled out of sight never costs its pixels. Colours are the
+// system's (lib/look), followed as they change.
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/os/causticos.cst" as cos;
+use "std/causticos/img/csif.cst" as csif;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/gpu/gpu.cst" as gpu;
+use "caustic-media/render/draw2d.cst" as draw2d;
+use "caustic-media/render/shapes2d.cst" as shapes;
+use "caustic-media/input/keys.cst" as keys;
+use "caustic-media/window/device.cst" as device;
+use "caustic-media/sys/file.cst" as file;
+use "../../lib/cseimg/cseimg.cst" as cseimg;
+use "../../lib/wmproto/wmproto.cst" as wmp;
+use "../look/look.cst" as look;
+
+let is f64 as TILE with imut = 104.0;
+let is f64 as ICO  with imut = 56.0;
+let is f64 as PAD  with imut = 12.0;
+let is i64 as MAX  with imut = 256;
+let is i64 as NAMECAP with imut = 64;
+let is i64 as CONFIRM_MS with imut = 4000;
+
+struct App {
+    n     as i64;    // name bytes, without .cse
+    gui   as i64;    // opens a window of its own
+    desc  as i64;    // its description in the catalogue, an offset; -1 for none
+    dn    as i64;
+    tile  as i64;
+    tex   as i64;    // its icon, once drawn; 0 before or without one
+    ico   as i64;    // 0 not looked for yet, 1 there, -1 none
+}
+
+struct Tile {
+    app as i64;      // apps[] index; -1 for the Terminal folder
+}
+
+struct L {
+    a      as *ui.app.App;
+    hs     as *ui.host.Host;
+    win    as i64;
+    t      as *ui.tree.Tree;
+    r      as *ui.router.Router;
+    grid   as i64;
+    scroll as i64;
+    search as i64;
+    bar    as i64;   // the title bar
+    back   as i64;
+    about  as i64;
+    folder as i64;   // the folder's tile
+    page   as i64;   // 0 the first page, 1 the folder
+    sel    as i64;   // the selection, an index in vis; -1 for none
+    cols   as i64;   // tiles a row, as last laid out
+    confirm as i64;  // apps[] index waiting for its second click; -1
+    confirm_at as i64;
+    cat    as *u8;   // /etc/apps.tsv
+    catn   as i64;
+}
+
+let is ui.program.Program as prog with mut;
+let is L as la with mut;
+let is [256]App as apps with mut;
+let is [16384]u8 as names with mut;   // MAX * NAMECAP
+let is i64 as napps with mut = 0;
+let is [257]i64 as vis with mut;      // the tiles shown, in order
+let is i64 as nvis with mut = 0;
+let is [4]i64 as peek with mut;       // the folder's first four, apps[] indices
+let is i64 as npeek with mut = 0;
+let is ui.tree.Kind as grid_kind with mut;
+let is ui.tree.Kind as tile_kind with mut;
+
+fn _name(i as i64) as *u8 { return cast(*u8, &names[i * NAMECAP]); }
+fn dev() as *gpu.device.Device { return &prog.dv; }
+fn _slen(s as *u8) as i64 { let is i64 as n with mut = 0; while (s[n] != cast(u8, 0)) { n = n + 1; } return n; }
+
+// --- Finding the programs ---
+
+fn _lower(c as i64) as i64 { if (c >= 65 && c <= 90) { return c + 32; } return c; }
+
+fn _less(a as i64, b as i64) as i32 {
+    let is *u8 as x = _name(a);
+    let is *u8 as y = _name(b);
+    let is i64 as k with mut = 0;
+    while (k < apps[a].n && k < apps[b].n) {
+        let is i64 as cx = _lower(cast(i64, x[k]));
+        let is i64 as cy = _lower(cast(i64, y[k]));
+        if (cx != cy) { return cast(i32, cx < cy); }
+        k = k + 1;
+    }
+    return cast(i32, apps[a].n < apps[b].n);
+}
+
+fn _swap(a as i64, b as i64) as void {
+    let is App as tmp = apps[a];
+    apps[a] = apps[b];
+    apps[b] = tmp;
+    let is [64]u8 as nb;
+    mem.memcpy(cast(*u8, &nb[0]), _name(a), NAMECAP);
+    mem.memcpy(_name(a), _name(b), NAMECAP);
+    mem.memcpy(_name(b), cast(*u8, &nb[0]), NAMECAP);
+}
+
+// Insertion sort by name: a few hundred entries, once.
+fn _sort() as void {
+    let is i64 as i with mut = 1;
+    while (i < napps) {
+        let is i64 as j with mut = i;
+        while (j > 0 && _less(j, j - 1) == 1) {
+            _swap(j, j - 1);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn _ends_cse(nm as *u8, n as i64) as i32 {
+    return cast(i32, n > 4 && nm[n - 4] == cast(u8, 46) && nm[n - 3] == cast(u8, 99)
+                     && nm[n - 2] == cast(u8, 115) && nm[n - 1] == cast(u8, 101));
+}
+
+fn scan() as void {
+    let is file.Lister as l;
+    if (file.open_dir(&l, "/") == 0) { return; }
+    let is [256]u8 as nm;
+    let is [260]u8 as path;
+    let is file.Info as info;
+    let is i64 as nl with mut = file.next(&l, cast(*u8, &nm[0]), 255, &info);
+    while (nl >= 0) {
+        if (info.kind == file.FILE && _ends_cse(cast(*u8, &nm[0]), nl) == 1 && nl - 4 < NAMECAP && napps < MAX) {
+            path[0] = cast(u8, 47);
+            mem.memcpy(cast(*u8, &path[1]), cast(*u8, &nm[0]), nl);
+            path[nl + 1] = cast(u8, 0);
+            let is i64 as f = cseimg.image_flags(cast(*u8, &path[0]));
+            let is i64 as hide with mut = cast(i64, f >= 0 && ((f & cseimg.CSE_F_SERVICE) != 0 || (f & cseimg.CSE_F_FIXTURE) != 0));
+            // init.cse is the compositor under another name; this is itself.
+            let is i64 as base = nl - 4;
+            if (base == 4 && mem.memcmp(cast(*u8, &nm[0]), "init", 4) == 0) { hide = 1; }
+            if (base == 8 && mem.memcmp(cast(*u8, &nm[0]), "launcher", 8) == 0) { hide = 1; }
+            if (hide == 0) {
+                let is *App as ap = &apps[napps];
+                ap.n = base;
+                ap.gui = cast(i64, f >= 0 && (f & cseimg.CSE_F_WINDOW) != 0);
+                ap.desc = 0 - 1;
+                ap.dn = 0;
+                ap.tile = 0;
+                ap.tex = 0;
+                ap.ico = 0;
+                mem.memcpy(_name(napps), cast(*u8, &nm[0]), base);
+                napps = napps + 1;
+            }
+        }
+        nl = file.next(&l, cast(*u8, &nm[0]), 255, &info);
+    }
+    file.close_dir(&l);
+    _sort();
+}
+
+// What /etc/apps.tsv says each one does: name, symbol, badge, description.
+fn read_catalog() as void {
+    let is [5]i64 as st;
+    if (cos.statx("/etc/apps.tsv", cast(*u8, &st[0])) < 0 || st[0] <= 0) { return; }
+    let is i64 as size = st[0];
+    let is i64 as fd = cos.open_read("/etc/apps.tsv");
+    if (fd < 0) { return; }
+    let is *u8 as buf = mem.core.mmap_anon(size);
+    if (cast(i64, buf) <= 0) { cos.close(fd); return; }
+    let is i64 as got with mut = 0;
+    let is i64 as r with mut = 1;
+    while (r > 0 && got < size) {
+        r = cos.read(fd, cast(*u8, cast(i64, buf) + got), size - got);
+        if (r > 0) { got = got + r; }
+    }
+    cos.close(fd);
+    la.cat = buf;
+    la.catn = got;
+    let is i64 as s with mut = 0;
+    while (s < got) {
+        let is i64 as e with mut = s;
+        while (e < got && buf[e] != cast(u8, 10)) { e = e + 1; }
+        if (buf[s] != cast(u8, 35)) {
+            // The name, then past two more tabs to the description.
+            let is i64 as t1 with mut = s;
+            while (t1 < e && buf[t1] != cast(u8, 9)) { t1 = t1 + 1; }
+            let is i64 as d with mut = t1;
+            let is i64 as tabs with mut = 0;
+            while (d < e && tabs < 3) {
+                if (buf[d] == cast(u8, 9)) { tabs = tabs + 1; }
+                d = d + 1;
+            }
+            if (tabs == 3) {
+                let is i64 as i with mut = 0;
+                while (i < napps) {
+                    if (apps[i].n == t1 - s && mem.memcmp(_name(i), cast(*u8, cast(i64, buf) + s), t1 - s) == 0) {
+                        apps[i].desc = d;
+                        apps[i].dn = e - d;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        s = e + 1;
+    }
+}
+
+// --- Icons ---
+
+fn _texture(px as *u8, w as i64, h as i64) as i64 {
+    let is gpu.texture.Desc as td = gpu.texture.desc(w, h, gpu.texture.RGBA8, gpu.texture.SAMPLED);
+    let is i64 as tex = gpu.texture.create(dev(), &td);
+    if (tex == 0) { return 0; }
+    if (gpu.texture.upload_region(dev(), tex, 0, 0, w, h, px, w * 4) == 0) {
+        gpu.texture.destroy(dev(), tex);
+        return 0;
+    }
+    return tex;
+}
+
+// App i's icon, decoded now if it never was. 0 for none.
+fn icon(i as i64) as i64 {
+    let is *App as ap = &apps[i];
+    if (ap.ico != 0) { return ap.tex; }
+    ap.ico = 0 - 1;
+    let is [80]u8 as path;
+    mem.memcpy(cast(*u8, &path[0]), "/icons/", 7);
+    mem.memcpy(cast(*u8, &path[7]), _name(i), ap.n);
+    mem.memcpy(cast(*u8, &path[7 + ap.n]), ".csif", 5);
+    path[12 + ap.n] = cast(u8, 0);
+    let is csif.Image as im = csif.load(cast(*u8, &path[0]));
+    if (im.ok == 0) { return 0; }
+    let is i64 as w = im.width;
+    let is i64 as h = im.height;
+    if (w <= 0 || h <= 0 || w > 256 || h > 256 || (im.nchan != 3 && im.nchan != 4)) {
+        csif.free(&im);
+        return 0;
+    }
+    let is *u8 as rgba = mem.core.mmap_anon(w * h * 4);
+    if (cast(i64, rgba) <= 0) { csif.free(&im); return 0; }
+    let is i64 as k with mut = 0;
+    let is i64 as nc = im.nchan;
+    while (k < w * h) {
+        rgba[k * 4] = im.pixels[k * nc];
+        rgba[k * 4 + 1] = im.pixels[k * nc + 1];
+        rgba[k * 4 + 2] = im.pixels[k * nc + 2];
+        if (nc == 4) { rgba[k * 4 + 3] = im.pixels[k * nc + 3]; } else { rgba[k * 4 + 3] = cast(u8, 255); }
+        k = k + 1;
+    }
+    csif.free(&im);
+    ap.tex = _texture(rgba, w, h);
+    mem.core.munmap(rgba, w * h * 4);
+    if (ap.tex != 0) { ap.ico = 1; }
+    return ap.tex;
+}
+
+fn icons_free() as void {
+    let is i64 as i with mut = 0;
+    while (i < napps) {
+        if (apps[i].tex != 0) { gpu.texture.destroy(dev(), apps[i].tex); apps[i].tex = 0; }
+        i = i + 1;
+    }
+}
+
+// --- What is shown ---
+
+fn _query(n as *i64) as *u8 {
+    *n = ui.entry.length(la.t, la.search);
+    return ui.entry.text(la.t, la.search);
+}
+
+fn _has(h as *u8, hn as i64, q as *u8, qn as i64) as i32 {
+    if (qn == 0) { return 1; }
+    let is i64 as i with mut = 0;
+    while (i + qn <= hn) {
+        let is i64 as k with mut = 0;
+        while (k < qn && _lower(cast(i64, h[i + k])) == _lower(cast(i64, q[k]))) { k = k + 1; }
+        if (k == qn) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// 0 the name starts with q, 1 the name holds it, 2 its description does; -1.
+fn _rank(i as i64, q as *u8, qn as i64) as i64 {
+    if (qn <= apps[i].n && _has(_name(i), qn, q, qn) == 1) { return 0; }
+    if (_has(_name(i), apps[i].n, q, qn) == 1) { return 1; }
+    if (apps[i].desc >= 0 && _has(cast(*u8, cast(i64, la.cat) + apps[i].desc), apps[i].dn, q, qn) == 1) { return 2; }
+    return 0 - 1;
+}
+
+fn _show(w as i64) as void {
+    vis[nvis] = w;
+    nvis = nvis + 1;
+}
+
+// Which tiles the page, the folder or the search shows, and in what order.
+fn refresh() as void {
+    let is i64 as qn with mut = 0;
+    let is *u8 as q = _query(&qn);
+    nvis = 0;
+    let is i64 as i with mut = 0;
+    while (i < napps) {
+        ui.tree.set_visible(la.t, apps[i].tile, 0);
+        i = i + 1;
+    }
+    ui.tree.set_visible(la.t, la.folder, 0);
+    if (qn > 0) {
+        // Names that start with it first, then names holding it, then what
+        // only the description mentions: "fil" is files before aplay, whose
+        // description plays a file.
+        let is i64 as rank with mut = 0;
+        while (rank < 3) {
+            i = 0;
+            while (i < napps) {
+                if (_rank(i, q, qn) == rank) { _show(apps[i].tile); }
+                i = i + 1;
+            }
+            rank = rank + 1;
+        }
+        _title("Search", 6);
+    } else if (la.page == 0) {
+        _show(la.folder);
+        i = 0;
+        while (i < napps) {
+            if (apps[i].gui == 1) { _show(apps[i].tile); }
+            i = i + 1;
+        }
+        _title("Apps", 4);
+    } else {
+        i = 0;
+        while (i < napps) {
+            if (apps[i].gui == 0) { _show(apps[i].tile); }
+            i = i + 1;
+        }
+        _title("Terminal", 8);
+    }
+    i = 0;
+    while (i < nvis) {
+        ui.tree.set_visible(la.t, vis[i], 1);
+        i = i + 1;
+    }
+    ui.tree.set_visible(la.t, la.back, cast(i32, la.page == 1 && qn == 0));
+    la.sel = 0 - 1;
+    if (nvis > 0) { la.sel = 0; }
+    ui.scroll.set_offset(la.t, la.scroll, 0.0, 0.0);
+    ui.widget.changed(la.t, la.grid, ui.widget.CHANGED_LAYOUT);
+    ui.widget.changed(la.t, la.grid, ui.widget.CHANGED_PAINT);
+    say_selected();
+}
+
+// The page's name, in the title bar and as the window's title.
+fn _title(s as *u8, n as i64) as void {
+    ui.app.set_title(la.a, la.win, s, n);
+    ui.titlebar.set_title(la.t, la.bar, s, n);
+}
+
+fn _tile_app(w as i64) as i64 {
+    let is *Tile as d = cast(*Tile, ui.tree.data(la.t, w));
+    return d.app;
+}
+
+// The line at the bottom: what the selection is.
+fn say_selected() as void {
+    if (la.sel < 0 || la.sel >= nvis) {
+        if (nvis == 0) { ui.label.set_text(la.t, la.about, "Nothing found", 13); }
+        else { ui.label.set_text(la.t, la.about, "", 0); }
+        return;
+    }
+    let is i64 as i = _tile_app(vis[la.sel]);
+    if (i < 0) {
+        let is [96]u8 as b;
+        let is i64 as n with mut = 0;
+        let is *u8 as s = "Programs that run in a terminal: ";
+        n = _slen(s);
+        mem.memcpy(cast(*u8, &b[0]), s, n);
+        let is i64 as c with mut = 0;
+        let is i64 as k with mut = 0;
+        while (k < napps) { if (apps[k].gui == 0) { c = c + 1; } k = k + 1; }
+        n = n + _put_num(cast(*u8, &b[n]), c);
+        ui.label.set_text(la.t, la.about, cast(*u8, &b[0]), n);
+        return;
+    }
+    if (la.confirm == i) {
+        ui.label.set_text(la.t, la.about, "Click again to confirm", 22);
+        return;
+    }
+    if (apps[i].desc >= 0) {
+        ui.label.set_text(la.t, la.about, cast(*u8, cast(i64, la.cat) + apps[i].desc), apps[i].dn);
+    } else {
+        ui.label.set_text(la.t, la.about, _name(i), apps[i].n);
+    }
+}
+
+fn _put_num(o as *u8, v as i64) as i64 {
+    let is [20]u8 as d;
+    let is i64 as n with mut = 0;
+    let is i64 as x with mut = v;
+    if (x == 0) { o[0] = cast(u8, 48); return 1; }
+    while (x > 0) { d[n] = cast(u8, 48 + x % 10); x = x / 10; n = n + 1; }
+    let is i64 as k with mut = 0;
+    while (k < n) { o[k] = d[n - 1 - k]; k = k + 1; }
+    return n;
+}
+
+fn select(k as i64) as void {
+    if (nvis == 0) { return; }
+    let is i64 as v with mut = k;
+    if (v < 0) { v = 0; }
+    if (v >= nvis) { v = nvis - 1; }
+    if (la.sel >= 0 && la.sel < nvis) { ui.widget.changed(la.t, vis[la.sel], ui.widget.CHANGED_PAINT); }
+    la.sel = v;
+    ui.widget.changed(la.t, vis[v], ui.widget.CHANGED_PAINT);
+    ui.scroll.scroll_to(la.t, la.scroll, vis[v], ui.scroll.NEAREST, ui.scroll.NEAREST);
+    say_selected();
+}
+
+// --- Opening ---
+
+fn _named(i as i64, s as *u8) as i32 {
+    let is i64 as n = _slen(s);
+    return cast(i32, apps[i].n == n && mem.memcmp(_name(i), s, n) == 0);
+}
+
+fn open_folder(on as i64) as void {
+    la.page = on;
+    ui.entry.set_text(la.t, la.search, "", 0);
+    refresh();
+}
+
+fn start(i as i64) as i32 {
+    let is *device.Window as nw = ui.host.native(la.hs, la.win);
+    if (cast(i64, nw) == 0) { return 0; }
+    let is i64 as ch = device.connection_fd(nw);
+    if (ch < 0) { return 0; }
+    let is [72]u8 as nm;
+    mem.memcpy(cast(*u8, &nm[0]), _name(i), apps[i].n);
+    mem.memcpy(cast(*u8, &nm[apps[i].n]), ".cse", 4);
+    return cast(i32, wmp.spawn_named_arg(ch, cast(*u8, &nm[0]), apps[i].n + 4, cast(*u8, 0), 0) >= 0);
+}
+
+fn _now_ms() as i64 { return cos.time_ns() / 1000000; }
+
+// What opening tile w does: the folder opens; a program starts and the
+// launcher goes; powering off or restarting waits for a second time.
+fn activate(w as i64) as void {
+    let is i64 as i = _tile_app(w);
+    if (i < 0) { open_folder(1); return; }
+    if (_named(i, "poweroff") == 1 || _named(i, "reboot") == 1) {
+        let is i64 as now = _now_ms();
+        if (la.confirm != i || now - la.confirm_at > CONFIRM_MS) {
+            la.confirm = i;
+            la.confirm_at = now;
+            say_selected();
+            ui.widget.changed(la.t, w, ui.widget.CHANGED_PAINT);
+            return;
+        }
+    }
+    la.confirm = 0 - 1;
+    if (start(i) == 1) {
+        ui.app.window_close(la.a, la.win);
+        return;
+    }
+    ui.label.set_text(la.t, la.about, "It could not be started", 23);
+}
+
+// --- The grid, a widget of its own ---
+
+fn _cols(w as f64) as i64 {
+    let is i64 as c with mut = cast(i64, (w - PAD * 2.0) / TILE);
+    if (c < 1) { c = 1; }
+    return c;
+}
+
+fn _grid_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    let is f64 as width with mut = c.w;
+    if (width >= ui.layout.UNBOUNDED) { width = TILE * 6.0 + PAD * 2.0; }
+    let is i64 as cols = _cols(width);
+    let is i64 as rows = (nvis + cols - 1) / cols;
+    out.min_w = TILE + PAD * 2.0;
+    out.pref_w = width;
+    out.max_w = ui.layout.UNBOUNDED;
+    out.min_h = cast(f64, rows) * TILE + PAD * 2.0;
+    out.pref_h = out.min_h;
+    out.max_h = out.min_h;
+}
+
+fn _grid_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    let is i64 as cols = _cols(r.w);
+    la.cols = cols;
+    let is f64 as x0 = (r.w - cast(f64, cols) * TILE) / 2.0;
+    let is i64 as k with mut = 0;
+    while (k < nvis) {
+        let is math.rect.Rect as at = math.rect.rect(x0 + cast(f64, k % cols) * TILE, PAD + cast(f64, k / cols) * TILE, TILE, TILE);
+        ui.layout.place(t, vis[k], &at);
+        k = k + 1;
+    }
+}
+
+// --- A tile ---
+
+fn _tile_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    out.min_w = TILE; out.pref_w = TILE; out.max_w = TILE;
+    out.min_h = TILE; out.pref_h = TILE; out.max_h = TILE;
+}
+
+fn _tile_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    let is i64 as lbl = ui.tree.first_child(t, w);
+    if (lbl == 0) { return; }
+    let is math.rect.Rect as at = math.rect.rect(4.0, ICO + 14.0, TILE - 8.0, TILE - ICO - 16.0);
+    ui.layout.place(t, lbl, &at);
+}
+
+fn _is_sel(w as i64) as i32 { return cast(i32, la.sel >= 0 && la.sel < nvis && vis[la.sel] == w); }
+
+fn _tile_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    let is *Tile as d = cast(*Tile, data);
+    let is math.rect.Rect as r = p.rect;
+    let is *ui.style.Palette as pal = &p.theme.palette;
+    let is f64 as x = r.x + 3.0;
+    let is f64 as y = r.y + 3.0;
+    let is f64 as tw = r.w - 6.0;
+    let is f64 as th = r.h - 6.0;
+    let is f64 as rad = p.theme.metrics.radius_l;
+    let is i32 as hover = cast(i32, ui.painter.has(p, ui.painter.S_HOVER) == 1);
+    if (_is_sel(w) == 1) {
+        shapes.fill_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad, ui.style.with_alpha(pal.accent, 0.22));
+        shapes.stroke_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad, 1.5, pal.accent);
+    } else if (hover == 1) {
+        shapes.fill_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad, ui.style.with_alpha(pal.fg, 0.08));
+    }
+    if (d.app >= 0 && la.confirm == d.app) {
+        shapes.stroke_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad, 2.0, pal.destructive);
+    }
+    let is f64 as ix = r.x + (r.w - ICO) / 2.0;
+    let is f64 as iy = r.y + 10.0;
+    if (d.app >= 0) {
+        let is i64 as tex = icon(d.app);
+        if (tex != 0) {
+            draw2d.image(p.canvas, tex, 1, ix, iy, ICO, ICO, 0.0, 0.0, 1.0, 1.0, math.color.white());
+        } else {
+            shapes.fill_rounded(p.canvas, ix, iy, ICO, ICO, 10.0, 10.0, 10.0, 10.0, pal.card_bg);
+        }
+        return;
+    }
+    // The folder: a card with its first four inside, two by two.
+    shapes.fill_rounded(p.canvas, ix, iy, ICO, ICO, 12.0, 12.0, 12.0, 12.0, pal.card_bg);
+    shapes.stroke_rounded(p.canvas, ix, iy, ICO, ICO, 12.0, 12.0, 12.0, 12.0, 1.0, pal.border);
+    let is f64 as cell = (ICO - 12.0) / 2.0;
+    let is i64 as k with mut = 0;
+    while (k < npeek) {
+        let is i64 as tex = icon(peek[k]);
+        let is f64 as cx = ix + 4.0 + cast(f64, k % 2) * (cell + 4.0);
+        let is f64 as cy = iy + 4.0 + cast(f64, k / 2) * (cell + 4.0);
+        if (tex != 0) { draw2d.image(p.canvas, tex, 1, cx, cy, cell, cell, 0.0, 0.0, 1.0, 1.0, math.color.white()); }
+        k = k + 1;
+    }
+}
+
+fn _index_of(w as i64) as i64 {
+    let is i64 as k with mut = 0;
+    while (k < nvis) { if (vis[k] == w) { return k; } k = k + 1; }
+    return 0 - 1;
+}
+
+fn _tile_event(t as *ui.tree.Tree, w as i64, data as *u8, e as *ui.event.Event) as i64 {
+    if (e.kind == ui.event.POINTER_ENTER || e.kind == ui.event.POINTER_LEAVE) {
+        ui.widget.changed(t, w, ui.widget.CHANGED_PAINT);
+        return 0;
+    }
+    if (e.kind == ui.event.POINTER_DOWN && e.button == 1) {
+        let is i64 as k = _index_of(w);
+        if (k >= 0) { select(k); }
+        return 1;
+    }
+    if (e.kind == ui.event.POINTER_UP && e.button == 1) {
+        if (e.local_x >= 0.0 && e.local_y >= 0.0 && e.local_x < TILE && e.local_y < TILE) { activate(w); }
+        return 1;
+    }
+    return 0;
+}
+
+fn _add_tile(app as i64, text as *u8, n as i64) as i64 {
+    let is i64 as w = ui.tree.create(la.t, &tile_kind, la.grid);
+    if (w == 0) { return 0; }
+    let is *Tile as d = cast(*Tile, ui.tree.data(la.t, w));
+    d.app = app;
+    let is i64 as lbl = ui.label.create(la.t, w, text, n);
+    ui.label.set_style(la.t, lbl, ui.label.CAPTION);
+    ui.label.set_lines(la.t, lbl, 2, 1);
+    ui.label.set_wrap(la.t, lbl, 1);
+    ui.label.set_align(la.t, lbl, 4);   // text/layout/model.cst ALIGN_CENTER
+    return w;
+}
+
+// --- Keys, before the search field hears them ---
+
+fn _keys(user as *u8, k as i32, mods as i32, pressed as i32) as i32 {
+    if (pressed == 0) { return 0; }
+    let is i64 as qn with mut = 0;
+    _query(&qn);
+    let is i64 as cols with mut = la.cols;
+    if (cols < 1) { cols = 1; }
+    if (k == keys.LEFT) { select(la.sel - 1); return 1; }
+    if (k == keys.RIGHT) { select(la.sel + 1); return 1; }
+    if (k == keys.UP) { if (la.sel >= cols) { select(la.sel - cols); } return 1; }
+    if (k == keys.DOWN) { if (la.sel + cols < nvis) { select(la.sel + cols); } else { select(nvis - 1); } return 1; }
+    if (k == keys.PAGE_UP) { select(la.sel - cols * 3); return 1; }
+    if (k == keys.PAGE_DOWN) { select(la.sel + cols * 3); return 1; }
+    if (k == keys.RETURN) {
+        if (la.sel >= 0 && la.sel < nvis) { activate(vis[la.sel]); }
+        return 1;
+    }
+    if (k == keys.ESCAPE) {
+        if (qn > 0) { ui.entry.set_text(la.t, la.search, "", 0); refresh(); return 1; }
+        if (la.page == 1) { open_folder(0); return 1; }
+        ui.app.window_close(la.a, la.win);
+        return 1;
+    }
+    if (k == keys.BACKSPACE && qn == 0 && la.page == 1) { open_folder(0); return 1; }
+    return 0;
+}
+
+fn _typed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { refresh(); }
+fn _back(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { open_folder(0); }
+
+fn build() as void {
+    let is *ui.tree.Tree as t = la.t;
+    grid_kind = ui.widget.kind("launcher-grid", 8);
+    grid_kind.measure = fn_ptr(_grid_measure);
+    grid_kind.arrange = fn_ptr(_grid_arrange);
+    tile_kind = ui.widget.kind("launcher-tile", sizeof(Tile));
+    tile_kind.measure = fn_ptr(_tile_measure);
+    tile_kind.arrange = fn_ptr(_tile_arrange);
+    tile_kind.paint = fn_ptr(_tile_paint);
+    tile_kind.event = fn_ptr(_tile_event);
+    tile_kind.role = ui.access.ROLE_BUTTON;
+
+    // One bar: the window's title bar, drawn by the toolkit, holds the way
+    // back out of the folder, where this is (its title), and the search.
+    let is i64 as deco = ui.decoration.create(t, ui.tree.root(t));
+    ui.app.set_decoration(la.a, la.win, deco);
+    la.bar = ui.decoration.header_of(t, deco);
+    ui.titlebar.set_buttons(t, la.bar, ui.titlebar.BTN_ALL);
+    let is i64 as col = ui.decoration.content_of(t, deco);
+    la.back = ui.button.create_holding(t, ui.titlebar.start(t, la.bar));
+    let is i64 as bi = ui.image.create_icon(t, la.back, ui.icons.GO_PREVIOUS, 16.0);
+    ui.button.set_content(t, la.back, bi);
+    ui.button.set_variant(t, la.back, ui.button.FLAT);
+    ui.on(t, la.back, ui.signal.CLICKED, fn_ptr(_back));
+    la.search = ui.entry.create(t, ui.titlebar.end(t, la.bar));
+    ui.entry.set_placeholder(t, la.search, "Search", 6);
+    ui.entry.set_max_length(t, la.search, 63);
+    ui.layout.set_min_size(t, la.search, 260.0, 0.0);
+    ui.on(t, la.search, ui.signal.CHANGED, fn_ptr(_typed));
+
+    la.scroll = ui.scroll.create(t, col);
+    ui.scroll.set_policy(t, la.scroll, ui.scroll.NEVER, ui.scroll.AUTO);
+    ui.layout.set_stretch(t, la.scroll, 1.0, 1.0);
+    la.grid = ui.tree.create(t, &grid_kind, la.scroll);
+
+    la.folder = _add_tile(0 - 1, "Terminal", 8);
+    let is i64 as i with mut = 0;
+    while (i < napps) {
+        apps[i].tile = _add_tile(i, _name(i), apps[i].n);
+        if (apps[i].gui == 0 && npeek < 4) { peek[npeek] = i; npeek = npeek + 1; }
+        i = i + 1;
+    }
+
+    la.about = ui.label.create(t, col, "", 0);
+    ui.label.set_tone(t, la.about, ui.label.DIM);
+    ui.label.set_lines(t, la.about, 1, 1);
+    ui.layout.set_margin(t, la.about, 14.0, 6.0, 14.0, 10.0);
+
+    ui.router.set_key_first(la.r, fn_ptr(_keys), cast(*u8, 0));
+    ui.router.focus(t, la.r, la.search, 0);
+    refresh();
+}
+
+fn _repaint_all() as void {
+    if (la.grid != 0) { ui.widget.changed(la.t, la.grid, ui.widget.CHANGED_PAINT); }
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        cos.write(2, "launcher: no fonts on this system\n", 34);
+        return 1;
+    }
+    la.sel = 0 - 1;
+    la.confirm = 0 - 1;
+    la.cols = 1;
+    scan();
+    read_catalog();
+    la.a = ui.program.app(&prog);
+    la.hs = ui.program.host(&prog);
+    look.follow(la.a, la.hs, 0, 0);
+    la.win = ui.app.window_open(la.a, 760.0, 500.0);
+    la.t = ui.app.tree(la.a, la.win);
+    la.r = ui.app.router(la.a, la.win);
+    build();
+    ui.program.run(&prog);
+    look.stop(la.hs);
+    icons_free();
+    ui.program.close(&prog);
+    return 0;
+}

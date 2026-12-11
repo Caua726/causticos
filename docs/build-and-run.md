@@ -266,11 +266,21 @@ and the existing CSIF encoder; no downloaded icon pack or generated binary
 needs to be checked in.
 
 The base profile also installs the same catalogue at `/etc/apps.tsv`. The
-launcher looks up the description by executable basename and shows it in the
-panel below the grid when the pointer is over an application. Descriptions
-wrap to the available panel width; an ellipsis marks text that cannot fit.
-Unregistered applications are identified as such, and a catalogue read error
-is shown in words instead of leaving the panel silently empty.
+launcher (`userspace/apps/launcher`, on caustic-media's toolkit) shows on its
+first page the programs that open a window of their own, and keeps the ones
+that run in a terminal in the Terminal folder — the CSE header's window bit says
+which, so there is no list to keep. Typing searches every program, names that
+start with the text first, then names holding it, then descriptions; the line
+under the grid says what the selected program does. Icons are decoded the
+first time their tile is drawn.
+
+### Colours
+
+`/etc/look` holds a dark and a light palette and says which is in use;
+`/var/look` overrides it key by key. `look` says which is in use, and
+`look dark`, `look light` and `look toggle` choose: the window manager, the
+launcher and the toolkit's programs watch both files and turn at once
+(`userspace/lib/look`).
 
 ### Time zone
 

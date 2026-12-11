@@ -141,8 +141,7 @@ Pointer motion is always delivered during a button grab. Unpressed motion is
 opt-in through `MSG_POINTER_TRACK`; subscribers also receive the position when
 the pointer leaves their content. Coordinates can be outside the window.
 Motion is coalesced, so clients must use the latest position rather than count
-events. The launcher uses this to update its application description panel;
-terminals do not subscribe.
+events. Terminals do not subscribe.
 
 `userspace/wm/wmpat/wmpat.cst` is the smallest complete example — a window that
 draws a pattern and handles resize. Read it start to finish; it is short.
@@ -371,12 +370,13 @@ its fonts in `/fonts`, which the `desktop` profile ships, with the programs and
 
 ```
 userspace/
-  apps/          programs on caustic-media's toolkit: files, imgview
+  apps/          programs on caustic-media's toolkit: launcher, files, imgview;
+                 look/ turns lib/look's palette into the toolkit's theme
   coreutils/     cat, ls, grep, sort, …  (the ~45 small ones)
   sysutils/      ps, top, df, wget, ping, aplay, …
   editors/       vic, pager, hexedit
   shell/         the shell
-  wm/            compositor, wm, wterm, launcher, wmpat
+  wm/            compositor, wm, wterm, wmpat
   soundd/        the audio mixer
   tests/         in-system harnesses (runall drives them)
   lib/           shared code — futil, netcli, http, tls, wmproto, sndcli, …
