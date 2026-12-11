@@ -100,10 +100,10 @@ After that it is a loop: write 32-bit pixels into the mapping, send
 |---|---|
 | `MSG_HELLO` | here is my buffer (npages, stride, protocol version) |
 | `MSG_COMMIT` | this rectangle changed: `a=x b=y c=(w<<32)\|h` |
-| `MSG_SET_TITLE` | up to 16 bytes, packed into `b` and `c` |
+| `MSG_SET_TITLE` | the title: `wmp.set_title(fd, text, n)`, up to 255 bytes of UTF-8 (protocol 4) |
 | `MSG_CLOSE` | I am exiting |
 | `MSG_SPAWN_REQ` | please open another terminal |
-| `MSG_SPAWN_NAMED` | open a complete root filename; use `wmp.spawn_named(name, len)` |
+| `MSG_SPAWN_NAMED` | open a complete root filename, optionally on a file: `wmp.spawn_named(name, len)`, `wmp.spawn_named_arg(fd, name, len, file, flen)` |
 | `MSG_POINTER_TRACK` | `a=1` subscribes to pointer motion without a button held; `a=0` stops it |
 
 | You receive | Meaning |
@@ -142,6 +142,74 @@ terminals do not subscribe.
 
 `userspace/wm/wmpat/wmpat.cst` is the smallest complete example — a window that
 draws a pattern and handles resize. Read it start to finish; it is short.
+
+### Protocol 4
+
+Everything below is in `lib/wmproto/wmproto.cst`, with the message layouts in its
+comments. `tests/wmprobe.cst` uses all of it in one window; `open wmprobe` in a
+terminal shows it.
+
+**Text longer than a message.** A string travels as `MSG_TEXT` messages, 24 bytes
+each, followed by the message that uses it and names its length — in one write
+(`wmp.send_text`). No segment, nothing shared that could change under the reader.
+The receiving side keeps a `wmp.TextIn` per channel: `text_add` on every
+`MSG_TEXT`, `text_take` on the message that uses it. At most 255 bytes, cut at a
+character boundary. Titles (`wmp.set_title`) and the input method's text use it.
+
+**Cursor.** `MSG_SET_CURSOR a=shape` sets the cursor over your content: the CSS
+names, numbered as Wayland's cursor-shape-v1 (`wmp.CURSOR_DEFAULT` = 1 …
+`wmp.CURSOR_NONE` = 35); 0 goes back to the default. Send it when the shape under
+the pointer changes, not on every motion.
+
+**Size.** `MSG_SIZE_HINTS a=pack_wh(min) b=pack_wh(max) c=pack_wh(wanted)` — 0 for
+no bound. A floating window gets the size it asks for, inside its bounds and the
+screen, as a `MSG_RESIZE`; the user's resizing stays inside the bounds; a tiled
+or maximised window keeps the rect its layout gives it.
+
+**Frames.** Set `wmp.HELLO_TWO_BUFFERS` in `MSG_HELLO`'s `c` and make the segment
+twice the size: buffer 1 starts at half of it. Draw in one, send the changed
+rectangles as `MSG_COMMIT`, then `MSG_PRESENT a=buffer b=1`: the compositor shows
+that buffer from then on, and `MSG_FRAME a=other buffer b=time` comes back once
+the frame is on the screen — draw the next one then, in the buffer it names. That
+is the pace of the screen (60 Hz) and no tearing. A window that is not on the
+screen (another tag, minimised) gets no `MSG_FRAME` until it is again. One buffer
+works too: `MSG_PRESENT a=-1 b=1` asks for the frame without switching.
+
+**More windows.** `MSG_WINDOW_NEW` on any of your channels asks for another window:
+`a = wmp.window_a(tag, role, flags, anchor, gravity, adjust)`,
+`b = wmp.pack_rect16(x, y, w, h)` (the anchor rectangle, in the owner's content),
+`c = wmp.pack_rect16(w, h, off_x, off_y)`. `MSG_WINDOW a=tag b=0` answers, with the
+new channel sent just before it (`sys.fd_recv` on the channel you asked on); on
+the new channel the window goes as the first one did, `MSG_WELCOME` first.
+`b` != 0 is the errno.
+
+| Role | What it is |
+|---|---|
+| `ROLE_TOPLEVEL` | another window like the first: its own taskbar button |
+| `ROLE_DIALOG` | belongs to the window that asked: above it, centred on it, no button of its own; `WF_MODAL` keeps input off the owner while it is up |
+| `ROLE_MENU`, `ROLE_LIST` | a popup: no frame, placed against the anchor rectangle as Wayland's `xdg_positioner` places one (same anchor, gravity and adjustment values); `WF_GRAB` gives it the keyboard, and a press outside it dismisses it and every popup it hangs from (`MSG_POPUP_DONE`: close it) |
+| `ROLE_TOOLTIP` | a popup that takes neither focus nor pointer |
+
+`MSG_POPUP_PLACED a=pack_xy(x, y) b=pack_wh(w, h)` says where a popup went,
+relative to its owner's content, after any flip, slide or cut;
+`MSG_POPUP_PLACE` on the popup's channel places it again. A popup or a dialog
+goes when its owner closes (a dialog stays, as a window of its own). One program
+may have 16 windows; closing one of them neither ends the program nor waits for
+it — the last one does.
+
+**Input method.** While a text field of yours has the focus, say where its caret
+is: `MSG_TEXT_INPUT a = 1 | (purpose << 8) b = pack_wh(x, y) c = pack_wh(w, h)`, again
+when it moves, `a = 0` when the field loses the focus. The input method then sends
+`MSG_IME_PREEDIT a=len b,c=its cursor` (text being composed: show it at the caret,
+underlined, not yet typed; `a=0` removes it) and `MSG_IME_COMMIT a=len` (type
+this), the text in `MSG_TEXT` before each. The WM's own method is Ctrl+Shift+U,
+the code in hex, Enter. `TI_PURPOSE_PASSWORD` turns it off for that field.
+
+**Opening a program on a file.** `wmp.spawn_named_arg(fd, "imgview.cse", 11,
+path, plen)`: a window program gets the path as `argv[1]`; a terminal program runs
+in a new terminal with it as its argument. From a terminal, `fd` is
+`wmp.term_ctl()`, and the terminal passes it on — that is what `open PROGRAM
+[FILE]` does.
 
 A **text** window (a terminal, a TUI) uses the same protocol with
 `kind = 1` in `MSG_HELLO`: the segment then holds packed character cells rather

@@ -15,7 +15,9 @@ bin  wm
 bin  launcher
 bin  wterm
 bin  newterm
+bin  open
 bin  wmpat
+bin  wmprobe
 
 # The window manager's shipped configuration. /var/wm/config.cst — the user's —
 # is read after this one and overrides it key by key, and /var/wm also holds the

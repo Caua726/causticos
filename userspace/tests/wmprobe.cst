@@ -1,0 +1,655 @@
+// tests/wmprobe.cst — a window that uses every part of WM protocol 4, for the
+// end-to-end tests and for a person to look at.
+//
+// The main window has a title longer than 16 bytes, with accents; asks for its
+// size (MSG_SIZE_HINTS); shows a grid of every cursor shape, each cell setting
+// its shape while the pointer is over it; and draws with two buffers, one frame
+// at a time as MSG_FRAME allows (`a` runs a counter that redraws every frame).
+// From it: `d` opens a modal dialog, a right press a popup menu where the
+// pointer is, `t` a tooltip under the first cell, `n` another top-level window
+// of the same program, `i` a text field that takes typed keys and an input
+// method's preedit and commits.
+//
+// Everything it is told goes to the serial line as "wmprobe: ..." so a script
+// can check what a person sees.
+use "std/os/causticos.cst" as sys;
+use "std/causticos/font.cst" as font;
+use "std/unicode/utf8.cst" as utf8;
+use "../lib/wmproto/wmproto.cst" as wmp;
+use "../lib/keymap/keysym.cst" as ks;
+use "../lib/compo_proto/compo_proto.cst" as cp;
+
+let is i64 as MAXW with imut = 8;
+let is i64 as K_MAIN    with imut = 0;
+let is i64 as K_DIALOG  with imut = 1;
+let is i64 as K_MENU    with imut = 2;
+let is i64 as K_TOOLTIP with imut = 3;
+let is i64 as K_SECOND  with imut = 4;
+
+let is i64 as BG     with imut = 0x00202a36;
+let is i64 as FG     with imut = 0x00e8ecf0;
+let is i64 as DIM    with imut = 0x008a96a3;
+let is i64 as ACCENT with imut = 0x003d8bd4;
+let is i64 as CELL   with imut = 0x002c3846;
+let is i64 as HOT    with imut = 0x00405468;
+
+struct PW {
+    used as i64;
+    kind as i64;
+    chan as i64;
+    fill as i64;
+    acc as [4]i64;
+    tin as wmp.TextIn;
+    w as i64;
+    h as i64;
+    stride as i64;
+    va as i64;
+    buf_bytes as i64;
+    seg as i64;
+    pages as i64;
+    nbuf as i64;
+    back as i64;          // the buffer drawn next
+    waiting as i64;       // 1 = a frame is on its way to the screen: no drawing
+    dirty as i64;
+    hover as i64;         // menu row / grid cell under the pointer, or -1
+    focus as i64;
+    welcomed as i64;
+    tag as i64;
+}
+
+let is [8]PW as pws with mut;
+let is i64 as main_w with mut = 0;
+let is i64 as animating with mut = 0;
+let is i64 as frames with mut = 0;
+let is i64 as t60 with mut = 0;          // when the last 60th frame came
+let is i64 as last_cursor with mut = 0 - 1;
+let is i64 as next_tag with mut = 1;
+let is i64 as field_on with mut = 0;
+let is [256]u8 as field with mut;
+let is i64 as field_n with mut = 0;
+let is [256]u8 as pre with mut;
+let is i64 as pre_n with mut = 0;
+let is i64 as pre_cur with mut = 0 - 1;
+let is i64 as screen_w with mut = 0;
+let is i64 as screen_h with mut = 0;
+
+let is *u8 as TITLE with imut = "wmprobe — protocolo 4: título longo, ação e coração ✓";
+
+// ---- drawing ---------------------------------------------------------------
+
+fn pix(p as *PW) as i64 { return p.va + p.back * p.buf_bytes; }
+
+fn fill(p as *PW, x as i64, y as i64, w as i64, h as i64, c as i64) as void {
+    let is i64 as x0 with mut = x;
+    let is i64 as y0 with mut = y;
+    let is i64 as x1 with mut = x + w;
+    let is i64 as y1 with mut = y + h;
+    if (x0 < 0) { x0 = 0; }
+    if (y0 < 0) { y0 = 0; }
+    if (x1 > p.w) { x1 = p.w; }
+    if (y1 > p.h) { y1 = p.h; }
+    let is i64 as base = pix(p);
+    let is i64 as yy with mut = y0;
+    while (yy < y1) {
+        let is *u32 as row = cast(*u32, base + yy * p.stride);
+        let is i64 as xx with mut = x0;
+        while (xx < x1) { row[xx] = cast(u32, c); xx = xx + 1; }
+        yy = yy + 1;
+    }
+    return;
+}
+
+fn glyph_at(p as *PW, cpv as i64, x as i64, y as i64, c as i64) as void {
+    let is *u8 as g = font.glyph(cpv);
+    let is i64 as base = pix(p);
+    let is i64 as r with mut = 0;
+    while (r < 16) {
+        let is i64 as yy = y + r;
+        if (yy >= 0 && yy < p.h) {
+            let is *u32 as row = cast(*u32, base + yy * p.stride);
+            let is i64 as bits = cast(i64, g[r]);
+            let is i64 as k with mut = 0;
+            while (k < 8) {
+                let is i64 as xx = x + k;
+                if ((bits & (128 >> k)) != 0 && xx >= 0 && xx < p.w) { row[xx] = cast(u32, c); }
+                k = k + 1;
+            }
+        }
+        r = r + 1;
+    }
+    return;
+}
+
+// UTF-8 text at (x, y); the x past it.
+fn text(p as *PW, t as *u8, n as i64, x as i64, y as i64, c as i64) as i64 {
+    let is i64 as i with mut = 0;
+    let is i64 as cx with mut = x;
+    while (i < n) {
+        let is [1]i32 as cpv;
+        let is i64 as k with mut = utf8.decode1(t, n, i, cast(*i32, &cpv[0]));
+        let is i64 as ch with mut = cast(i64, cpv[0]);
+        if (k <= 0) { k = 1; ch = 0xFFFD; }
+        glyph_at(p, ch, cx, y, c);
+        cx = cx + 8;
+        i = i + k;
+    }
+    return cx;
+}
+
+fn slen(t as *u8) as i64 {
+    let is i64 as n with mut = 0;
+    while (t[n] != cast(u8, 0)) { n = n + 1; }
+    return n;
+}
+
+fn num(v as i64, out as *u8) as i64 { return wmp.dec_str(v, out); }
+
+fn log(t as *u8) as void {
+    let is [200]u8 as line;
+    let is i64 as o with mut = 0;
+    let is *u8 as pre_s = "wmprobe: ";
+    while (pre_s[o] != cast(u8, 0)) { line[o] = pre_s[o]; o = o + 1; }
+    let is i64 as k with mut = 0;
+    while (t[k] != cast(u8, 0) && o < 198) { line[o] = t[k]; o = o + 1; k = k + 1; }
+    line[o] = cast(u8, 10);
+    sys.write_serial(cast(*u8, &line[0]), o + 1);
+    return;
+}
+
+fn log_n(t as *u8, v as i64) as void {
+    let is [120]u8 as b;
+    let is i64 as o with mut = 0;
+    while (t[o] != cast(u8, 0) && o < 90) { b[o] = t[o]; o = o + 1; }
+    o = o + num(v, cast(*u8, cast(i64, &b[0]) + o));
+    b[o] = cast(u8, 0);
+    log(cast(*u8, &b[0]));
+    return;
+}
+
+// ---- the main window's grid of cursors --------------------------------------
+
+let is i64 as GRID_X with imut = 12;
+let is i64 as GRID_Y with imut = 40;
+let is i64 as GRID_COLS with imut = 7;
+let is i64 as CW with imut = 84;
+let is i64 as CH with imut = 34;
+
+fn grid_cell(x as i64, y as i64) as i64 {
+    if (x < GRID_X || y < GRID_Y) { return 0 - 1; }
+    let is i64 as c = (x - GRID_X) / CW;
+    let is i64 as r = (y - GRID_Y) / CH;
+    if (c >= GRID_COLS) { return 0 - 1; }
+    let is i64 as n = r * GRID_COLS + c + 1;
+    if (n < 1 || n >= wmp.CURSOR_COUNT) { return 0 - 1; }
+    return n;
+}
+
+fn draw_main(p as *PW) as void {
+    fill(p, 0, 0, p.w, p.h, BG);
+    text(p, TITLE, slen(TITLE), 12, 10, FG);
+    let is i64 as n with mut = 1;
+    while (n < wmp.CURSOR_COUNT) {
+        let is i64 as c = (n - 1) % GRID_COLS;
+        let is i64 as r = (n - 1) / GRID_COLS;
+        let is i64 as x = GRID_X + c * CW;
+        let is i64 as y = GRID_Y + r * CH;
+        let is i64 as col with mut = CELL;
+        if (p.hover == n) { col = HOT; }
+        fill(p, x, y, CW - 4, CH - 4, col);
+        let is [8]u8 as b;
+        let is i64 as k = num(n, cast(*u8, &b[0]));
+        text(p, cast(*u8, &b[0]), k, x + 6, y + 8, FG);
+        n = n + 1;
+    }
+    let is i64 as ty = GRID_Y + 5 * CH + 10;
+    let is *u8 as help = "d dialogo  n janela  t dica  i campo  a animar  botao direito: menu";
+    text(p, help, slen(help), 12, ty, DIM);
+    // The text field.
+    let is i64 as fy = ty + 26;
+    let is i64 as fb with mut = CELL;
+    if (field_on == 1) { fb = HOT; }
+    fill(p, 12, fy, p.w - 24, 24, fb);
+    let is i64 as x with mut = text(p, cast(*u8, &field[0]), field_n, 18, fy + 4, FG);
+    if (pre_n > 0) {
+        let is i64 as px = x;
+        x = text(p, cast(*u8, &pre[0]), pre_n, x, fy + 4, ACCENT);
+        fill(p, px, fy + 20, x - px, 1, ACCENT);      // the preedit is underlined
+    }
+    if (field_on == 1) { fill(p, x, fy + 3, 2, 18, FG); }
+    // The frame counter.
+    let is [40]u8 as fbuf;
+    let is *u8 as fl = "quadros: ";
+    let is i64 as o with mut = 0;
+    while (fl[o] != cast(u8, 0)) { fbuf[o] = fl[o]; o = o + 1; }
+    o = o + num(frames, cast(*u8, cast(i64, &fbuf[0]) + o));
+    text(p, cast(*u8, &fbuf[0]), o, 12, fy + 34, DIM);
+    fill(p, 12 + (frames * 4) % (p.w - 40), fy + 54, 16, 8, ACCENT);
+    return;
+}
+
+fn caret_x() as i64 { return 18 + (field_n + pre_n) * 8; }
+fn field_y() as i64 { return GRID_Y + 5 * CH + 10 + 26; }
+
+fn draw_dialog(p as *PW) as void {
+    fill(p, 0, 0, p.w, p.h, 0x00283442);
+    let is *u8 as a = "Diálogo modal";
+    text(p, a, slen(a), 16, 16, FG);
+    let is *u8 as b = "A janela dona não recebe nada enquanto";
+    text(p, b, slen(b), 16, 44, DIM);
+    let is *u8 as c = "este estiver aberto. Esc fecha.";
+    text(p, c, slen(c), 16, 62, DIM);
+    return;
+}
+
+let is i64 as MENU_ROWS with imut = 4;
+fn menu_label(r as i64) as *u8 {
+    if (r == 0) { return "Abrir"; }
+    if (r == 1) { return "Salvar como…"; }
+    if (r == 2) { return "Submenu ▸"; }
+    return "Fechar menu";
+}
+
+fn draw_menu(p as *PW) as void {
+    fill(p, 0, 0, p.w, p.h, 0x00303c4a);
+    fill(p, 0, 0, p.w, 1, ACCENT); fill(p, 0, p.h - 1, p.w, 1, ACCENT);
+    fill(p, 0, 0, 1, p.h, ACCENT); fill(p, p.w - 1, 0, 1, p.h, ACCENT);
+    let is i64 as r with mut = 0;
+    while (r < MENU_ROWS) {
+        if (p.hover == r) { fill(p, 2, 2 + r * 22, p.w - 4, 22, ACCENT); }
+        let is *u8 as l = menu_label(r);
+        text(p, l, slen(l), 10, 5 + r * 22, FG);
+        r = r + 1;
+    }
+    return;
+}
+
+fn draw_tooltip(p as *PW) as void {
+    fill(p, 0, 0, p.w, p.h, 0x00f0e6a0);
+    let is *u8 as t = "uma dica, sem foco";
+    text(p, t, slen(t), 6, 4, 0x00202020);
+    return;
+}
+
+fn draw_second(p as *PW) as void {
+    fill(p, 0, 0, p.w, p.h, 0x00203020);
+    let is *u8 as t = "Segunda janela do mesmo programa";
+    text(p, t, slen(t), 16, 16, FG);
+    return;
+}
+
+// ---- frames ------------------------------------------------------------------
+
+fn present(p as *PW) as void {
+    if (p.welcomed == 0 || p.waiting == 1) { return; }
+    if (p.kind == K_MAIN) { draw_main(p); }
+    else if (p.kind == K_DIALOG) { draw_dialog(p); }
+    else if (p.kind == K_MENU) { draw_menu(p); }
+    else if (p.kind == K_TOOLTIP) { draw_tooltip(p); }
+    else { draw_second(p); }
+    wmp.msg_send(p.chan, wmp.MSG_COMMIT, 0, 0, wmp.pack_wh(p.w, p.h));
+    if (p.nbuf == 2) {
+        wmp.msg_send(p.chan, wmp.MSG_PRESENT, p.back, 1, 0);
+        p.waiting = 1;
+        p.back = 1 - p.back;
+    } else {
+        wmp.msg_send(p.chan, wmp.MSG_PRESENT, 0 - 1, 0, 0);
+    }
+    p.dirty = 0;
+    return;
+}
+
+// ---- windows -------------------------------------------------------------------
+
+fn pw_alloc() as i64 {
+    let is i64 as k with mut = 0;
+    while (k < MAXW) {
+        if (pws[k].used == 0) {
+            pws[k].used = 1; pws[k].fill = 0; pws[k].va = 0; pws[k].welcomed = 0;
+            pws[k].waiting = 0; pws[k].dirty = 1; pws[k].hover = 0 - 1; pws[k].focus = 0;
+            pws[k].back = 0; pws[k].nbuf = 1;
+            wmp.text_reset(&pws[k].tin);
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// MSG_WELCOME on window k's channel: its surface, sized to what it was given
+// (a top-level gets room for the whole screen, the rest exactly their size).
+fn welcome(k as i64, m as *i64) as i64 {
+    let is *PW as p = &pws[k];
+    screen_w = m[1]; screen_h = m[2];
+    p.w = wmp.unpack_w(m[3]); p.h = wmp.unpack_h(m[3]);
+    let is i64 as aw with mut = p.w;
+    let is i64 as ah with mut = p.h;
+    // A window the user may resize gets room for the whole screen; a dialog
+    // and a popup only their own size.
+    if (p.kind == K_MAIN || p.kind == K_SECOND) { aw = screen_w; ah = screen_h; }
+    p.stride = aw * 4;
+    p.nbuf = 1;
+    if (p.kind == K_MAIN) { p.nbuf = 2; }
+    let is i64 as one = (p.stride * ah + 4095) / 4096;
+    p.buf_bytes = one * 4096;
+    let is i64 as pages = one * p.nbuf;
+    let is i64 as seg = sys.seg_create(pages, 0);
+    if (seg < 0) { return seg; }
+    let is i64 as va = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg);
+    if (va < 0) { sys.close(seg); return va; }
+    p.va = va; p.seg = seg; p.pages = pages;
+    let is i64 as fr = sys.fd_send(p.chan, seg);
+    if (fr != 0) { return fr; }
+    let is i64 as hc with mut = wmp.hello_c(wmp.PROTO_VER, wmp.SURFACE_PIXELS);
+    if (p.nbuf == 2) { hc = hc | wmp.HELLO_TWO_BUFFERS; }
+    wmp.msg_send(p.chan, wmp.MSG_HELLO, pages, p.stride, hc);
+    p.welcomed = 1;
+    if (p.kind == K_MAIN) {
+        wmp.set_title(p.chan, TITLE, slen(TITLE));
+        wmp.msg_send(p.chan, wmp.MSG_POINTER_TRACK, 1, 0, 0);
+        wmp.msg_send(p.chan, wmp.MSG_SIZE_HINTS, wmp.pack_wh(500, 380), wmp.pack_wh(1000, 640),
+                     wmp.pack_wh(GRID_X * 2 + GRID_COLS * CW, 400));
+    } else if (p.kind == K_DIALOG) {
+        let is *u8 as t = "Diálogo do wmprobe";
+        wmp.set_title(p.chan, t, slen(t));
+    } else if (p.kind == K_SECOND) {
+        let is *u8 as t = "wmprobe — segunda janela";
+        wmp.set_title(p.chan, t, slen(t));
+    } else if (p.kind == K_MENU) {
+        wmp.msg_send(p.chan, wmp.MSG_POINTER_TRACK, 1, 0, 0);
+    }
+    p.dirty = 1;
+    return 0;
+}
+
+// Ask the WM for another window of kind `kind`.
+fn open_window(kind as i64, role as i64, flags as i64, anchor as i64, gravity as i64, adjust as i64,
+               ax as i64, ay as i64, aw as i64, ah as i64, w as i64, h as i64) as void {
+    let is i64 as k = pw_alloc();
+    if (k < 0) { log("no room for another window"); return; }
+    pws[k].kind = kind;
+    pws[k].chan = 0 - 1;
+    pws[k].tag = next_tag;
+    next_tag = next_tag + 1;
+    let is i64 as owner = pws[main_w].chan;
+    wmp.msg_send(owner, wmp.MSG_WINDOW_NEW,
+                 wmp.window_a(pws[k].tag, role, flags, anchor, gravity, adjust),
+                 wmp.pack_rect16(ax, ay, aw, ah), wmp.pack_rect16(w, h, 0, 0));
+    log_n("asked for a window, tag=", pws[k].tag);
+    return;
+}
+
+fn release(k as i64) as void {
+    if (pws[k].va != 0) {
+        sys.munmap(pws[k].va, pws[k].pages * 4096);
+        sys.close(pws[k].seg);
+        pws[k].va = 0;
+    }
+    pws[k].used = 0;
+    return;
+}
+
+fn close_window(k as i64) as void {
+    if (pws[k].used == 0) { return; }
+    if (pws[k].chan >= 0) {
+        wmp.msg_send(pws[k].chan, wmp.MSG_CLOSE, 0, 0, 0);
+        sys.close(pws[k].chan);
+    }
+    release(k);
+    return;
+}
+
+fn find_kind(kind as i64) as i64 {
+    let is i64 as k with mut = 0;
+    while (k < MAXW) {
+        if (pws[k].used == 1 && pws[k].kind == kind) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// MSG_WINDOW on the main channel: the window asked for with `tag`.
+fn window_answer(m as *i64) as void {
+    let is i64 as k with mut = 0;
+    let is i64 as found with mut = 0 - 1;
+    while (k < MAXW) {
+        if (pws[k].used == 1 && pws[k].chan < 0 && pws[k].tag == m[1]) { found = k; }
+        k = k + 1;
+    }
+    if (found < 0) { return; }
+    if (m[2] != 0) {
+        log_n("window refused, errno=", m[2]);
+        pws[found].used = 0;
+        return;
+    }
+    let is i64 as fd = sys.fd_recv(pws[main_w].chan);
+    if (fd < 0) { log_n("window channel missing, rc=", fd); pws[found].used = 0; return; }
+    pws[found].chan = fd;
+    log_n("window opened, kind=", pws[found].kind);
+    return;
+}
+
+// ---- input ---------------------------------------------------------------------------
+
+fn field_put(t as *u8, n as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < n && field_n < 250) { field[field_n] = t[k]; field_n = field_n + 1; k = k + 1; }
+    return;
+}
+
+fn text_input_state() as void {
+    let is *PW as p = &pws[main_w];
+    if (field_on == 1) {
+        wmp.msg_send(p.chan, wmp.MSG_TEXT_INPUT, 1 | (wmp.TI_PURPOSE_NORMAL << 8),
+                     wmp.pack_wh(caret_x(), field_y() + 2), wmp.pack_wh(2, 20));
+    } else {
+        wmp.msg_send(p.chan, wmp.MSG_TEXT_INPUT, 0, 0, 0);
+    }
+    return;
+}
+
+fn main_key(m as *i64) as void {
+    if (cp.key_pressed(m[2]) == 0) { return; }
+    let is i64 as k = m[1];
+    if (field_on == 1) {
+        if (k == ks.KEY_ESC) { field_on = 0; text_input_state(); log("field off"); }
+        else if (k == ks.KEY_BACKSPACE) {
+            while (field_n > 0) {
+                field_n = field_n - 1;
+                if ((cast(i64, field[field_n]) & 0xC0) != 0x80) { break; }
+            }
+            text_input_state();
+        } else if (k >= 0x20 && k < 0x110000) {
+            let is [4]u8 as e;
+            let is i64 as n = utf8.encode1(cast(i32, k), cast(*u8, &e[0]));
+            if (n > 0) { field_put(cast(*u8, &e[0]), n); }
+            text_input_state();
+        }
+        pws[main_w].dirty = 1;
+        return;
+    }
+    let is *PW as p = &pws[main_w];
+    if (k == 100) {                                   // d
+        open_window(K_DIALOG, wmp.ROLE_DIALOG, wmp.WF_MODAL, 0, 0, 0, 0, 0, 0, 0, 360, 110);
+    } else if (k == 110) {                            // n
+        open_window(K_SECOND, wmp.ROLE_TOPLEVEL, 0, 0, 0, 0, 0, 0, 0, 0, 420, 160);
+    } else if (k == 116) {                            // t
+        if (find_kind(K_TOOLTIP) >= 0) { close_window(find_kind(K_TOOLTIP)); }
+        else {
+            open_window(K_TOOLTIP, wmp.ROLE_TOOLTIP, 0, wmp.ANCHOR_BOTTOM_LEFT, wmp.ANCHOR_BOTTOM_RIGHT,
+                        wmp.ADJ_FLIP_Y | wmp.ADJ_SLIDE_X, GRID_X, GRID_Y, CW - 4, CH - 4, 160, 24);
+        }
+    } else if (k == 105) {                            // i
+        field_on = 1; text_input_state(); log("field on"); p.dirty = 1;
+    } else if (k == 97) {                             // a
+        animating = 1 - animating;
+        log_n("animating=", animating);
+        p.dirty = 1;
+    }
+    return;
+}
+
+fn main_pointer(m as *i64) as void {
+    let is *PW as p = &pws[main_w];
+    let is i64 as cell = grid_cell(m[2], m[3]);
+    if (cell != p.hover) { p.hover = cell; p.dirty = 1; }
+    let is i64 as want with mut = 0;
+    if (cell > 0) { want = cell; }
+    if (want != last_cursor) {
+        last_cursor = want;
+        wmp.msg_send(p.chan, wmp.MSG_SET_CURSOR, want, 0, 0);
+        log_n("cursor=", want);
+    }
+    if (m[0] == wmp.MSG_MOUSE_BTN && (wmp.mouse_buttons(m[1]) & 2) != 0) {
+        let is i64 as old = find_kind(K_MENU);
+        if (old >= 0) { close_window(old); }
+        open_window(K_MENU, wmp.ROLE_MENU, wmp.WF_GRAB, wmp.ANCHOR_TOP_LEFT, wmp.ANCHOR_BOTTOM_RIGHT,
+                    wmp.ADJ_FLIP_X | wmp.ADJ_FLIP_Y | wmp.ADJ_SLIDE_X | wmp.ADJ_SLIDE_Y,
+                    m[2], m[3], 1, 1, 170, MENU_ROWS * 22 + 4);
+    }
+    return;
+}
+
+fn menu_pointer(k as i64, m as *i64) as void {
+    let is *PW as p = &pws[k];
+    let is i64 as row with mut = (m[3] - 2) / 22;
+    if (m[2] < 0 || m[2] >= p.w || m[3] < 2 || row >= MENU_ROWS) { row = 0 - 1; }
+    if (row != p.hover) { p.hover = row; p.dirty = 1; }
+    if (m[0] == wmp.MSG_MOUSE_BTN && wmp.mouse_buttons(m[1]) == 0 && row >= 0) {
+        log_n("menu chose row ", row);
+        close_window(k);
+    }
+    return;
+}
+
+fn handle(k as i64, m as *i64) as void {
+    let is *PW as p = &pws[k];
+    if (m[0] == wmp.MSG_TEXT) { wmp.text_add(&p.tin, m); return; }
+    if (m[0] == wmp.MSG_WELCOME) {
+        let is i64 as wr = welcome(k, m);
+        if (wr != 0) { log_n("no surface, errno=", wr); }
+        return;
+    }
+    if (m[0] == wmp.MSG_RESIZE) {
+        p.w = m[1]; p.h = m[2]; p.dirty = 1;
+        log_n("resized w=", p.w);
+        return;
+    }
+    if (m[0] == wmp.MSG_FRAME) {
+        p.waiting = 0;
+        if (p.kind == K_MAIN && animating == 1) {
+            frames = frames + 1;
+            p.dirty = 1;
+            if (frames % 60 == 0) {
+                let is i64 as now = sys.time_ns();
+                if (t60 > 0) { log_n("ms for 60 frames: ", (now - t60) / 1000000); }
+                t60 = now;
+            }
+        }
+        return;
+    }
+    if (m[0] == wmp.MSG_CLOSE_REQ) {
+        // Each window closes on its own; the program ends with the last one.
+        log_n("closing, kind=", p.kind);
+        close_window(k);
+        return;
+    }
+    if (m[0] == wmp.MSG_POPUP_DONE) {
+        log_n("popup dismissed, kind=", p.kind);
+        close_window(k);
+        return;
+    }
+    if (m[0] == wmp.MSG_POPUP_PLACED) {
+        let is [96]u8 as b;
+        let is *u8 as s0 = "popup placed x=";
+        let is i64 as o with mut = 0;
+        while (s0[o] != cast(u8, 0)) { b[o] = s0[o]; o = o + 1; }
+        o = o + num(wmp.unpack_x(m[1]), cast(*u8, cast(i64, &b[0]) + o));
+        b[o] = cast(u8, 32); b[o+1] = cast(u8, 121); b[o+2] = cast(u8, 61); o = o + 3;
+        o = o + num(wmp.unpack_y(m[1]), cast(*u8, cast(i64, &b[0]) + o));
+        b[o] = cast(u8, 0);
+        log(cast(*u8, &b[0]));
+        return;
+    }
+    if (m[0] == wmp.MSG_FOCUS) { p.focus = m[1]; if (k == main_w) { log_n("main focus=", m[1]); } return; }
+    if (m[0] == wmp.MSG_WINDOW) { window_answer(m); return; }
+    if (m[0] == wmp.MSG_IME_PREEDIT) {
+        let is i64 as n with mut = 0;
+        let is *u8 as t = wmp.text_take(&p.tin, m[1], &n);
+        let is i64 as z with mut = 0;
+        while (z < n) { pre[z] = t[z]; z = z + 1; }
+        pre_n = n; pre_cur = m[2];
+        log_n("preedit bytes=", n);
+        pws[main_w].dirty = 1;
+        return;
+    }
+    if (m[0] == wmp.MSG_IME_COMMIT) {
+        let is i64 as n with mut = 0;
+        let is *u8 as t = wmp.text_take(&p.tin, m[1], &n);
+        field_put(t, n);
+        pre_n = 0;
+        log_n("commit bytes=", n);
+        text_input_state();
+        pws[main_w].dirty = 1;
+        return;
+    }
+    if (m[0] == wmp.MSG_KEY) {
+        if (k == main_w) { main_key(m); }
+        else if (cp.key_pressed(m[2]) == 1 && m[1] == ks.KEY_ESC) {
+            log_n("closed by Esc, kind=", p.kind);
+            close_window(k);
+        }
+        return;
+    }
+    if (m[0] == wmp.MSG_MOUSE_MOVE || m[0] == wmp.MSG_MOUSE_BTN) {
+        if (k == main_w) { main_pointer(m); }
+        else if (p.kind == K_MENU) { menu_pointer(k, m); }
+        if (m[0] == wmp.MSG_MOUSE_BTN && k != main_w && p.kind != K_MENU) { log_n("click in kind=", p.kind); }
+        if (m[0] == wmp.MSG_MOUSE_BTN && k == main_w) { log("click in main"); }
+        return;
+    }
+    return;
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    main_w = pw_alloc();
+    pws[main_w].kind = K_MAIN;
+    pws[main_w].chan = wmp.wm_fd();
+    if (pws[main_w].chan < 0) { return 1; }
+    log("start");
+    let is [24]i64 as pe;
+    let is [8]i64 as who;
+    let is [4]i64 as m;
+    while (1 == 1) {
+        let is i64 as n with mut = 0;
+        let is i64 as k with mut = 0;
+        while (k < MAXW) {
+            if (pws[k].used == 1 && pws[k].chan >= 0) {
+                if (pws[k].dirty == 1 || (k == main_w && animating == 1 && pws[k].waiting == 0)) {
+                    present(&pws[k]);
+                }
+                pe[n*3] = pws[k].chan; pe[n*3+1] = sys.POLL_READABLE; pe[n*3+2] = 0;
+                who[n] = k;
+                n = n + 1;
+            }
+            k = k + 1;
+        }
+        if (n == 0) { log("no window left"); return 0; }
+        sys.poll(&pe[0], n, 0 - 1);
+        let is i64 as e with mut = 0;
+        while (e < n) {
+            let is i64 as w = who[e];
+            if ((pe[e*3+2] & (sys.POLL_READABLE | sys.POLL_CLOSED | sys.POLL_ERROR)) != 0 && pws[w].used == 1) {
+                let is i64 as r = wmp.msg_read(pws[w].chan, &pws[w].fill, cast(*u8, &pws[w].acc[0]), &m[0]);
+                if (r < 0) {
+                    log_n("channel closed, kind=", pws[w].kind);
+                    sys.close(pws[w].chan);
+                    release(w);
+                } else if (r == 1) {
+                    handle(w, &m[0]);
+                }
+            }
+            e = e + 1;
+        }
+    }
+    return 0;
+}
