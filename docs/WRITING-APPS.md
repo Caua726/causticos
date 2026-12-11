@@ -238,8 +238,16 @@ in a new terminal with it as its argument. From a terminal, `fd` is
 
 A **text** window (a terminal, a TUI) uses the same protocol with
 `kind = 1` in `MSG_HELLO`: the segment then holds packed character cells rather
-than pixels, and the compositor renders the font. That is what `wterm` does, and
-it is why a terminal costs a few hundred KB instead of a full framebuffer.
+than pixels, and the compositor renders the font in 8x16 cells. A window of that
+kind costs a few hundred KB instead of a full framebuffer.
+
+`wterm` used to be one; it is on caustic-media's toolkit now (its own title
+bar, Noto Sans Mono, the system palette), and keeps its protocol-level work —
+keys as the keymap made them, the clipboard, drops, asking the window
+manager to end a process — through the backend's `set_first`, which shows a
+program every message before the toolkit, and `await_message`, which waits for
+one of a kind. Each row of its grid is a widget of its own, so output
+repaints the rows it changed.
 
 ---
 

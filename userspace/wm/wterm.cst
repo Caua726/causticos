@@ -1,6 +1,7 @@
-// wterm.cst — orchestrator (/wterm.cse). Imports state + per-domain modules;
-// owns main() and the per-sweep dispatchers. Module-level state lives
-// exclusively in wterm_state.cst; this file only orchestrates.
+// wterm.cst — orchestrator (/wterm.cse), a program on caustic-media's toolkit.
+// Imports state + per-domain modules; owns main() and the glue between the
+// terminal and the toolkit's window and loop (the end of this file says how).
+// Module-level terminal state lives in wterm_state.cst.
 use "wterm_state.cst" as s;
 use "wterm_grid.cst" as g;
 use "wterm_child.cst" as cli;
@@ -19,6 +20,19 @@ use "../lib/shexec/shexec.cst" as sx;
 use "../lib/netcli/netsvc.cst" as netsvc;
 use "../lib/sndcli/sndcli.cst" as sndcli;
 use "../lib/ttyproto/ttyproto.cst" as tty;
+use "../lib/look/look.cst" as lkc;
+use "../apps/look/look.cst" as look;
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/time.cst" as time;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/ui/text.cst" as txt;
+use "caustic-media/text/layout/model.cst" as tmodel;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/render/draw2d.cst" as draw2d;
+use "caustic-media/render/shapes2d.cst" as shapes;
+use "caustic-media/window/device.cst" as device;
+use "caustic-media/window/causticos/backend.cst" as cosb;
 
 // Forward one keystroke to the running child: the bytes a terminal sends for
 // it (keysym.term_bytes — a character as UTF-8, Ctrl+letter as its control
@@ -579,6 +593,12 @@ fn leave() as void {
         g._log("wterm: history: the disk did not answer; the last commands may be missing from /var/history\n");
     }
     wmp.msg_send(wmp.wm_fd(), wmp.MSG_CLOSE, 0, 0, 0);
+    // And the process ends: the window manager reaps it as a program that
+    // closed itself. The old loop ended when the window manager closed the
+    // channel; the toolkit's turns that into a request to close, which would
+    // be the jobs' to answer again, and the process stayed on — a shutdown
+    // waited for it until its grace ran out.
+    sys.exit(cast(i32, 0));
     return;
 }
 
@@ -791,73 +811,673 @@ fn handle_key_edit(t as *term.Term, keysym as i64, kb as i64) as void {
     return;
 }
 
-fn handle_msg(t as *term.Term, m as *i64) as void {
-    if (m[0] == wmp.MSG_FOCUS) {
-        if (s.win_focused != m[1]) {
-            s.win_focused = m[1];
-            g.show(t);
+// ---- the window, on caustic-media's toolkit --------------------------------
+//
+// The toolkit opens and draws the window, its title bar and frame, and runs
+// the loop. The terminal keeps what is its own: the grid (term.cst, cells
+// flattened into s.segcells by wterm_grid with the selection already shown),
+// its keys — the keymap's keysyms as the window manager sends them, so
+// layouts, AltGr and readline's chords work as they did — the clipboard, drops
+// and asking the window manager to end a process. Those messages it takes off
+// the channel before the toolkit sees them (_first, through the backend's
+// set_first); the pointer, focus and size it only looks at, and the toolkit
+// gets them too.
+//
+// Each row of the grid is a widget of its own, so output repaints the rows it
+// changed and no others. A row's text is laid out by the toolkit's text
+// service in the theme's monospaced face, a run of colours per row kept by
+// what the row holds (a scrolled screen finds its rows already laid out); a
+// character outside the face's monospaced range — braille, CJK, a symbol from
+// a fallback font — is drawn on its own at its cell, so nothing after it
+// slides. Colours are mapped as they are drawn: the default ones and the
+// sixteen ANSI ones are the system palette's (lib/look), and a change of
+// palette repaints what is already on the screen.
+
+let is ui.program.Program as prog with mut;
+let is term.Term as T with mut;
+
+let is i64 as MAXROWS with imut = 160;      // rows a window can show (VIS_MAX)
+let is f64 as PAD with imut = 6.0;
+
+struct Win {
+    a     as *ui.app.App;
+    hs    as *ui.host.Host;
+    win   as i64;
+    t     as *ui.tree.Tree;
+    bar   as i64;
+    view  as i64;
+    cw    as f64;      // a cell, logical pixels
+    ch    as f64;
+    gx    as f64;      // the grid's corner, window coordinates
+    gy    as f64;
+    cur_r as i64;      // the row the cursor was drawn on; -1
+    cur_c as i64;      // and its column
+    timer as i64;
+    in_after as i64;
+    ready as i64;      // history, jobs and the window are there
+    more_rows as i64;  // the grid needs row widgets it does not have yet
+    close_early as i64; // asked to close before they were
+}
+let is Win as wv with mut;
+let is [160]i64 as rows_w with mut;
+
+struct RowD { r as i64; }
+let is ui.tree.Kind as view_kind with mut;
+let is ui.tree.Kind as row_kind with mut;
+
+// ---- colours -----------------------------------------------------------------
+
+let is lkc.Look as _lk with mut;
+
+fn _relook() as void {
+    lkc.load(&_lk);
+    _runs_forget();
+    if (wv.view != 0) { ui.tree.invalidate_paint_subtree(wv.t, wv.view); }
+}
+
+// A cell's colour as the palette has it: the terminal's own colours and the
+// sixteen ANSI ones by role, anything else (256 colours, true colour) as is.
+fn _map(c as i64) as i64 {
+    if (c == cast(i64, s.C_BG)) { return lkc.color(&_lk, lkc.VIEW); }
+    if (c == cast(i64, s.C_TEXT)) { return lkc.color(&_lk, lkc.TEXT); }
+    if (c == cast(i64, s.C_PROMPT)) { return lkc.color(&_lk, lkc.SUCCESS); }
+    if (c == cast(i64, s.C_ERR)) { return lkc.color(&_lk, lkc.DANGER); }
+    if (c == cast(i64, s.C_DIM)) { return lkc.color(&_lk, lkc.DIM); }
+    if (c == cast(i64, s.C_TITLE)) { return lkc.color(&_lk, lkc.ACCENT); }
+    let is i64 as k with mut = 0;
+    while (k < 16) {
+        if (c == lkc.color_in(&_lk, lkc.DARK, lkc.ANSI + k) || c == _tango(k)) {
+            return lkc.color(&_lk, lkc.ANSI + k);
         }
-    } else if (m[0] == wmp.MSG_RESIZE) {
-        // What is on screen stays: the grid re-lays itself out at the new size
-        // (rows are cut at the new width, not re-wrapped; the view keeps its
-        // bottom). This used to clear the screen, and with it everything a
-        // resize, maximise or restore happened to fall on.
-        //
-        // The line being typed is the exception: its wrap depends on the width,
-        // so it is taken off first and put back after, wrapped anew. If the
-        // prompt no longer fits beside it, it starts again on the next row.
-        let is i64 as editing with mut = 0;
-        if (s.fg_job < 0) { editing = 1; }
-        if (editing == 1) { repl.lift(&s.rl, t); }
-        let is i64 as cx0 = t.cx;
-        term.resize(t, m[1] - 2 * wmp.TXT_PAD, m[2] - 2 * wmp.TXT_PAD);
-        if (editing == 1) {
-            if (t.cx != cx0) { term.putc(t, 0x0A); g.prompt(t); }
-            repl.reprint(&s.rl, t);
-        }
-        g.show(t);
-        g.send_size(t);
-        // the programs that lay out a screen and asked to hear of it
-        let is i64 as wk with mut = 0;
-        while (wk < jobs.max_jobs()) {
-            let is *jobs.Job as wj = jobs.get(wk);
-            if (wj.status == jobs.JOB_RUN && wj.tty_fd >= 0 && (wj.tty_catch & tty.EV_WINCH) != 0) {
-                tty.send_event(wj.tty_fd, tty.EV_WINCH, jobs.tty_owe(wk));
-            }
-            wk = wk + 1;
-        }
-    } else if (m[0] == wmp.MSG_CLOSE_REQ) {
-        // The window is being dismissed, so it goes, and every job this
-        // terminal started goes with it, background ones too: the wterm holds
-        // the only keys to them. Ending the job without ending the window (an
-        // old behaviour) left Super+Q doing nothing at an idle prompt. A job
-        // that asked to be told is told, and may keep the window (close_window).
-        if (s.close_wait_until == 0) { close_window(t); }
-    } else if (m[0] == wmp.MSG_MOUSE_BTN) {
-        // a=buttons|mods<<8, b=x, c=y, content-relative: made grid-relative here
-        mouse_btn(t, m[1], m[2] - wmp.TXT_PAD, m[3] - wmp.TXT_PAD);
-    } else if (m[0] == wmp.MSG_MOUSE_MOVE) {
-        mouse_move(t, m[1], m[2] - wmp.TXT_PAD, m[3] - wmp.TXT_PAD);
-    } else if (m[0] == wmp.MSG_CLIP_DATA) {
-        paste_start(t, m[1]);
-    } else if (m[0] == wmp.MSG_DRAG_ENTER) {
-        drop_answer(m[1]);
-    } else if (m[0] == wmp.MSG_DROP) {
-        drop_take(t, m[1], m[2]);
-    } else if (m[0] == wmp.MSG_MOUSE_WHEEL) {
-        forward_mouse_wheel(t, m[1], m[2] - wmp.TXT_PAD, m[3] - wmp.TXT_PAD); // a=delta
-    } else if (m[0] == wmp.MSG_KILL_RES && m[3] >= 0 && m[3] < jobs.max_jobs()) {
-        // The WM's answer to a kill a job asked for (tag = its slot); the job
-        // is waiting on its terminal channel for it.
-        let is *jobs.Job as kj = jobs.get(m[3]);
-        if (kj.status != jobs.JOB_FREE && kj.tty_fd >= 0) { tty.kill_reply(kj.tty_fd, m[1], m[2], jobs.tty_owe(m[3])); }
+        k = k + 1;
     }
-    return;
+    if (c == 0) { return lkc.color(&_lk, lkc.ANSI); }
+    return c;
+}
+
+// term.cst's sixteen (Tango), which the cells hold.
+fn _tango(k as i64) as i64 {
+    if (k == 0) { return 0x000000; }
+    if (k == 1) { return 0xcc0000; }
+    if (k == 2) { return 0x4e9a06; }
+    if (k == 3) { return 0xc4a000; }
+    if (k == 4) { return 0x3465a4; }
+    if (k == 5) { return 0x75507b; }
+    if (k == 6) { return 0x06989a; }
+    if (k == 7) { return 0xd3d7cf; }
+    if (k == 8) { return 0x555753; }
+    if (k == 9) { return 0xef2929; }
+    if (k == 10) { return 0x8ae234; }
+    if (k == 11) { return 0xfce94f; }
+    if (k == 12) { return 0x729fcf; }
+    if (k == 13) { return 0xad7fa8; }
+    if (k == 14) { return 0x34e2e2; }
+    return 0xeeeeec;
+}
+
+fn _rgb(c as i64) as math.color.Color { return math.color.hex(c); }
+
+// ---- laying rows out -----------------------------------------------------------
+
+// A cell the monospaced face draws in its column: Latin, Greek, Cyrillic,
+// punctuation, box drawing and blocks. The rest is drawn on its own.
+fn _basic(cp as i64) as i32 { return cast(i32, cp < 0x2600 && cp != term.CELL_WIDE_TAIL); }
+
+fn _utf8(cp as i64, o as *u8) as i64 {
+    if (cp < 0x80) { o[0] = cast(u8, cp); return 1; }
+    if (cp < 0x800) {
+        o[0] = cast(u8, 0xC0 | (cp >> 6)); o[1] = cast(u8, 0x80 | (cp & 0x3F));
+        return 2;
+    }
+    o[0] = cast(u8, 0xE0 | (cp >> 12)); o[1] = cast(u8, 0x80 | ((cp >> 6) & 0x3F));
+    o[2] = cast(u8, 0x80 | (cp & 0x3F));
+    return 3;
+}
+
+fn _mono(th as *ui.style.Theme) as txt.Style {
+    let is txt.Style as st = txt.style_of(th.fonts.mono_body);
+    st.family = th.fonts.mono;
+    return st;
+}
+
+// Laid-out rows, by what they hold: NRUNS of them, the one used longest ago
+// replaced. A row's key is a hash of its characters and colours.
+let is i64 as NRUNS with imut = 256;
+struct RowRun {
+    key  as i64;
+    used as i64;
+    ok   as i64;
+    run  as txt.Run;
+}
+let is [256]RowRun as runs with mut;
+let is i64 as run_clock with mut = 0;
+
+// Characters drawn on their own, by code point: one run each, in no colour of
+// its own (drawn in the cell's).
+let is i64 as NGLYPH with imut = 128;
+struct GlyphRun {
+    cp  as i64;
+    ok  as i64;
+    run as txt.Run;
+}
+let is [128]GlyphRun as glyphs with mut;
+
+fn _runs_forget() as void {
+    let is i64 as i with mut = 0;
+    while (i < NRUNS) { runs[i].ok = 0; i = i + 1; }
+    i = 0;
+    while (i < NGLYPH) { glyphs[i].ok = 0; i = i + 1; }
+}
+
+let is [640]u8 as row_text with mut;            // a row as UTF-8: MAXCOLS * 4
+let is [160]txt.Style as row_styles with mut;
+let is [160]tmodel.Span as row_spans with mut;
+
+// The run for the row whose cells are at cells, cols wide: found, or laid out
+// now. Null when the text service has none.
+fn _row_run(svc as *txt.Service, th as *ui.style.Theme, cells as *i64, cols as i64) as *txt.Run {
+    // The key: every character the row's run holds, and its colour.
+    let is i64 as key with mut = 0x6A09E667F3BCC908;
+    let is i64 as c with mut = 0;
+    while (c < cols) {
+        let is i64 as cell = cells[c];
+        let is i64 as cp with mut = term.cell_cp(cell);
+        if (_basic(cp) == 0 || cp == 0) { cp = 32; }
+        let is i64 as fg with mut = 0;
+        if (cp != 32) { fg = term.cell_fg(cell); }
+        key = (key ^ (cp | (fg << 21))) * 0x100000001B3;
+        c = c + 1;
+    }
+    key = key ^ cols;
+    run_clock = run_clock + 1;
+    let is i64 as old with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < NRUNS) {
+        if (runs[i].ok == 1 && runs[i].key == key) {
+            runs[i].used = run_clock;
+            return &runs[i].run;
+        }
+        if (runs[i].used < runs[old].used || runs[i].ok == 0) {
+            if (runs[old].ok == 1 || runs[i].ok == 0) { old = i; }
+        }
+        i = i + 1;
+    }
+    // Laid out: the text, a style for each stretch of one colour.
+    let is txt.Style as base = _mono(th);
+    let is i64 as n with mut = 0;
+    let is i64 as ns with mut = 0;
+    let is i64 as cur with mut = 0 - 1;
+    c = 0;
+    while (c < cols) {
+        let is i64 as cell = cells[c];
+        let is i64 as cp with mut = term.cell_cp(cell);
+        if (_basic(cp) == 0 || cp == 0) { cp = 32; }
+        let is i64 as fg = _map(term.cell_fg(cell));
+        if (cp != 32 && fg != cur) {
+            if (ns > 0) { row_spans[ns - 1].end = n; }
+            row_styles[ns] = base;
+            row_styles[ns].color = _rgb(fg);
+            row_spans[ns].start = n;
+            row_spans[ns].end = n;
+            row_spans[ns].style = ns;
+            ns = ns + 1;
+            cur = fg;
+        }
+        n = n + _utf8(cp, cast(*u8, &row_text[n]));
+        c = c + 1;
+    }
+    if (ns > 0) { row_spans[ns - 1].end = n; }
+    if (ns == 0) {
+        row_styles[0] = base;
+        ns = 1;
+    }
+    let is *RowRun as rr = &runs[old];
+    if (rr.ok == 0 && cast(i64, rr.run.block) == 0) { rr.run = txt.run(); }
+    let is tmodel.Params as pp = tmodel.params();
+    let is i32 as laid = txt.lay(svc, &rr.run, cast(*u8, &row_text[0]), n, cast(*txt.Style, &row_styles[0]), ns,
+                                 cast(*tmodel.Span, &row_spans[0]), ns, &pp);
+    if (laid == 0) { rr.ok = 0; return cast(*txt.Run, 0); }
+    rr.ok = 1;
+    rr.key = key;
+    rr.used = run_clock;
+    return &rr.run;
+}
+
+fn _glyph_run(svc as *txt.Service, th as *ui.style.Theme, cp as i64) as *txt.Run {
+    let is *GlyphRun as gr = &glyphs[cp % NGLYPH];
+    if (gr.ok == 1 && gr.cp == cp) { return &gr.run; }
+    if (gr.ok == 0 && cast(i64, gr.run.block) == 0) { gr.run = txt.run(); }
+    let is txt.Style as st = _mono(th);
+    let is [8]u8 as b;
+    let is i64 as n = _utf8(cp, cast(*u8, &b[0]));
+    let is tmodel.Params as pp = tmodel.params();
+    if (txt.lay_plain(svc, &gr.run, cast(*u8, &b[0]), n, &st, &pp) == 0) { gr.ok = 0; return cast(*txt.Run, 0); }
+    gr.ok = 1;
+    gr.cp = cp;
+    return &gr.run;
+}
+
+// The cell's size: the face's advance, and its line.
+fn _metrics(t as *ui.tree.Tree, w as i64) as void {
+    if (wv.cw > 0.0) { return; }
+    let is *txt.Service as svc = txt.of(t);
+    if (cast(i64, svc) == 0) { return; }
+    let is ui.style.Theme as th;
+    ui.widget.theme(t, w, &th);
+    let is txt.Style as st = _mono(&th);
+    let is txt.Run as rn = txt.run();
+    let is tmodel.Params as pp = tmodel.params();
+    if (txt.lay_plain(svc, &rn, "MMMMMMMMMM", 10, &st, &pp) == 0) { return; }
+    wv.cw = rn.width / 10.0;
+    wv.ch = cast(f64, cast(i64, rn.height + 0.999));
+    txt.run_close(&rn);
+}
+
+// ---- the grid's widgets ---------------------------------------------------------
+
+fn _cursor_row() as i64 {
+    if (T.cur_vis == 0 || T.view_off != 0 || s.win_focused == 0) { return 0 - 1; }
+    return T.cy;
+}
+
+// Placed by the grid (_view_arrange) wherever it says: no size of its own,
+// and no limit to the one it is given.
+fn _row_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    out.max_w = ui.layout.UNBOUNDED;
+    out.max_h = ui.layout.UNBOUNDED;
+}
+
+let is i64 as _said_ready with mut = 0;
+
+fn _row_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    let is *RowD as d = cast(*RowD, data);
+    let is i64 as r = d.r;
+    // Once, when the grid first shows: what a test (or anything that types
+    // into a new terminal) waits for, instead of guessing how long it takes.
+    if (_said_ready == 0 && wv.ready == 1) {
+        _said_ready = 1;
+        sys.write_serial(cast(*u8, "wterm: ready\n"), 13);
+    }
+    if (r < 0 || r >= T.rows || s.seg_base == 0) { return; }
+    let is *txt.Service as svc = txt.of(t);
+    if (cast(i64, svc) == 0) { return; }
+    let is i64 as cols = T.cols;
+    let is *i64 as cells = cast(*i64, s.segcells + r * cols * 8);
+    let is f64 as x0 = p.rect.x;
+    let is f64 as y0 = p.rect.y;
+    let is i64 as view_bg = lkc.color(&_lk, lkc.VIEW);
+    // Backgrounds other than the terminal's, a stretch at a time.
+    let is i64 as c with mut = 0;
+    while (c < cols) {
+        let is i64 as bg = _map(term.cell_bg(cells[c]));
+        if (bg != view_bg) {
+            let is i64 as e with mut = c + 1;
+            while (e < cols && _map(term.cell_bg(cells[e])) == bg) { e = e + 1; }
+            shapes.fill_rect(p.canvas, x0 + cast(f64, c) * wv.cw, y0, cast(f64, e - c) * wv.cw, wv.ch, _rgb(bg));
+            c = e;
+        } else {
+            c = c + 1;
+        }
+    }
+    let is i64 as cr = _cursor_row();
+    let is i64 as ccol with mut = 0 - 1;
+    if (cr == r) { ccol = T.cx; if (ccol >= cols) { ccol = cols - 1; } }
+    if (ccol >= 0) {
+        shapes.fill_rect(p.canvas, x0 + cast(f64, ccol) * wv.cw, y0, wv.cw, wv.ch, _rgb(lkc.color(&_lk, lkc.TEXT)));
+    }
+    let is *txt.Run as rn = _row_run(svc, p.theme, cells, cols);
+    if (cast(i64, rn) != 0) { txt.draw(svc, p.canvas, rn, x0, y0, _rgb(lkc.color(&_lk, lkc.TEXT))); }
+    // What the face does not draw in its column, each at its cell.
+    c = 0;
+    while (c < cols) {
+        let is i64 as cp = term.cell_cp(cells[c]);
+        if (cp != 0 && _basic(cp) == 0 && cp != term.CELL_WIDE_TAIL) {
+            let is *txt.Run as gr = _glyph_run(svc, p.theme, cp);
+            if (cast(i64, gr) != 0) {
+                txt.draw(svc, p.canvas, gr, x0 + cast(f64, c) * wv.cw, y0, _rgb(_map(term.cell_fg(cells[c]))));
+            }
+        }
+        c = c + 1;
+    }
+    // The cursor's character in the background's colour, over the block.
+    if (ccol >= 0) {
+        let is i64 as cp with mut = term.cell_cp(cells[ccol]);
+        if (cp != 0 && cp != 32 && cp != term.CELL_WIDE_TAIL) {
+            let is *txt.Run as cg = _glyph_run(svc, p.theme, cp);
+            if (cast(i64, cg) != 0) {
+                draw2d.push_clip(p.canvas, x0 + cast(f64, ccol) * wv.cw, y0, wv.cw, wv.ch);
+                txt.draw_in(svc, p.canvas, cg, x0 + cast(f64, ccol) * wv.cw, y0, _rgb(view_bg));
+                draw2d.pop_clip(p.canvas);
+            }
+        }
+    }
+}
+
+fn _view_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    _metrics(t, w);
+    out.min_w = wv.cw * 20.0 + PAD * 2.0;
+    out.min_h = wv.ch * 4.0 + PAD * 2.0;
+    out.pref_w = wv.cw * 80.0 + PAD * 2.0;
+    out.pref_h = wv.ch * 24.0 + PAD * 2.0;
+    out.max_w = ui.layout.UNBOUNDED;
+    out.max_h = ui.layout.UNBOUNDED;
+}
+
+fn _view_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    _metrics(t, w);
+    if (wv.cw <= 0.0) { return; }
+    let is i64 as cols with mut = cast(i64, (r.w - PAD * 2.0) / wv.cw);
+    let is i64 as nrows with mut = cast(i64, (r.h - PAD * 2.0) / wv.ch);
+    if (cols < 1) { cols = 1; }
+    if (nrows < 1) { nrows = 1; }
+    if (cols > s.GRID_STRIDE) { cols = s.GRID_STRIDE; }
+    if (nrows > MAXROWS) { nrows = MAXROWS; }
+    if (cols != T.cols || nrows != T.rows) { resize_to(cols, nrows); }
+    let is math.rect.Rect as wr = ui.layout.window_rect(t, w);
+    wv.gx = wr.x + PAD;
+    wv.gy = wr.y + PAD;
+    let is i64 as k with mut = 0;
+    while (k < nrows_w) {
+        let is math.rect.Rect as at with mut = math.rect.rect(0.0, 0.0, 0.0, 0.0);
+        if (k < T.rows) { at = math.rect.rect(PAD, PAD + cast(f64, k) * wv.ch, cast(f64, T.cols) * wv.cw, wv.ch); }
+        ui.layout.place(t, rows_w[k], &at);
+        k = k + 1;
+    }
+    // A grid taller than the rows made: more, laid out on the next pass.
+    if (T.rows > nrows_w) { wv.more_rows = 1; }
+}
+
+fn _view_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    draw2d.replace_rect(p.canvas, p.rect.x, p.rect.y, p.rect.w, p.rect.h, _rgb(lkc.color(&_lk, lkc.VIEW)));
+}
+
+// The grid at cols by rows, as a resize of the window used to make it: what is
+// on the screen stays; the line being typed is taken off, re-wrapped and put
+// back; the programs that asked are told.
+fn resize_to(cols as i64, nrows as i64) as void {
+    let is i64 as editing with mut = 0;
+    if (s.fg_job < 0) { editing = 1; }
+    if (editing == 1) { repl.lift(&s.rl, &T); }
+    let is i64 as cx0 = T.cx;
+    term.resize(&T, cols * term.GLYPH_W, nrows * term.GLYPH_H);
+    if (editing == 1) {
+        if (T.cx != cx0) { term.putc(&T, 0x0A); g.prompt(&T); }
+        repl.reprint(&s.rl, &T);
+    }
+    g.refresh_all(&T);
+    g.send_size(&T);
+    let is i64 as wk with mut = 0;
+    while (wk < jobs.max_jobs()) {
+        let is *jobs.Job as wj = jobs.get(wk);
+        if (wj.status == jobs.JOB_RUN && wj.tty_fd >= 0 && (wj.tty_catch & tty.EV_WINCH) != 0) {
+            tty.send_event(wj.tty_fd, tty.EV_WINCH, jobs.tty_owe(wk));
+        }
+        wk = wk + 1;
+    }
+}
+
+// ---- the window manager's messages --------------------------------------------
+
+// Window pixels into the grid's: cells of term.GLYPH_W by GLYPH_H from its
+// corner, which is what the selection and the mouse reports count in.
+fn _gx(x as i64) as i64 { return cast(i64, (cast(f64, x) - wv.gx) * cast(f64, term.GLYPH_W) / wv.cw); }
+fn _gy(y as i64) as i64 { return cast(i64, (cast(f64, y) - wv.gy) * cast(f64, term.GLYPH_H) / wv.ch); }
+
+fn _in_grid(x as i64, y as i64) as i32 {
+    let is f64 as fx = cast(f64, x);
+    let is f64 as fy = cast(f64, y);
+    return cast(i32, wv.cw > 0.0 && fx >= wv.gx - PAD && fy >= wv.gy - PAD
+                     && fx < wv.gx + cast(f64, T.cols) * wv.cw + PAD && fy < wv.gy + cast(f64, T.rows) * wv.ch + PAD);
+}
+
+// What the terminal does with message m; 1 when it took it from the toolkit.
+fn dispatch(m as *i64) as i32 {
+    let is i64 as k = m[0];
+    if (k == wmp.MSG_KEY) { handle_key(&T, m[1], m[2]); after(); return 1; }
+    if (k == wmp.MSG_CLIP_DATA) { paste_start(&T, m[1]); after(); return 1; }
+    if (k == wmp.MSG_DRAG_ENTER) { drop_answer(m[1]); return 1; }
+    if (k == wmp.MSG_DRAG_MOTION || k == wmp.MSG_DRAG_LEAVE) { return 1; }
+    if (k == wmp.MSG_DROP) { drop_take(&T, m[1], m[2]); after(); return 1; }
+    if (k == wmp.MSG_KILL_RES) {
+        // The WM's answer to a kill a job asked for (tag = its slot).
+        if (m[3] >= 0 && m[3] < jobs.max_jobs()) {
+            let is *jobs.Job as kj = jobs.get(m[3]);
+            if (kj.status != jobs.JOB_FREE && kj.tty_fd >= 0) { tty.kill_reply(kj.tty_fd, m[1], m[2], jobs.tty_owe(m[3])); }
+        }
+        return 1;
+    }
+    if (k == wmp.MSG_CLOSE_REQ) {
+        // Asked while still starting (the desktop powering off as the window
+        // opens): answered as soon as there is a terminal to close.
+        if (wv.ready == 0) { wv.close_early = 1; return 1; }
+        if (s.close_wait_until == 0) { close_window(&T); }
+        after();
+        return 1;
+    }
+    if (k == wmp.MSG_FOCUS) {
+        s.win_focused = cast(i64, m[1] != 0);
+        after();
+        return 0;
+    }
+    if (k == wmp.MSG_MOUSE_BTN) {
+        let is i64 as buttons = wmp.mouse_buttons(m[1]);
+        let is i64 as pressed = buttons & (0 - 1 - s.mouse_prev_btn);
+        // A press on the title bar is the toolkit's alone.
+        if (pressed != 0 && _in_grid(m[2], m[3]) == 0 && s.sel_state != 1) {
+            s.mouse_prev_btn = buttons;
+            return 0;
+        }
+        mouse_btn(&T, m[1], _gx(m[2]), _gy(m[3]));
+        after();
+        return 0;
+    }
+    if (k == wmp.MSG_MOUSE_MOVE) {
+        if (s.sel_state == 1 || (s.fg_job >= 0 && T.mouse_mode >= 2)) {
+            mouse_move(&T, m[1], _gx(m[2]), _gy(m[3]));
+            after();
+        }
+        return 0;
+    }
+    if (k == wmp.MSG_MOUSE_WHEEL) {
+        if (_in_grid(m[2], m[3]) == 1) {
+            forward_mouse_wheel(&T, m[1], _gx(m[2]), _gy(m[3]));
+            after();
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// Every message, before the toolkit (backend set_first). While the terminal
+// waits for an answer of its own (kill_via_wm), what it would act on is held,
+// in order, for after the answer.
+fn _first(user as *u8, chan as i64, m as *i64) as i32 {
+    if (chan != wmp.wm_fd()) { return 0; }
+    if (s.waiting == 1) {
+        let is i64 as k = m[0];
+        if (k == wmp.MSG_KEY || k == wmp.MSG_CLIP_DATA || k == wmp.MSG_DRAG_ENTER || k == wmp.MSG_DROP
+            || k == wmp.MSG_CLOSE_REQ || k == wmp.MSG_KILL_RES) {
+            if (s.held_tail - s.held_head < s.HELD_CAP) { cli.hold(m); }
+            return 1;
+        }
+        return 0;
+    }
+    return dispatch(m);
+}
+
+// The toolkit's own close (the title bar's button): the jobs go first, or a
+// job that asked to be told keeps the window (close_window).
+fn _on_close(user as *u8, h as i64) as i32 {
+    if (wv.ready == 0) { wv.close_early = 1; return 0; }
+    if (s.close_wait_until == 0) { close_window(&T); }
+    after();
+    return 0;
+}
+
+// ---- the jobs' descriptors in the toolkit's loop ---------------------------------
+
+let is [96]i64 as watched with mut;
+let is i64 as nwatched with mut = 0;
+
+fn _ready(user as *u8, fd as i64) as void { pass(); }
+fn _tick(user as *u8) as void { pass(); }
+
+fn _wanted(fd as i64) as i32 {
+    if (fd < 0) { return 0; }
+    if (fd == jobs.event_fd()) { return 1; }
+    let is i64 as j with mut = 0;
+    while (j < jobs.max_jobs()) {
+        let is *jobs.Job as jb = jobs.get(j);
+        if (jb.status != jobs.JOB_FREE && (jb.out_fd == fd || jb.tty_fd == fd)) { return 1; }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn _watch(fd as i64) as void {
+    if (fd < 0 || nwatched >= 96) { return; }
+    let is i64 as i with mut = 0;
+    while (i < nwatched) { if (watched[i] == fd) { return; } i = i + 1; }
+    if (ui.host.watch(wv.hs, fd, fn_ptr(_ready), cast(*u8, 0)) == 1) {
+        watched[nwatched] = fd;
+        nwatched = nwatched + 1;
+    }
+}
+
+// The toolkit waits on what the terminal reads: the job table's exit events,
+// and each job's output and terminal channel, as jobs come and go.
+fn sync_watches() as void {
+    let is i64 as i with mut = 0;
+    while (i < nwatched) {
+        if (_wanted(watched[i]) == 0) {
+            ui.host.unwatch(wv.hs, watched[i]);
+            nwatched = nwatched - 1;
+            watched[i] = watched[nwatched];
+        } else {
+            i = i + 1;
+        }
+    }
+    _watch(jobs.event_fd());
+    let is i64 as j with mut = 0;
+    while (j < jobs.max_jobs()) {
+        let is *jobs.Job as jb = jobs.get(j);
+        if (jb.status != jobs.JOB_FREE) {
+            _watch(jb.out_fd);
+            _watch(jb.tty_fd);
+        }
+        j = j + 1;
+    }
+    // Waiting for room (a paste, a reply a job's channel had none for, the
+    // history thread) or for a close's time: the toolkit only waits on
+    // reading, so a tick looks again while it lasts.
+    let is i64 as owes with mut = 0;
+    j = 0;
+    while (j < jobs.max_jobs()) {
+        if (jobs.get(j).status != jobs.JOB_FREE && jobs.get(j).tty_fd >= 0 && tty.owes(jobs.tty_owe(j)) == 1) { owes = 1; }
+        j = j + 1;
+    }
+    let is i64 as need = cast(i64, paste_wants_room() >= 0 || owes == 1 || repl.sync_waiting(&s.hs) == 1
+                                   || s.close_wait_until > 0);
+    if (need == 1 && wv.timer == 0) {
+        wv.timer = ui.timer.add(ui.app.timers(wv.a), time.now_ms(), 15, 15, fn_ptr(_tick), cast(*u8, 0));
+    } else if (need == 0 && wv.timer != 0) {
+        ui.timer.cancel(ui.app.timers(wv.a), wv.timer);
+        wv.timer = 0;
+    }
+}
+
+fn _readable(fd as i64) as i32 {
+    let is [3]i64 as e;
+    e[0] = fd; e[1] = sys.POLL_READABLE | sys.POLL_WRITABLE; e[2] = 0;
+    sys.poll(&e[0], 1, 0);
+    return cast(i32, (e[2] & (sys.POLL_READABLE | sys.POLL_CLOSED)) != 0);
+}
+
+// One sweep of what the old loop did after its poll, without waiting: output
+// into the grid (up to 32 KiB a job, then the toolkit draws and comes back),
+// size questions answered, exits collected, a close and a paste moved on.
+fn pass() as void {
+    if (repl.sync_waiting(&s.hs) == 1) {
+        let is [3]i64 as he;
+        he[0] = repl.sync_fd(&s.hs); he[1] = sys.POLL_WRITABLE; he[2] = 0;
+        sys.poll(&he[0], 1, 0);
+        if ((he[2] & sys.POLL_WRITABLE) != 0) { repl.sync(&s.hs, &s.rl); }
+    }
+    let is i64 as j with mut = 0;
+    while (j < jobs.max_jobs()) {
+        let is *jobs.Job as jb = jobs.get(j);
+        if (jb.status != jobs.JOB_FREE && jb.out_fd >= 0) {
+            let is i64 as k with mut = 0;
+            while (k < 128 && jb.out_fd >= 0 && _readable(jb.out_fd) == 1) {
+                if (cli.pump_job(&T, j) == 1) { k = 128; }
+                k = k + 1;
+            }
+        }
+        if (jb.status != jobs.JOB_FREE && jb.tty_fd >= 0) {
+            let is *i64 as tow = jobs.tty_owe(j);
+            if (_readable(jb.tty_fd) == 1) {
+                let is i64 as kp with mut = 0;
+                let is i64 as ar = tty.answer(jb.tty_fd, &jb.tty_fill, jobs.tty_acc(j), T.cols, T.rows, &jb.tty_catch, &kp, tow);
+                if (ar < 0) { sys.close(jb.tty_fd); jb.tty_fd = 0 - 1; }
+                else if (ar == 1) { kill_for_job(j, kp); }
+            }
+            if (jb.tty_fd >= 0 && tty.owes(tow) == 1) { tty.flush(jb.tty_fd, tow); }
+        }
+        j = j + 1;
+    }
+    if (jobs.event_fd() >= 0 && _readable(jobs.event_fd()) == 1) { jobs.poll_events(); }
+    j = 0;
+    while (j < jobs.max_jobs()) {
+        if (jobs.get(j).status == jobs.JOB_DONE) { finish_job(&T, j); }
+        j = j + 1;
+    }
+    close_check();
+    paste_pump(&T);
+    after();
+}
+
+// After anything the terminal did: held messages handled, the rows it changed
+// repainted, the title and the watched descriptors brought up to date.
+fn after() as void {
+    if (wv.in_after == 1 || wv.view == 0) { return; }
+    wv.in_after = 1;
+    let is [4]i64 as m;
+    while (s.waiting == 0 && cli.unhold(&m[0]) == 1) { dispatch(&m[0]); }
+    wv.in_after = 0;
+    if (wv.more_rows == 1) {
+        wv.more_rows = 0;
+        _rows_to(T.rows);
+        ui.tree.invalidate_layout(wv.t, wv.view);
+        g.refresh_all(&T);
+    }
+    if (s.pend_on == 1) {
+        let is i64 as r with mut = s.pend_r0;
+        while (r < s.pend_r1 && r < nrows_w) { ui.tree.invalidate_paint(wv.t, rows_w[r]); r = r + 1; }
+        s.pend_on = 0;
+    }
+    // The cursor's row, and the one it left.
+    let is i64 as cr = _cursor_row();
+    let is i64 as cc = T.cx;
+    if (cr != wv.cur_r || cc != wv.cur_c) {
+        if (wv.cur_r >= 0 && wv.cur_r < nrows_w) { ui.tree.invalidate_paint(wv.t, rows_w[wv.cur_r]); }
+        if (cr >= 0 && cr < nrows_w) { ui.tree.invalidate_paint(wv.t, rows_w[cr]); }
+        wv.cur_r = cr;
+        wv.cur_c = cc;
+    }
+    if (s.title_dirty == 1) {
+        s.title_dirty = 0;
+        ui.app.set_title(wv.a, wv.win, cast(*u8, &s.title[0]), s.title_n);
+        ui.titlebar.set_title(wv.t, wv.bar, cast(*u8, &s.title[0]), s.title_n);
+    }
+    sync_watches();
 }
 
 // A job asked its terminal to end a process for the user (ttyproto). One this
 // terminal started it ends itself; anything else is the WM's to end, and the
-// WM answers on its own time (handle_msg, MSG_KILL_RES).
+// WM answers on its own time (dispatch, MSG_KILL_RES).
 fn kill_for_job(slot as i64, pid as i64) as void {
     let is *jobs.Job as kj = jobs.get(slot);
     if (sys.kill(pid) == 0) {
@@ -868,60 +1488,102 @@ fn kill_for_job(slot as i64, pid as i64) as void {
     return;
 }
 
-fn main(argc as i64, argv as *u8) as i32 {
-    let is [4]i64 as welcome_m;
-    let is i64 as got with mut = 0;
-    while (got != 1) {
-        got = wmp.msg_read(wmp.wm_fd(), &s.cmd_fill, cast(*u8, &s.cmd_acc[0]), &welcome_m[0]);
-        if (got < 0) { return 1; }
-    }
-    if (welcome_m[0] != wmp.MSG_WELCOME) { return 1; }
-    let is i64 as win_w = wmp.unpack_w(welcome_m[3]);
-    let is i64 as win_h = wmp.unpack_h(welcome_m[3]);
+fn _new_term(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    wmp.msg_send(wmp.wm_fd(), wmp.MSG_SPAWN_REQ, 0, 0, 0);
+}
 
-    // The most rows a window on this screen can show: the text segment the
-    // compositor reads holds that many, and the ring that many more than the
-    // scrollback. The segment used to be as big as the whole ring.
-    let is i64 as vis_max = welcome_m[2] / 16 + 1;
-    s.seg_cap_cells = s.GRID_STRIDE * vis_max;
-    let is i64 as npages with mut = (8 + s.seg_cap_cells) * 8;
-    npages = (npages + 4095) / 4096;
-    let is i64 as seg = sys.seg_create(npages, 0);
-    if (seg < 0) { return 2; }
-    let is i64 as va = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg);
-    if (va < 0) { return 2; }
+// Row widgets for the first n rows: made as the grid first needs them, never
+// let go (a window made smaller and larger again has them). The toolkit walks
+// every widget each frame; 160 of them for a grid of 24 rows was most of it.
+let is i64 as nrows_w with mut = 0;
+
+fn _rows_to(n as i64) as void {
+    while (nrows_w < n && nrows_w < MAXROWS) {
+        rows_w[nrows_w] = ui.tree.create(wv.t, &row_kind, wv.view);
+        let is *RowD as d = cast(*RowD, ui.tree.data(wv.t, rows_w[nrows_w]));
+        d.r = nrows_w;
+        nrows_w = nrows_w + 1;
+    }
+}
+
+fn build() as void {
+    let is *ui.tree.Tree as t = wv.t;
+    view_kind = ui.widget.kind("wterm-grid", 8);
+    view_kind.measure = fn_ptr(_view_measure);
+    view_kind.arrange = fn_ptr(_view_arrange);
+    view_kind.paint = fn_ptr(_view_paint);
+    view_kind.role = ui.access.ROLE_TEXT;
+    row_kind = ui.widget.kind("wterm-row", sizeof(RowD));
+    row_kind.measure = fn_ptr(_row_measure);
+    row_kind.paint = fn_ptr(_row_paint);
+    // The window's own title bar: the title is what runs, and a button for
+    // another terminal.
+    let is i64 as deco = ui.decoration.create(t, ui.tree.root(t));
+    ui.app.set_decoration(wv.a, wv.win, deco);
+    wv.bar = ui.decoration.header_of(t, deco);
+    ui.titlebar.set_buttons(t, wv.bar, ui.titlebar.BTN_ALL);
+    let is i64 as plus = ui.button(t, ui.titlebar.start(t, wv.bar), "+");
+    ui.button.set_variant(t, plus, ui.button.FLAT);
+    ui.on(t, plus, ui.signal.CLICKED, fn_ptr(_new_term));
+    wv.view = ui.tree.create(t, &view_kind, ui.decoration.content_of(t, deco));
+    ui.layout.set_stretch(t, wv.view, 1.0, 1.0);
+    _rows_to(48);
+    ui.tree.set_focusable(t, wv.view, 1);
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        sys.write_serial(cast(*u8, "wterm: no fonts on this system\n"), 31);
+        return 1;
+    }
+    wv.cur_r = 0 - 1;
+    wv.a = ui.program.app(&prog);
+    wv.hs = ui.program.host(&prog);
+    lkc.load(&_lk);
+    look.follow(wv.a, wv.hs, 0, cast(i64, fn_ptr(_relook)));
+    _runs_forget();
+
+    // The cells the rows are drawn from: wterm_grid flattens into them.
+    let is i64 as cap_cells = s.GRID_STRIDE * MAXROWS;
+    let is i64 as seg_bytes = (8 + cap_cells) * 8;
+    let is i64 as va = cast(i64, mem.core.mmap_anon(seg_bytes));
+    if (va <= 0) { return 2; }
     s.seg_base = va;
     s.segcells = va + 8 * 8;
-    if (sys.fd_send(wmp.wm_fd(), seg) != 0) { return 3; }
-    wmp.msg_send(wmp.wm_fd(), wmp.MSG_HELLO, npages, s.GRID_STRIDE * 8,
-                 wmp.hello_c(wmp.PROTO_VER, wmp.SURFACE_TEXT));
-    cli.set_idle_title();
+    s.seg_cap_cells = cap_cells;
 
-    s.grid_rows = s.SCROLLBACK + vis_max;
+    s.grid_rows = s.SCROLLBACK + MAXROWS;
     let is i64 as gbytes = ((s.GRID_STRIDE * s.grid_rows * 8 + 4095) / 4096) * 4096;
     let is i64 as gva = sys.reserve(0, gbytes, sys.PROT_READ | sys.PROT_WRITE);
     if (gva < 0) { return 2; }
-    let is term.Term as t = term.init_text(win_w - 2 * wmp.TXT_PAD, win_h - 2 * wmp.TXT_PAD);
-    if (term.attach_grid_lazy(&t, cast(*i64, gva), s.GRID_STRIDE, s.grid_rows) != 0) { return 2; }
-    // Long lines copy back whole only with the rows marked; without (a
-    // screen taller than the array covers) copying still works, a newline
-    // at every wrap.
-    term.attach_wraps(&t, cast(*u8, &s.wraps[0]), 4096);
+    T = term.init_text(80 * term.GLYPH_W, 24 * term.GLYPH_H);
+    if (term.attach_grid_lazy(&T, cast(*i64, gva), s.GRID_STRIDE, s.grid_rows) != 0) { return 2; }
+    term.attach_wraps(&T, cast(*u8, &s.wraps[0]), 4096);
+
+    // Before the window opens: what the window manager says while it does
+    // (a close, as the desktop powers off) is the terminal's to hear.
+    cosb.set_first(fn_ptr(_first), cast(*u8, 0));
+    ui.host.set_on_close(wv.hs, fn_ptr(_on_close), cast(*u8, 0));
+    wv.win = ui.app.window_open(wv.a, 740.0, 470.0);
+    wv.t = ui.app.tree(wv.a, wv.win);
+    let is *device.Window as nw = ui.host.native(wv.hs, wv.win);
+    if (cast(i64, nw) != 0) { s.cos_win = cast(i64, &nw.cos_win); }
+    build();
+
     // The program's name, as the launcher and `ps` show it, and the system's.
-    g._col(&t, s.C_TITLE);
-    g.puts(&t, "wterm \xe2\x80\x94 CausticOS terminal\n");
-    g._col(&t, s.C_DIM);
-    g.hline(&t, 26); g.puts(&t, "\n");
-    g.puts(&t, "'help' for commands, 'exit' to close\n\n");
-    g._col(&t, s.C_TEXT);
-    g.prompt(&t);
-    g.show(&t);
+    g._col(&T, s.C_TITLE);
+    g.puts(&T, "wterm \xe2\x80\x94 CausticOS terminal\n");
+    g._col(&T, s.C_DIM);
+    g.hline(&T, 26); g.puts(&T, "\n");
+    g.puts(&T, "'help' for commands, 'exit' to close\n\n");
+    g._col(&T, s.C_TEXT);
+    g.prompt(&T);
+    g.show(&T);
 
     if (repl.init(&s.rl) != 0) {
         g._log("wterm: no memory for the line editor\n");
-        g.err(&t, "wterm: no memory for the line editor\n");
-        g.show(&t);
-        sys.exit(cast(i32, 1));
+        return 1;
     }
     sys.mkdir("/var");
     repl.file_load(&s.rl, cast(*u8, "/var/history"));
@@ -930,9 +1592,6 @@ fn main(argc as i64, argv as *u8) as i32 {
     }
     jobs.init();
     bi.init();
-    // The gates the WM handed down, for shexec to pass to every command typed
-    // here. A terminal uses neither the network nor the mixer itself, so it is
-    // no client of either: it used to become one of both at start.
     if (netsvc.gate() < 0) {
         sys.write_serial(cast(*u8, "wterm: no netd, offline\n"), 24);
     }
@@ -940,8 +1599,8 @@ fn main(argc as i64, argv as *u8) as i32 {
         sys.write_serial(cast(*u8, "wterm: no soundd, unmixed\n"), 26);
     }
     bi.bind_repl(&s.rl);
+    cli.set_idle_title();
     // The WM-selected image is literal argv data, not a typed shell command.
-    // Start it through the ordinary job machinery without the editor's limits.
     if (argc >= 2) {
         let is *u8 as cmd = cast(*u8, cast(*i64, argv)[1]);
         let is i64 as cn = repl.slen(cmd);
@@ -952,163 +1611,18 @@ fn main(argc as i64, argv as *u8) as i32 {
             an = repl.slen(arg);
         }
         if (cn > 0) {
-            term.puts(&t, cmd, cn);
-            if (an > 0) { term.putc(&t, 32); term.puts(&t, arg, an); }
-            term.putc(&t, 10);
-            r.run_program_arg(&t, cmd, cn, arg, an);
-            if (s.fg_job < 0) { g.prompt(&t); }
-            g.show(&t);
+            term.puts(&T, cmd, cn);
+            if (an > 0) { term.putc(&T, 32); term.puts(&T, arg, an); }
+            term.putc(&T, 10);
+            r.run_program_arg(&T, cmd, cn, arg, an);
+            if (s.fg_job < 0) { g.prompt(&T); }
+            g.show(&T);
         }
     }
-    // The fixed entries (the WM channel or the keyboard, exit events, a paste
-    // waiting on its program, the history thread wanting room), then one per
-    // running job's output and one per job asking the terminal its size
-    // (ttyproto). The buffer is the job table's (jobs.poll_buf): it grows
-    // with it.
-    while (1 == 1) {
-        let is *i64 as pe = jobs.poll_buf();
-        let is i64 as n with mut = 0;
-        // WRITABLE only matters when a commit is waiting for room. Asking for
-        // it unconditionally would report ready every pass and spin; asking
-        // for it NEVER (which is what this did) meant the deferred commit was
-        // tested against a bit the kernel masks out of an unrequested poll —
-        // so a commit put off for a full channel was never sent at all.
-        let is i64 as wmwant with mut = sys.POLL_READABLE;
-        if (s.pend_on == 1) { wmwant = wmwant | sys.POLL_WRITABLE; }
-        pe[0] = wmp.wm_fd(); pe[1] = wmwant; pe[2] = 0;
-        n = 1;
-        let is i64 as ev_e with mut = 0 - 1;
-        if (jobs.event_fd() >= 0) {
-            pe[n*3+0] = jobs.event_fd(); pe[n*3+1] = sys.POLL_READABLE; pe[n*3+2] = 0;
-            ev_e = n; n = n + 1;
-        }
-        // The job table is sparse, so remember which entry maps to which slot.
-        let is *i64 as slot_of_entry = jobs.poll_map();
-        let is i64 as njp with mut = 0;
-        let is i64 as je0 = n;                  // the first job entry
-        let is i64 as jj with mut = 0;
-        while (jj < jobs.max_jobs()) {
-            if (jobs.get(jj).status != jobs.JOB_FREE && jobs.get(jj).out_fd >= 0) {
-                pe[n*3+0] = jobs.get(jj).out_fd;
-                pe[n*3+1] = sys.POLL_READABLE;
-                pe[n*3+2] = 0;
-                slot_of_entry[njp] = jj;
-                njp = njp + 1;
-                n = n + 1;
-            }
-            jj = jj + 1;
-        }
-        let is *i64 as tty_slot = cast(*i64, cast(i64, jobs.poll_map()) + jobs.max_jobs() * 8);
-        let is i64 as ntp with mut = 0;
-        let is i64 as te0 = n;
-        jj = 0;
-        while (jj < jobs.max_jobs()) {
-            if (jobs.get(jj).status != jobs.JOB_FREE && jobs.get(jj).tty_fd >= 0) {
-                pe[n*3+0] = jobs.get(jj).tty_fd;
-                pe[n*3+1] = sys.POLL_READABLE;
-                // Room for what it could not be sent yet (ttyproto.flush).
-                if (tty.owes(jobs.tty_owe(jj)) == 1) { pe[n*3+1] = sys.POLL_READABLE | sys.POLL_WRITABLE; }
-                pe[n*3+2] = 0;
-                tty_slot[ntp] = jj;
-                ntp = ntp + 1;
-                n = n + 1;
-            }
-            jj = jj + 1;
-        }
-        // Block until something arrives. This asked for a timeout of ZERO —
-        // never blocking — so the terminal spun a whole core forever whether
-        // or not anything was happening (measured: 95% with one process
-        // printing once a second). Nothing in this loop is periodic: keys
-        // arrive on the WM channel, output on a job's fd, exits on the event
-        // fd, and all three wake a blocked poll.
-        // A close waiting on its jobs needs waking when the wait is over.
-        let is i64 as ptmo with mut = 0 - 1;
-        if (s.close_wait_until > 0) {
-            ptmo = s.close_wait_until - sys.time_ns();
-            if (ptmo < 0) { ptmo = 0; }
-        }
-        // A paste waiting for its program to read: woken when there is room.
-        let is i64 as pw = paste_wants_room();
-        if (pw >= 0) {
-            pe[n*3+0] = pw; pe[n*3+1] = sys.POLL_WRITABLE; pe[n*3+2] = 0;
-            n = n + 1;
-        }
-        // History lines the thread had no room for yet: woken when it has.
-        let is i64 as hist_e with mut = 0 - 1;
-        if (repl.sync_waiting(&s.hs) == 1) {
-            pe[n*3+0] = repl.sync_fd(&s.hs); pe[n*3+1] = sys.POLL_WRITABLE; pe[n*3+2] = 0;
-            hist_e = n; n = n + 1;
-        }
-        // A full input batch can leave held messages but no channel bytes.
-        if (s.held_head < s.held_tail) { ptmo = 0; }
-        sys.poll(pe, n, ptmo);
-        if (hist_e >= 0 && (pe[hist_e*3+2] & sys.POLL_WRITABLE) != 0) { repl.sync(&s.hs, &s.rl); }
-
-        let is i64 as pk with mut = 0;
-        while (pk < njp) {
-            if ((pe[(je0 + pk)*3+2] & sys.POLL_READABLE) != 0) { cli.pump_job(&t, slot_of_entry[pk]); }
-            pk = pk + 1;
-        }
-        // A job asking how big the terminal is waits for the answer.
-        pk = 0;
-        while (pk < ntp) {
-            let is *jobs.Job as tj = jobs.get(tty_slot[pk]);
-            let is *i64 as tow = jobs.tty_owe(tty_slot[pk]);
-            if ((pe[(te0 + pk)*3+2] & (sys.POLL_READABLE | sys.POLL_CLOSED)) != 0) {
-                let is i64 as kp with mut = 0;
-                let is i64 as ar = tty.answer(tj.tty_fd, &tj.tty_fill, jobs.tty_acc(tty_slot[pk]), t.cols, t.rows, &tj.tty_catch, &kp, tow);
-                if (ar < 0) { sys.close(tj.tty_fd); tj.tty_fd = 0 - 1; }
-                else if (ar == 1) { kill_for_job(tty_slot[pk], kp); }
-            }
-            if (tj.tty_fd >= 0 && tty.owes(tow) == 1) { tty.flush(tj.tty_fd, tow); }
-            pk = pk + 1;
-        }
-        if (ev_e >= 0 && (pe[ev_e*3+2] & sys.POLL_READABLE) != 0) { jobs.poll_events(); }
-        jj = 0;
-        while (jj < jobs.max_jobs()) {
-            if (jobs.get(jj).status == jobs.JOB_DONE) { finish_job(&t, jj); }
-            jj = jj + 1;
-        }
-        close_check();
-        paste_pump(&t);
-
-        // Drain ready WM input in order, but yield to job output after a
-        // bounded batch. Poll before each read: an empty channel blocks.
-        // A handler may hold messages while waiting for a kill reply; those
-        // stay ahead of anything still in the channel.
-        let is [4]i64 as m;
-        let is [3]i64 as wm_pe;
-        let is i64 as wm_got with mut = pe[2];
-        let is i64 as wm_reads with mut = 0;
-        while (wm_reads < 64) {
-            let is i64 as ready with mut = cli.unhold(&m[0]);
-            if (ready == 0) {
-                if ((wm_got & sys.POLL_READABLE) == 0) { break; }
-                ready = wmp.msg_read(wmp.wm_fd(), &s.cmd_fill, cast(*u8, &s.cmd_acc[0]), &m[0]);
-                if (ready < 0) { return 0; }
-            }
-            if (ready == 1) {
-                if (m[0] == wmp.MSG_KEY) { handle_key(&t, m[1], m[2]); }
-                else { handle_msg(&t, &m[0]); }
-            }
-            wm_reads = wm_reads + 1;
-            wm_pe[0] = wmp.wm_fd(); wm_pe[1] = sys.POLL_READABLE; wm_pe[2] = 0;
-            sys.poll(&wm_pe[0], 1, 0);
-            wm_got = wm_pe[2];
-        }
-
-        if (s.pend_on == 1 && (pe[0*3+2] & sys.POLL_WRITABLE) != 0) {
-            let is i64 as nrows = s.pend_r1 - s.pend_r0;
-            // a=row0, b=0 — the protocol's text form (wmproto.cst). This sent
-            // the row in `b` and zero in `a`, so the window manager, reading
-            // a as the first dirty row, damaged the TOP of the window every
-            // time however far down the change actually was. Output near the
-            // top redrew and output anywhere else did not, which is exactly
-            // what "sometimes it doesn't render" looks like.
-            wmp.msg_send(wmp.wm_fd(), wmp.MSG_COMMIT, s.pend_r0, 0,
-                         wmp.pack_wh(nrows, 0));
-            s.pend_on = 0;
-        }
-    }
+    wv.ready = 1;
+    if (wv.close_early == 1 && s.close_wait_until == 0) { close_window(&T); }
+    after();
+    ui.program.run(&prog);
+    ui.program.close(&prog);
     return 0;
 }

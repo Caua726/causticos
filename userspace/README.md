@@ -7,7 +7,7 @@ full-screen shell, `dev` is the desktop plus the toolchain.
 
 | directory | what is in it |
 |---|---|
-| `wm/` | the desktop: `compositor.cst` (the `/init` of the desktop profile — owns the framebuffer and the input devices), `wm.cst` (the window manager it starts: geometry, focus, decorations, taskbar, launcher), `wterm.cst` (the terminal) |
+| `wm/` | the desktop: `compositor.cst` (the `/init` of the desktop profile — owns the framebuffer and the input devices), `wm.cst` (the window manager it starts: geometry, focus, decorations, taskbar, launcher), `wterm.cst` (the terminal, on caustic-media's toolkit) |
 | `apps/` | programs on caustic-media's toolkit: `launcher`, `files` (the file manager), `imgview` (the image viewer); `look/` turns the system palette into the toolkit's theme |
 | `shell/` | `shell.cst` — the shell. Full screen it is the `/init` of the `shell` profile; on the desktop it runs inside `wterm` |
 | `editors/` | `vic` (a text editor), `hexedit`, `pager` |

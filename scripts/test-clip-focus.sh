@@ -114,24 +114,30 @@ def pointer(x, y, down=None):
 qmp('qmp_capabilities')
 
 # A terminal, maximised so the word lands at a known place: the sixth text row
-# (the four-line banner, then the command), from the left edge — an 8x16 font,
-# 4 px inside a content area that starts under the 22 px title bar.
+# (the four-line banner, then the command), from the left edge. The terminal
+# draws its own 40 px title bar (caustic-media's toolkit), and its grid starts
+# 6 px inside what is under it, in cells of 8.4 x 20 px (Noto Sans Mono at
+# 14 px): the sixth row is y 146..166, the seventh cell ends at x 64.8.
 before = len(lines('proc: created'))
+ready_before = len(lines('wterm: ready'))
 keys('meta_l', 'ret')
 wait_for('proc: created', before + 1, 30, 'Super+Enter did not start a terminal')
-time.sleep(2.5)
+# The terminal says when its grid first shows; how long that takes depends on
+# how loaded the machine is (ten of these run at once in test-userspace).
+wait_for('wterm: ready', ready_before + 1, 30, 'the terminal never showed its grid')
+time.sleep(.5)
 keys('meta_l', 'equal')
 time.sleep(1.5)
 type_text('echo hunter2\n')
 time.sleep(2)
 # Dragging over the seven cells selects them, and letting go copies them. The
 # end of a selection is the cell boundary nearest the pointer, so the drag ends
-# just past the seventh cell (x 53..60), not inside it.
-pointer(6, 113)
-pointer(6, 113, True)
-pointer(32, 113)
-pointer(62, 113)
-pointer(62, 113, False)
+# just past the seventh cell, not inside it.
+pointer(8, 156)
+pointer(8, 156, True)
+pointer(36, 156)
+pointer(66, 156)
+pointer(66, 156, False)
 time.sleep(1)
 
 keys('meta_l', 'spc')
