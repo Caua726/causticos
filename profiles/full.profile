@@ -4,3 +4,7 @@
 #   caustic-mk run run -- --profile full
 
 include dev
+
+# Twenty landscape photos to try the image viewer on, when assets/photos has
+# been filled (they are not in the repository: CREDITS.tsv says whose they are).
+opt mirror assets/photos /photos
