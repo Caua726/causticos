@@ -10,9 +10,8 @@
 # Nothing here is `opt`. A dev image without its compiler, or with a compiler
 # that does not match its /std, is the failure this profile exists to rule out.
 #
-# Memory: the 64M default compiles small programs (`run /greet.cst`). Rebuilding
-# the compiler itself takes about 121 MB at its low point — boot with 256M for
-# that (`caustic-mk run run -- --profile dev -m 256M`).
+# Memory: rebuilding the compiler itself takes about 121 MB at its low point;
+# the desktop's `memory 256M`, included, covers it.
 
 include desktop
 

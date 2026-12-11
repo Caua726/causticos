@@ -1,5 +1,6 @@
 # desktop — the default. The system as it actually is: compositor, window
-# manager, terminal, launcher, and the tools.
+# manager, terminal, launcher, the tools, and the programs on caustic-media's
+# toolkit (the file manager and the image viewer) with their fonts.
 #
 # /init is the COMPOSITOR, not the window manager. The compositor is the
 # mechanism half — it owns the framebuffer and the input devices and hands the
@@ -24,3 +25,22 @@ bin  wmprobe
 # saved layout. The directory has to exist for either to work.
 file userspace/wm/wm.default.cst  /etc/wm.cst
 dir  /var/wm
+
+# The toolkit's programs keep their windows, fonts and images in memory of
+# their own: a 3840x2160 photo is 33 MB decoded. 64 MB is not enough for one of
+# them to open.
+memory 256M
+
+# Their toolkit lays out its own text, and finds its fonts in /fonts.
+# Noto Sans and Noto Sans Mono, SIL Open Font License 1.1 (OFL.txt beside them).
+dir  /fonts
+file assets/fonts/NotoSans-Regular.ttf     /fonts/NotoSans-Regular.ttf
+file assets/fonts/NotoSans-Bold.ttf        /fonts/NotoSans-Bold.ttf
+file assets/fonts/NotoSans-Italic.ttf      /fonts/NotoSans-Italic.ttf
+file assets/fonts/NotoSans-BoldItalic.ttf  /fonts/NotoSans-BoldItalic.ttf
+file assets/fonts/NotoSansMono-Regular.ttf /fonts/NotoSansMono-Regular.ttf
+file assets/fonts/OFL.txt                  /fonts/OFL.txt
+
+# The programs on caustic-media's toolkit (userspace/apps/).
+bin  files
+bin  imgview

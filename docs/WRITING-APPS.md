@@ -363,13 +363,9 @@ manager) and `userspace/apps/imgview` (the image viewer) are built that way:
 with `--window` and without `-lbase` (the toolkit brings the std it builds on),
 and `caustic-media` is a `depend` of the userspace project, which brings
 caustic-image, caustic-compact and caustic-unicode with it. The toolkit finds
-its fonts in `/fonts`, which the `media` profile ships, with the programs and
+its fonts in `/fonts`, which the `desktop` profile ships, with the programs and
 `memory 256M` — a profile's `memory` is the least RAM `caustic-mk run run` and
-`run libvirt` boot it with when no `-m` is given:
-
-```sh
-caustic-mk run run -- --profile media
-```
+`run libvirt` boot it with when no `-m` is given.
 
 ## Where things live
 
