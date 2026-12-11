@@ -135,8 +135,11 @@ def main() -> int:
     registered: dict[str, pathlib.Path] = {}
 
     paths = sorted(ROOT.glob("kernel/**/*.cst"))
+    # Not build output, and not the libraries caustic-mk fetched into
+    # .caustic/deps: their code is theirs, with calls of their own that only
+    # look like the ones checked here.
     paths += sorted(p for p in ROOT.glob("userspace/**/*.cst")
-                    if "/build/" not in str(p))
+                    if "/build/" not in str(p) and "/.caustic/" not in str(p))
     for path in paths:
         text = path.read_text()
         out = []

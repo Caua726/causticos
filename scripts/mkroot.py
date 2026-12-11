@@ -30,6 +30,9 @@ Profile directives, one per line:
   mirror <hostdir> <guestdir> [--only <glob>]   recursive copy
   icons <catalog>                     generate /icons/<name>.csif from application TSV
   size <bytes|48M|64M>                 volume size for this profile
+  memory <256M|1G>                     the least guest RAM what it ships needs
+                                       (qemu.sh and libvirt.sh boot it with that
+                                       much when no -m is given)
   opt <directive...>                   skip silently when the source is missing
   # ...                                comment
 
@@ -165,6 +168,7 @@ class Resolver:
         self.items = {}           # guest path -> Item (later writes win)
         self.order = []           # insertion order, for stable listing
         self.size = None
+        self.memory = None        # bytes; the most any included profile asks
         self.init_name = None
         self.skipped = []
         self.seen_profiles = []
@@ -227,6 +231,12 @@ class Resolver:
 
         if word == "size":
             self.size = parse_size(rest)
+            return
+
+        if word == "memory":
+            m = parse_size(rest)
+            if self.memory is None or m > self.memory:
+                self.memory = m
             return
 
         if word == "init":
@@ -414,6 +424,9 @@ def main():
     ap.add_argument("--print-init", action="store_true",
                     help="print the profile's init label and exit — what the boot "
                          "command line carries as initname= (scripts/mkiso.sh)")
+    ap.add_argument("--print-memory", action="store_true",
+                    help="print the least guest RAM the profile asks for, in MiB, "
+                         "and exit; nothing when it asks for none")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args()
     if a.compress and not a.csvi:
@@ -426,7 +439,8 @@ def main():
     env.setdefault("CAUSTIC_DIR", os.path.join(os.path.dirname(root), "Caustic"))
     os.environ.setdefault("CAUSTIC_DIR", env["CAUSTIC_DIR"])
 
-    mode = "tools" if a.tools else ("list" if a.list else "build")
+    # --print-memory, like --tools, is asked before anything is built.
+    mode = "tools" if (a.tools or a.print_memory) else ("list" if a.list else "build")
     r = Resolver(root, targets, env, tools, mode)
     try:
         r.load(a.profile)
@@ -444,6 +458,11 @@ def main():
             r._directive("init " + a.init, ())
     except ValueError as e:
         sys.exit("mkroot: {}".format(e))
+
+    if a.print_memory:
+        if r.memory:
+            print((r.memory + (1 << 20) - 1) >> 20)
+        return 0
 
     if a.print_init:
         # The profile's `init` name, resolved through includes: what the kernel

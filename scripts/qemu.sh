@@ -43,7 +43,8 @@ Builds kernel + userspace + ISO, then boots it.
   --gui               force a window
   --kvm               use hardware virtualisation when the host has it
                       (default is TCG emulation, which works everywhere)
-  -m SIZE             guest memory (default 64M; 128M with --uefi)
+  -m SIZE             guest memory (default 64M; 128M with --uefi; more when
+                      the profile asks for it with `memory`)
   --smp N             cpu count (default 2)
   --uefi              boot through UEFI firmware (OVMF) instead of the BIOS
   --persist[=PATH]    attach a FAT32 disk and boot from it instead of the live root
@@ -109,8 +110,12 @@ fi
 # machine below about 120 MB halts in the loader (qemu-args.sh has the numbers).
 # The default follows the firmware; a size given by hand is booted as given,
 # with a word first when it is one that will not get past the loader.
+# A profile whose programs need more than that says so (`memory` in it):
+# booted with at least that much.
 if [ -z "$MEM" ]; then
     if [ "$FIRMWARE" = uefi ]; then MEM=128M; else MEM=64M; fi
+    WANT_MB="$("${PY:-python3}" scripts/mkroot.py --profile "$PROFILE" --print-memory 2>/dev/null || true)"
+    if [ -n "$WANT_MB" ] && [ "$WANT_MB" -gt "${MEM%M}" ]; then MEM="${WANT_MB}M"; fi
 elif [ "$FIRMWARE" = uefi ]; then
     # Whole megabytes or gigabytes; anything fancier is QEMU's to judge.
     MEM_MB="${MEM%[GgMm]}"

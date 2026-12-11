@@ -35,7 +35,7 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 
 NAME="causticos"
-MEM=64M
+MEM=""
 SMP=2
 ACCEL_WANT=tcg
 PERSIST=""
@@ -61,7 +61,8 @@ Builds kernel + userspace + ISO, then defines and starts the domain.
   --persist[=PATH]    attach a FAT32 disk on SATA port 0 (default build/disk.img,
                       created from the current profile if it does not exist)
   --reseed            rebuild that disk from the current profile even if it exists
-  -m SIZE             guest memory (default 64M)
+  -m SIZE             guest memory (default 64M, or what the profile asks
+                      for with `memory`)
   --smp N             cpu count (default 2)
   --kvm               use hardware virtualisation when the host has it
                       (default is TCG emulation, which works everywhere)
@@ -209,6 +210,12 @@ mem_mib() {
         *) echo "$1" ;;
     esac
 }
+# The default, unless the profile's programs need more (`memory` in it).
+if [ -z "$MEM" ]; then
+    MEM=64M
+    WANT_MB="$("${PY:-python3}" scripts/mkroot.py --profile "$PROFILE" --print-memory 2>/dev/null || true)"
+    if [ -n "$WANT_MB" ] && [ "$WANT_MB" -gt 64 ]; then MEM="${WANT_MB}M"; fi
+fi
 MEM_MIB="$(mem_mib "$MEM")"
 
 # ── The domain ───────────────────────────────────────────────────────
