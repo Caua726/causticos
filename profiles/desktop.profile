@@ -13,6 +13,7 @@ include base
 init compositor
 
 bin  wm
+bin  backdrop
 bin  launcher
 bin  wterm
 bin  newterm
@@ -44,3 +45,4 @@ file assets/fonts/OFL.txt                  /fonts/OFL.txt
 # The programs on caustic-media's toolkit (userspace/apps/).
 bin  files
 bin  imgview
+bin  wallpaper

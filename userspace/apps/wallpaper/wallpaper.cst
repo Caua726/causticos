@@ -1,0 +1,529 @@
+// apps/wallpaper/wallpaper.cst — choosing the desktop's background.
+//
+//   wallpaper
+//
+// The eight living scenes (lib/scenes), the picture (the image viewer's "Use
+// as wallpaper", /var/wallpaper.csif), and the plain colour, as tiles; the
+// one chosen large above them, alive as it will be on the desktop, answering
+// the pointer when it is over it. Choosing a tile applies it at once: the
+// line goes into the window manager's config (lib/wmconf), which the WM reads
+// again as it is written. Two switches say whether a scene moves and whether
+// it follows the pointer.
+//
+// The tiles are drawn once, by the same code the desktop's background runs
+// (lib/scenes), small; the large one a frame every tick while the scene
+// moves, its still part drawn once a scene.
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/time.cst" as time;
+use "std/os/causticos.cst" as cos;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/gpu/gpu.cst" as gpu;
+use "caustic-media/render/draw2d.cst" as draw2d;
+use "caustic-media/render/shapes2d.cst" as shapes;
+use "../../lib/scenes/scenes.cst" as sc;
+use "../../lib/thumbs/thumbs.cst" as thumbs;
+use "../../lib/wmconf/wmconf.cst" as wmconf;
+use "../look/look.cst" as look;
+
+let is i64 as PW with imut = 512;        // the large preview, pixels
+let is i64 as PH with imut = 288;
+let is i64 as TW with imut = 168;        // a tile's picture
+let is i64 as TH with imut = 94;
+let is i64 as IMAGE with imut = 8;       // the tiles after the scenes
+let is i64 as PLAIN with imut = 9;
+let is i64 as NTILES with imut = 10;
+
+struct App {
+    a      as *ui.app.App;
+    hs     as *ui.host.Host;
+    win    as i64;
+    t      as *ui.tree.Tree;
+    r      as *ui.router.Router;
+    bar    as i64;
+    preview as i64;
+    grid   as i64;
+    motion as i64;      // the switches
+    pointer as i64;
+    chosen as i64;      // the tile: a scene, IMAGE or PLAIN
+    moves  as i64;      // what the config says
+    follows as i64;
+    timer  as i64;
+}
+
+let is ui.program.Program as prog with mut;
+let is App as ap with mut;
+let is [10]i64 as tile_tex with mut;
+let is i64 as image_have with mut = 0;   // a picture to show on the IMAGE tile
+
+let is *u8 as p_base with mut;
+let is *u8 as p_light with mut;
+let is *u8 as p_cov with mut;
+let is *u8 as p_out with mut;
+let is *u8 as p_field with mut;
+let is i64 as p_tex with mut = 0;
+let is i64 as p_scene with mut = 0;      // the scene the preview's base is of; -1 none
+let is f64 as p_mx with mut = 0.0;       // the preview's point, scene units, eased
+let is f64 as p_my with mut = 0.0;
+let is f64 as p_tx with mut = 0.0;
+let is f64 as p_ty with mut = 0.0;
+let is i64 as p_hover with mut = 0;
+let is i64 as p_t0 with mut = 0;
+let is [18]f64 as drops with mut;
+let is i64 as drop_i with mut = 0;
+let is f64 as last_drop with mut = 0.0;
+
+let is ui.tree.Kind as preview_kind with mut;
+let is ui.tree.Kind as grid_kind with mut;
+let is ui.tree.Kind as tile_kind with mut;
+struct Tile { i as i64; }
+
+fn dev() as *gpu.device.Device { return &prog.dv; }
+
+fn _slen(s as *u8) as i64 { let is i64 as n with mut = 0; while (s[n] != cast(u8, 0)) { n = n + 1; } return n; }
+
+fn _texture(px as *u8, w as i64, h as i64) as i64 {
+    let is gpu.texture.Desc as td = gpu.texture.desc(w, h, gpu.texture.RGBA8, gpu.texture.SAMPLED);
+    let is i64 as tex = gpu.texture.create(dev(), &td);
+    if (tex == 0) { return 0; }
+    if (gpu.texture.upload_region(dev(), tex, 0, 0, w, h, px, w * 4) == 0) {
+        gpu.texture.destroy(dev(), tex);
+        return 0;
+    }
+    return tex;
+}
+
+fn _alloc(n as i64) as *u8 { return mem.core.mmap_anon(n); }
+
+// --- What a tile is called ---
+
+fn tile_title(i as i64) as *u8 {
+    if (i < sc.COUNT) { return sc.title(i); }
+    if (i == IMAGE) { return "Picture"; }
+    return "Plain colour";
+}
+
+// --- Drawing the scenes ---
+
+// Scene id, w by h, still at t, into out (w * h * 4), with scratch the size
+// of the preview's.
+fn _render(id as i64, w as i64, h as i64, t as f64, mx as f64, my as f64, out as *u8) as void {
+    sc.base(id, w, h, p_base, p_cov);
+    let is i64 as z with mut = 0;
+    while (z < w * h * 4) { p_light[z] = cast(u8, 0); z = z + 1; }
+    if (sc.needs_field(id) == 1) {
+        sc.field(id, w, h, p_field);
+        sc.horizon_frame(w, h, mx, p_base, p_field, out, 0);
+    } else {
+        sc.light(id, w, h, t, mx, my, cast(*f64, &drops[0]), p_light);
+        sc.compose(id, w, h, p_base, p_light, out, 0, h, 0);
+    }
+}
+
+// The picture tile: the wallpaper picture, shrunk to a tile; 0 when there is
+// none.
+fn _image_tile() as i64 {
+    let is thumbs.Thumb as t;
+    let is i32 as ok with mut = 0;
+    let is *u8 as path with mut = "/var/wallpaper.csif";
+    let is [5]i64 as st;
+    if (cos.statx(path, cast(*u8, &st[0])) < 0) { path = "/etc/wallpaper.csif"; }
+    if (cos.statx(path, cast(*u8, &st[0])) < 0) { return 0; }
+    let is i64 as n with mut = 0;
+    let is *u8 as data = thumbs.slurp(path, &n);
+    if (cast(i64, data) == 0) { return 0; }
+    let is thumbs.Thumb as whole;
+    ok = thumbs.decode(data, n, &whole);
+    mem.core.munmap(data, n);
+    if (ok == 0) { return 0; }
+    ok = thumbs.fit(whole.px, whole.w, whole.h, TW, &t);
+    thumbs.free(&whole);
+    if (ok == 0) { return 0; }
+    let is i64 as tex = _texture(t.px, t.w, t.h);
+    thumbs.free(&t);
+    image_have = cast(i64, tex != 0);
+    return tex;
+}
+
+fn _tiles() as void {
+    let is *u8 as px = _alloc(TW * TH * 4);
+    if (cast(i64, px) <= 0) { return; }
+    let is i64 as i with mut = 0;
+    while (i < sc.COUNT) {
+        _render(i, TW, TH, 20.0, 0.25, 0.1, px);
+        tile_tex[i] = _texture(px, TW, TH);
+        i = i + 1;
+    }
+    mem.core.munmap(px, TW * TH * 4);
+    p_scene = 0 - 1;
+    tile_tex[IMAGE] = _image_tile();
+    tile_tex[PLAIN] = 0;
+}
+
+// The preview, a frame: the chosen scene at now, its point eased towards the
+// pointer over it, or wandering.
+fn _preview_frame() as void {
+    if (ap.chosen >= sc.COUNT) { return; }
+    let is i64 as id = ap.chosen;
+    let is f64 as t with mut = cast(f64, time.now_ms() - p_t0) / 1000.0 + 20.0;
+    if (ap.moves == 0) { t = 20.0; }
+    let is f64 as gx with mut = 0.45 * sc.fsin(t * 0.11 + cast(f64, id) * 1.7);
+    let is f64 as gy with mut = 0.22 * sc.fcos(t * 0.09 + cast(f64, id) * 2.3);
+    let is f64 as rate with mut = 0.1;
+    if (p_hover == 1 && ap.follows == 1) { gx = p_tx; gy = p_ty; rate = 0.35; }
+    p_mx = p_mx + (gx - p_mx) * rate;
+    p_my = p_my + (gy - p_my) * rate;
+    if (id == sc.GOTA && t - last_drop > 3.2 && ap.moves == 1) {
+        let is i64 as k = drop_i % sc.DROPS;
+        drops[k * 3] = gx * 1.1;
+        drops[k * 3 + 1] = gy * 1.2;
+        drops[k * 3 + 2] = t;
+        drop_i = drop_i + 1;
+        last_drop = t;
+    }
+    if (p_scene != id) {
+        sc.base(id, PW, PH, p_base, p_cov);
+        let is i64 as z with mut = 0;
+        while (z < PW * PH * 4) { p_light[z] = cast(u8, 0); z = z + 1; }
+        if (sc.needs_field(id) == 1) { sc.field(id, PW, PH, p_field); }
+        p_scene = id;
+    }
+    if (sc.needs_field(id) == 1) {
+        sc.horizon_frame(PW, PH, p_mx, p_base, p_field, p_out, 0);
+    } else {
+        sc.light(id, PW, PH, t, p_mx, p_my, cast(*f64, &drops[0]), p_light);
+        sc.compose(id, PW, PH, p_base, p_light, p_out, 0, PH, 0);
+    }
+    if (p_tex == 0) {
+        p_tex = _texture(p_out, PW, PH);
+    } else {
+        gpu.texture.upload_region(dev(), p_tex, 0, 0, PW, PH, p_out, PW * 4);
+    }
+    ui.tree.invalidate_paint(ap.t, ap.preview);
+}
+
+fn _tick(user as *u8) as void {
+    if (ap.chosen < sc.COUNT && (ap.moves == 1 || p_hover == 1)) { _preview_frame(); }
+}
+
+// --- Choosing ---
+
+fn _say() as void {
+    let is *u8 as s = tile_title(ap.chosen);
+    ui.titlebar.set_subtitle(ap.t, ap.bar, s, _slen(s));
+}
+
+fn choose(i as i64) as void {
+    if (i < 0 || i >= NTILES) { return; }
+    ap.chosen = i;
+    if (i < sc.COUNT) { wmconf.set("wallpaper", sc.name(i)); }
+    if (i == IMAGE) { wmconf.set("wallpaper", "image"); }
+    if (i == PLAIN) { wmconf.set("wallpaper", "solid"); }
+    _say();
+    _preview_frame();
+    ui.tree.invalidate_paint(ap.t, ap.preview);
+    ui.tree.invalidate_paint_subtree(ap.t, ap.grid);
+}
+
+fn _motion_toggled(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    ap.moves = cast(i64, ui.switch.is_active(t, w));
+    if (ap.moves == 1) { wmconf.set("wallpaper_motion", "on"); } else { wmconf.set("wallpaper_motion", "off"); }
+    _preview_frame();
+}
+
+fn _pointer_toggled(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    ap.follows = cast(i64, ui.switch.is_active(t, w));
+    if (ap.follows == 1) { wmconf.set("wallpaper_pointer", "on"); } else { wmconf.set("wallpaper_pointer", "off"); }
+}
+
+// What the config says now: the tile, and the two switches.
+fn _read_config() as void {
+    let is [64]u8 as v;
+    let is i64 as n = wmconf.get("wallpaper", cast(*u8, &v[0]), 64);
+    ap.chosen = sc.HORIZONTE;
+    if (n > 0) {
+        let is i64 as id = sc.by_name(cast(*u8, &v[0]), n);
+        if (id >= 0) { ap.chosen = id; }
+        else if (n == 5 && mem.memcmp(cast(*u8, &v[0]), "image", 5) == 0) { ap.chosen = IMAGE; }
+        else { ap.chosen = PLAIN; }
+    }
+    ap.moves = 1;
+    ap.follows = 1;
+    let is i64 as m = wmconf.get("wallpaper_motion", cast(*u8, &v[0]), 64);
+    if (m == 3 && mem.memcmp(cast(*u8, &v[0]), "off", 3) == 0) { ap.moves = 0; }
+    let is i64 as k = wmconf.get("wallpaper_pointer", cast(*u8, &v[0]), 64);
+    if (k == 3 && mem.memcmp(cast(*u8, &v[0]), "off", 3) == 0) { ap.follows = 0; }
+}
+
+// --- The preview, a widget of its own ---
+
+fn _preview_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    out.min_w = 288.0;
+    out.min_h = 162.0;
+    out.pref_w = cast(f64, PW);
+    out.pref_h = cast(f64, PH);
+    out.max_w = ui.layout.UNBOUNDED;
+    out.max_h = ui.layout.UNBOUNDED;
+}
+
+// The rectangle of r the preview fills: 16 to 9, as large as fits, centred.
+fn _fit(r as math.rect.Rect, x as *f64, y as *f64, w as *f64, h as *f64) as void {
+    let is f64 as ww with mut = r.w;
+    let is f64 as hh with mut = r.w * 9.0 / 16.0;
+    if (hh > r.h) { hh = r.h; ww = r.h * 16.0 / 9.0; }
+    *x = r.x + (r.w - ww) / 2.0;
+    *y = r.y + (r.h - hh) / 2.0;
+    *w = ww;
+    *h = hh;
+}
+
+fn _preview_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    let is f64 as x with mut = 0.0;
+    let is f64 as y with mut = 0.0;
+    let is f64 as pw with mut = 0.0;
+    let is f64 as ph with mut = 0.0;
+    _fit(p.rect, &x, &y, &pw, &ph);
+    let is f64 as rad = p.theme.metrics.radius_l;
+    shapes.shadow(p.canvas, x, y + 6.0, pw, ph, rad, 24.0, math.color.rgba(0.0, 0.0, 0.0, 0.45));
+    draw2d.push_clip_rounded(p.canvas, x, y, pw, ph, rad, rad, rad, rad);
+    if (ap.chosen < sc.COUNT && p_tex != 0) {
+        draw2d.image(p.canvas, p_tex, 1, x, y, pw, ph, 0.0, 0.0, 1.0, 1.0, math.color.white());
+    } else if (ap.chosen == IMAGE && tile_tex[IMAGE] != 0) {
+        draw2d.image(p.canvas, tile_tex[IMAGE], 1, x, y, pw, ph, 0.0, 0.0, 1.0, 1.0, math.color.white());
+    } else {
+        shapes.fill_rect(p.canvas, x, y, pw, ph, ui.style.hex(look.color(0)));
+    }
+    draw2d.pop_clip(p.canvas);
+    shapes.stroke_rounded(p.canvas, x, y, pw, ph, rad, rad, rad, rad, 1.0, ui.style.with_alpha(p.theme.palette.fg, 0.08));
+}
+
+fn _preview_event(t as *ui.tree.Tree, w as i64, data as *u8, e as *ui.event.Event) as i64 {
+    if (e.kind == ui.event.POINTER_MOVE || e.kind == ui.event.POINTER_ENTER) {
+        let is math.rect.Rect as wr = ui.layout.window_rect(t, w);
+        let is f64 as x with mut = 0.0;
+        let is f64 as y with mut = 0.0;
+        let is f64 as pw with mut = 0.0;
+        let is f64 as ph with mut = 0.0;
+        _fit(wr, &x, &y, &pw, &ph);
+        p_tx = (e.x - x - pw / 2.0) / ph;
+        p_ty = (y + ph / 2.0 - e.y) / ph;
+        if (p_hover == 0 && ap.chosen == sc.GOTA) {
+            let is f64 as tt = cast(f64, time.now_ms() - p_t0) / 1000.0 + 20.0;
+            let is i64 as k = drop_i % sc.DROPS;
+            drops[k * 3] = p_tx; drops[k * 3 + 1] = p_ty; drops[k * 3 + 2] = tt;
+            drop_i = drop_i + 1;
+            last_drop = tt;
+        }
+        p_hover = 1;
+        return 0;
+    }
+    if (e.kind == ui.event.POINTER_LEAVE) {
+        p_hover = 0;
+        return 0;
+    }
+    return 0;
+}
+
+// --- The tiles ---
+
+let is f64 as CELL_W with imut = 186.0;
+let is f64 as CELL_H with imut = 128.0;
+
+fn _grid_cols(width as f64) as i64 {
+    let is i64 as c with mut = cast(i64, width / CELL_W);
+    if (c < 1) { c = 1; }
+    if (c > 5) { c = 5; }
+    return c;
+}
+
+fn _grid_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    let is f64 as width with mut = c.w;
+    if (width <= 0.0 || width > 100000.0) { width = CELL_W * 5.0; }
+    let is i64 as cols = _grid_cols(width);
+    let is i64 as rows = (NTILES + cols - 1) / cols;
+    out.min_w = CELL_W;
+    out.pref_w = CELL_W * cast(f64, cols);
+    out.pref_h = CELL_H * cast(f64, rows);
+    out.min_h = out.pref_h;
+    out.max_w = ui.layout.UNBOUNDED;
+    out.max_h = out.pref_h;
+}
+
+fn _grid_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    let is i64 as cols = _grid_cols(r.w);
+    let is f64 as x0 = (r.w - CELL_W * cast(f64, cols)) / 2.0;
+    let is i64 as k with mut = 0;
+    let is i64 as ch with mut = ui.tree.first_child(t, w);
+    while (ch != 0) {
+        let is math.rect.Rect as at = math.rect.rect(x0 + cast(f64, k % cols) * CELL_W, cast(f64, k / cols) * CELL_H, CELL_W, CELL_H);
+        ui.layout.place(t, ch, &at);
+        k = k + 1;
+        ch = ui.tree.next_sibling(t, ch);
+    }
+}
+
+fn _tile_measure(t as *ui.tree.Tree, w as i64, data as *u8, c as *ui.geom.Constraint, out as *ui.geom.Size) as void {
+    ui.geom.size_zero(out);
+    out.min_w = CELL_W; out.pref_w = CELL_W; out.max_w = CELL_W;
+    out.min_h = CELL_H; out.pref_h = CELL_H; out.max_h = CELL_H;
+}
+
+fn _tile_arrange(t as *ui.tree.Tree, w as i64, data as *u8, r as *math.rect.Rect) as void {
+    let is i64 as l = ui.tree.first_child(t, w);
+    if (l == 0) { return; }
+    let is math.rect.Rect as at = math.rect.rect(10.0, 10.0 + cast(f64, TH) + 8.0, CELL_W - 20.0, 20.0);
+    ui.layout.place(t, l, &at);
+}
+
+fn _tile_paint(t as *ui.tree.Tree, w as i64, data as *u8, p as *ui.painter.Painter) as void {
+    let is *Tile as d = cast(*Tile, data);
+    let is math.rect.Rect as r = p.rect;
+    let is *ui.style.Palette as pal = &p.theme.palette;
+    let is f64 as x = r.x + (r.w - cast(f64, TW)) / 2.0;
+    let is f64 as y = r.y + 10.0;
+    let is f64 as tw = cast(f64, TW);
+    let is f64 as th = cast(f64, TH);
+    let is f64 as rad = 8.0;
+    if (ui.painter.has(p, ui.painter.S_HOVER) == 1 && d.i != ap.chosen) {
+        shapes.fill_rounded(p.canvas, r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0, 12.0, 12.0, 12.0, 12.0, ui.style.with_alpha(pal.fg, 0.05));
+    }
+    draw2d.push_clip_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad);
+    if (d.i == PLAIN || tile_tex[d.i] == 0) {
+        shapes.fill_rect(p.canvas, x, y, tw, th, ui.style.hex(look.color(0)));
+    } else {
+        draw2d.image(p.canvas, tile_tex[d.i], 1, x, y, tw, th, 0.0, 0.0, 1.0, 1.0, math.color.white());
+    }
+    draw2d.pop_clip(p.canvas);
+    if (d.i == ap.chosen) {
+        shapes.stroke_rounded(p.canvas, x - 3.0, y - 3.0, tw + 6.0, th + 6.0, rad + 3.0, rad + 3.0, rad + 3.0, rad + 3.0, 2.5, pal.accent);
+    } else {
+        shapes.stroke_rounded(p.canvas, x, y, tw, th, rad, rad, rad, rad, 1.0, ui.style.with_alpha(pal.fg, 0.1));
+    }
+}
+
+fn _tile_event(t as *ui.tree.Tree, w as i64, data as *u8, e as *ui.event.Event) as i64 {
+    let is *Tile as d = cast(*Tile, data);
+    if (e.kind == ui.event.POINTER_ENTER || e.kind == ui.event.POINTER_LEAVE) {
+        ui.widget.changed(t, w, ui.widget.CHANGED_PAINT);
+        return 0;
+    }
+    if (e.kind == ui.event.POINTER_DOWN && e.button == 1) {
+        if (d.i == IMAGE && image_have == 0) { return 1; }
+        choose(d.i);
+        return 1;
+    }
+    return 0;
+}
+
+// --- Building ---
+
+fn _row(parent as i64, text as *u8, sw as *i64, on as i64, cb as i64) as void {
+    let is i64 as row = ui.box.create(ap.t, parent, ui.box.ROW);
+    ui.box.set_spacing(ap.t, row, 12.0);
+    let is i64 as l = ui.label.create(ap.t, row, text, _slen(text));
+    ui.layout.set_stretch(ap.t, l, 1.0, 0.0);
+    let is i64 as s = ui.switch.create(ap.t, row);
+    ui.switch.set_active(ap.t, s, cast(i32, on));
+    ui.on(ap.t, s, ui.signal.TOGGLED, cast(ui.tree.SignalFn, cb));
+    *sw = s;
+}
+
+fn _hint(parent as i64, text as *u8) as void {
+    let is i64 as l = ui.label.create(ap.t, parent, text, _slen(text));
+    ui.label.set_style(ap.t, l, ui.label.CAPTION);
+    ui.label.set_tone(ap.t, l, ui.label.DIM);
+    ui.label.set_wrap(ap.t, l, 1);
+    ui.layout.set_margin(ap.t, l, 0.0, 0.0, 0.0, 10.0);
+}
+
+fn build() as void {
+    let is *ui.tree.Tree as t = ap.t;
+    preview_kind = ui.widget.kind("wallpaper-preview", 8);
+    preview_kind.measure = fn_ptr(_preview_measure);
+    preview_kind.paint = fn_ptr(_preview_paint);
+    preview_kind.event = fn_ptr(_preview_event);
+    preview_kind.role = ui.access.ROLE_IMAGE;
+    grid_kind = ui.widget.kind("wallpaper-grid", 8);
+    grid_kind.measure = fn_ptr(_grid_measure);
+    grid_kind.arrange = fn_ptr(_grid_arrange);
+    grid_kind.role = ui.access.ROLE_LIST;
+    tile_kind = ui.widget.kind("wallpaper-tile", sizeof(Tile));
+    tile_kind.measure = fn_ptr(_tile_measure);
+    tile_kind.arrange = fn_ptr(_tile_arrange);
+    tile_kind.paint = fn_ptr(_tile_paint);
+    tile_kind.event = fn_ptr(_tile_event);
+    tile_kind.role = ui.access.ROLE_LIST_ITEM;
+    let is i64 as deco = ui.decoration.create(t, ui.tree.root(t));
+    ui.app.set_decoration(ap.a, ap.win, deco);
+    ap.bar = ui.decoration.header_of(t, deco);
+    ui.titlebar.set_buttons(t, ap.bar, ui.titlebar.BTN_ALL);
+    ui.titlebar.set_title(t, ap.bar, "Wallpaper", 9);
+    let is i64 as col = ui.box.create(t, ui.decoration.content_of(t, deco), ui.box.COLUMN);
+    ui.layout.set_stretch(t, col, 1.0, 1.0);
+    ui.box.set_padding(t, col, 20.0, 12.0, 20.0, 16.0);
+    ui.box.set_spacing(t, col, 14.0);
+    let is i64 as top = ui.box.create(t, col, ui.box.ROW);
+    ui.box.set_spacing(t, top, 24.0);
+    ui.layout.set_stretch(t, top, 1.0, 1.0);
+    ap.preview = ui.tree.create(t, &preview_kind, top);
+    ui.layout.set_stretch(t, ap.preview, 1.0, 1.0);
+    let is i64 as side = ui.box.create(t, top, ui.box.COLUMN);
+    ui.box.set_spacing(t, side, 6.0);
+    ui.layout.set_min_size(t, side, 230.0, 0.0);
+    ui.layout.set_align(t, side, ui.layout.FILL, ui.layout.CENTER);
+    _row(side, "Moves", &ap.motion, ap.moves, cast(i64, fn_ptr(_motion_toggled)));
+    _hint(side, "Off: the scene holds still, and costs nothing.");
+    _row(side, "Follows the pointer", &ap.pointer, ap.follows, cast(i64, fn_ptr(_pointer_toggled)));
+    _hint(side, "The light turns to where the pointer is. Try it over the picture.");
+    ap.grid = ui.tree.create(t, &grid_kind, col);
+    let is i64 as i with mut = 0;
+    while (i < NTILES) {
+        let is i64 as tw = ui.tree.create(t, &tile_kind, ap.grid);
+        cast(*Tile, ui.tree.data(t, tw)).i = i;
+        let is *u8 as s = tile_title(i);
+        let is i64 as l = ui.label.create(t, tw, s, _slen(s));
+        ui.label.set_align(t, l, 4);
+        ui.tree.set_labelled_by(t, tw, l);
+        i = i + 1;
+    }
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        cos.write(2, "wallpaper: no fonts on this system\n", 35);
+        return 1;
+    }
+    ap.a = ui.program.app(&prog);
+    ap.hs = ui.program.host(&prog);
+    look.follow(ap.a, ap.hs, 0, 0);
+    p_base = _alloc(PW * PH * 4);
+    p_light = _alloc(PW * PH * 4);
+    p_cov = _alloc(PW * PH);
+    p_out = _alloc(PW * PH * 4);
+    p_field = _alloc(PW * PH * sc.FIELD_BYTES);
+    if (cast(i64, p_base) <= 0 || cast(i64, p_light) <= 0 || cast(i64, p_cov) <= 0 || cast(i64, p_out) <= 0 || cast(i64, p_field) <= 0) {
+        cos.write(2, "wallpaper: no memory\n", 21);
+        return 1;
+    }
+    let is i64 as i with mut = 0;
+    while (i < sc.DROPS) { drops[i * 3 + 2] = 0.0 - 100.0; i = i + 1; }
+    p_t0 = time.now_ms();
+    p_scene = 0 - 1;
+    _read_config();
+    ap.win = ui.app.window_open(ap.a, 980.0, 600.0);
+    ap.t = ui.app.tree(ap.a, ap.win);
+    ap.r = ui.app.router(ap.a, ap.win);
+    ui.app.set_title(ap.a, ap.win, "Wallpaper", 9);
+    _tiles();
+    build();
+    _say();
+    _preview_frame();
+    ap.timer = ui.timer.add(ui.app.timers(ap.a), time.now_ms(), 66, 66, fn_ptr(_tick), cast(*u8, 0));
+    ui.program.run(&prog);
+    ui.program.close(&prog);
+    return 0;
+}
