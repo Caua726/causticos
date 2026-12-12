@@ -28,7 +28,8 @@ Profile directives, one per line:
   text <guestpath> <content...>        literal content (\\n and \\t honoured)
   dir <guestpath>                      an empty directory
   mirror <hostdir> <guestdir> [--only <glob>]   recursive copy
-  icons <catalog>                     generate /icons/<name>.csif from application TSV
+  icons <catalog>                     generate /icons/<name>.csif from application TSV,
+                                      and /icons/kind/<family>.csif for every drawing
   size <bytes|48M|64M>                 volume size for this profile
   memory <256M|1G>                     the least guest RAM what it ships needs
                                        (qemu.sh and libvirt.sh boot it with that
@@ -305,6 +306,9 @@ class Resolver:
             self._put(Item("dir", "/icons"))
             for name, content in make_icons.build_icons(self._host(catalog)):
                 self._put(Item("file", "/icons/" + name + ".csif", catalog, content))
+            self._put(Item("dir", "/icons/kind"))
+            for name, content in make_icons.build_kinds():
+                self._put(Item("file", "/icons/kind/" + name + ".csif", catalog, content))
             return
 
         raise ValueError("unknown directive {!r}".format(word))

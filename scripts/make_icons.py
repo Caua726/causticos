@@ -11,7 +11,9 @@ drawn once and its pixels shared by every application in it.
 The badge column is still read and checked: it is the short name a terminal
 shows where there is no picture. The icons used to carry it, in pixel letters
 under a pixel pictogram; the launcher writes the name under each tile now.
-mkroot imports build_icons; the CLI writes the same assets to a chosen directory.
+Every family is also shipped alone, by its own name, under /icons/kind (build_kinds):
+what a program shows for a kind of thing — a folder, a picture — rather than an
+application. mkroot imports both; the CLI writes the same assets to a chosen directory.
 """
 import hashlib
 import pathlib
@@ -70,6 +72,15 @@ def build_icons(catalog):
             seen.add(name)
             png2csif.PIXELS = family_pixels(symbol)
             yield name, png2csif.build_csif(SIZE, SIZE, 4, 1)
+
+
+def build_kinds():
+    """Every family's drawing on its own, by family name: the icons a program
+    shows for a kind of thing rather than for an application — the file manager
+    a folder, a picture or a text by them (/icons/kind/<family>.csif)."""
+    for path in sorted(ICONS.glob('*.svg')):
+        png2csif.PIXELS = family_pixels(path.stem)
+        yield path.stem, png2csif.build_csif(SIZE, SIZE, 4, 1)
 
 
 def main():

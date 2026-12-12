@@ -1,0 +1,337 @@
+// lib/thumbs — a picture's thumbnail, made once and kept.
+//
+// The file manager shows a photo's thumbnail in its row and the image viewer
+// a folder of them in its gallery; decoding every photo whole each time either
+// opens is most of what they would spend. So a thumbnail is made once — the
+// picture decoded (caustic-image), shrunk to fit a square of MAX pixels by the
+// mean of the pixels it covers — and kept in /var/cache/thumbs as QOI, which
+// reads back in a fraction of a JPEG's time. Its name is a hash of the
+// picture's path, size and time and of the side asked for, so a picture
+// changed or moved is made again rather than shown stale, and nothing has to
+// be told to forget.
+//
+// Everything here is RGBA8, rows w * 4 bytes apart, in blocks of its own the
+// caller lets go with free().
+use "std/mem.cst" as mem;
+use "std/os/causticos.cst" as cos;
+use "caustic-image/decode.cst" as cdecode;
+use "caustic-image/encode.cst" as cencode;
+use "caustic-image/core/image.cst" as cimage;
+use "caustic-image/core/pixfmt.cst" as pixfmt;
+use "caustic-image/core/sniff.cst" as sniff;
+use "caustic-image/ops/ops.cst" as ops;
+use "caustic-compact/core/bytes.cst" as cb;
+
+// The side thumbnails are kept at: a gallery row's height on a large screen,
+// twice a list row's icon several times over.
+let is i64 as MAX with imut = 256;
+
+// The pictures thumbnails are made for, by name: what caustic-image reads.
+fn is_picture(n as *u8, len as i64) as i32 {
+    return cast(i32, _ext(n, len, "jpg") == 1 || _ext(n, len, "jpeg") == 1 || _ext(n, len, "png") == 1 ||
+                     _ext(n, len, "csif") == 1 || _ext(n, len, "qoi") == 1 || _ext(n, len, "gif") == 1 ||
+                     _ext(n, len, "webp") == 1 || _ext(n, len, "bmp") == 1 || _ext(n, len, "tga") == 1);
+}
+
+fn _lower(c as u8) as u8 {
+    if (c >= cast(u8, 65) && c <= cast(u8, 90)) { return cast(u8, cast(i64, c) + 32); }
+    return c;
+}
+
+// n ends in "." and ext, letters' case aside.
+fn _ext(n as *u8, len as i64, ext as *u8) as i32 {
+    let is i64 as k with mut = 0;
+    while (ext[k] != cast(u8, 0)) { k = k + 1; }
+    if (len < k + 2 || n[len - k - 1] != cast(u8, 46)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < k) {
+        if (_lower(n[len - k + i]) != ext[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+struct Thumb {
+    px as *u8;
+    w  as i64;
+    h  as i64;
+}
+
+fn free(t as *Thumb) as void {
+    if (cast(i64, t.px) > 0) { mem.core.munmap(t.px, t.w * t.h * 4); }
+    t.px = cast(*u8, 0);
+    t.w = 0;
+    t.h = 0;
+}
+
+// --- Pixels ---
+
+// src, any format caustic-image decodes to, as RGBA8 in a block of its own;
+// null with no memory.
+fn rgba_of(src as *cimage.Image) as *u8 {
+    let is i64 as w = src.width;
+    let is i64 as h = src.height;
+    let is *u8 as out = mem.core.mmap_anon(w * h * 4);
+    if (cast(i64, out) <= 0) { return cast(*u8, 0); }
+    if (src.fmt == pixfmt.FMT_RGBA8 || src.fmt == pixfmt.FMT_RGB8 || src.fmt == pixfmt.FMT_GRAY8) {
+        let is i64 as y with mut = 0;
+        while (y < h) {
+            let is *u8 as s = cast(*u8, cast(i64, src.pixels) + y * src.stride);
+            let is *u8 as d = cast(*u8, cast(i64, out) + y * w * 4);
+            if (src.fmt == pixfmt.FMT_RGBA8) {
+                mem.memcpy(d, s, w * 4);
+            } else if (src.fmt == pixfmt.FMT_RGB8) {
+                let is i64 as x with mut = 0;
+                while (x < w) {
+                    d[x * 4] = s[x * 3];
+                    d[x * 4 + 1] = s[x * 3 + 1];
+                    d[x * 4 + 2] = s[x * 3 + 2];
+                    d[x * 4 + 3] = cast(u8, 255);
+                    x = x + 1;
+                }
+            } else {
+                let is i64 as x with mut = 0;
+                while (x < w) {
+                    d[x * 4] = s[x];
+                    d[x * 4 + 1] = s[x];
+                    d[x * 4 + 2] = s[x];
+                    d[x * 4 + 3] = cast(u8, 255);
+                    x = x + 1;
+                }
+            }
+            y = y + 1;
+        }
+        return out;
+    }
+    let is cimage.Image as conv;
+    if (ops.op_convert(src, pixfmt.FMT_RGBA8, &conv) < 0) {
+        mem.core.munmap(out, w * h * 4);
+        return cast(*u8, 0);
+    }
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        mem.memcpy(cast(*u8, cast(i64, out) + y * w * 4), cast(*u8, cast(i64, conv.pixels) + y * conv.stride), w * 4);
+        y = y + 1;
+    }
+    cimage.image_free(&conv);
+    return out;
+}
+
+// px, w by h, shrunk to fit a square of side max — each pixel the mean of the
+// ones it covers — into out; as it is, copied, when it fits already. 1, or 0
+// with no memory.
+fn fit(px as *u8, w as i64, h as i64, max as i64, out as *Thumb) as i32 {
+    let is i64 as dw with mut = w;
+    let is i64 as dh with mut = h;
+    if (w > max || h > max) {
+        if (w >= h) {
+            dw = max;
+            dh = (h * max + w / 2) / w;
+        } else {
+            dh = max;
+            dw = (w * max + h / 2) / h;
+        }
+    }
+    if (dw < 1) { dw = 1; }
+    if (dh < 1) { dh = 1; }
+    let is *u8 as d = mem.core.mmap_anon(dw * dh * 4);
+    if (cast(i64, d) <= 0) { return 0; }
+    let is i64 as y with mut = 0;
+    while (y < dh) {
+        let is i64 as y0 = y * h / dh;
+        let is i64 as y1 with mut = (y + 1) * h / dh;
+        if (y1 <= y0) { y1 = y0 + 1; }
+        let is i64 as x with mut = 0;
+        while (x < dw) {
+            let is i64 as x0 = x * w / dw;
+            let is i64 as x1 with mut = (x + 1) * w / dw;
+            if (x1 <= x0) { x1 = x0 + 1; }
+            let is i64 as r with mut = 0;
+            let is i64 as g with mut = 0;
+            let is i64 as b with mut = 0;
+            let is i64 as a with mut = 0;
+            let is i64 as sy with mut = y0;
+            while (sy < y1) {
+                let is *u8 as row = cast(*u8, cast(i64, px) + sy * w * 4);
+                let is i64 as sx with mut = x0;
+                while (sx < x1) {
+                    r = r + cast(i64, row[sx * 4]);
+                    g = g + cast(i64, row[sx * 4 + 1]);
+                    b = b + cast(i64, row[sx * 4 + 2]);
+                    a = a + cast(i64, row[sx * 4 + 3]);
+                    sx = sx + 1;
+                }
+                sy = sy + 1;
+            }
+            let is i64 as cnt = (y1 - y0) * (x1 - x0);
+            let is *u8 as o = cast(*u8, cast(i64, d) + (y * dw + x) * 4);
+            o[0] = cast(u8, (r + cnt / 2) / cnt);
+            o[1] = cast(u8, (g + cnt / 2) / cnt);
+            o[2] = cast(u8, (b + cnt / 2) / cnt);
+            o[3] = cast(u8, (a + cnt / 2) / cnt);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    out.px = d;
+    out.w = dw;
+    out.h = dh;
+    return 1;
+}
+
+// --- Files ---
+
+// The whole file at path in a block of its own, its length in *n; null when
+// it cannot be read.
+fn slurp(path as *u8, n as *i64) as *u8 {
+    let is [5]i64 as st;
+    if (cos.statx(path, cast(*u8, &st[0])) < 0 || st[3] != 0 || st[0] <= 0) { return cast(*u8, 0); }
+    let is i64 as size = st[0];
+    let is i64 as fd = cos.open_read(path);
+    if (fd < 0) { return cast(*u8, 0); }
+    let is *u8 as buf = mem.core.mmap_anon(size);
+    if (cast(i64, buf) <= 0) { cos.close(fd); return cast(*u8, 0); }
+    let is i64 as got with mut = 0;
+    let is i64 as r with mut = 1;
+    while (got < size && r > 0) {
+        r = cos.read(fd, cast(*u8, cast(i64, buf) + got), size - got);
+        if (r > 0) { got = got + r; }
+    }
+    cos.close(fd);
+    if (got <= 0) { mem.core.munmap(buf, size); return cast(*u8, 0); }
+    *n = got;
+    return buf;
+}
+
+// The picture in data, n bytes, decoded to RGBA8 into out. 1, or 0.
+fn decode(data as *u8, n as i64, out as *Thumb) as i32 {
+    let is cimage.Image as img;
+    if (cdecode.decode(data, n, &img) < 0) { return 0; }
+    let is *u8 as px = rgba_of(&img);
+    out.w = img.width;
+    out.h = img.height;
+    cimage.image_free(&img);
+    if (cast(i64, px) == 0) { return 0; }
+    out.px = px;
+    return 1;
+}
+
+fn _hex(v as i64, out as *u8) as void {
+    let is *u8 as digits = "0123456789abcdef";
+    let is i64 as k with mut = 0;
+    while (k < 16) {
+        out[15 - k] = digits[(v >> (k * 4)) & 15];
+        k = k + 1;
+    }
+}
+
+fn _mix(h as i64, v as i64) as i64 {
+    let is i64 as x with mut = h;
+    let is i64 as k with mut = 0;
+    while (k < 8) {
+        x = (x ^ ((v >> (k * 8)) & 255)) * 0x100000001B3;
+        k = k + 1;
+    }
+    return x;
+}
+
+// Where the thumbnail of side max for path, pn bytes, of size bytes changed at
+// mtime is kept, zero-terminated, into out (48 bytes).
+fn _cache_path(path as *u8, pn as i64, size as i64, mtime as i64, max as i64, out as *u8) as void {
+    let is i64 as h with mut = 0xCBF29CE484222325;
+    let is i64 as k with mut = 0;
+    while (k < pn) {
+        h = (h ^ cast(i64, path[k])) * 0x100000001B3;
+        k = k + 1;
+    }
+    h = _mix(h, size);
+    h = _mix(h, mtime);
+    h = _mix(h, max);
+    let is *u8 as dir = "/var/cache/thumbs/";
+    mem.memcpy(out, dir, 18);
+    _hex(h, cast(*u8, cast(i64, out) + 18));
+    mem.memcpy(cast(*u8, cast(i64, out) + 34), ".qoi", 4);
+    out[38] = cast(u8, 0);
+}
+
+fn _zpath(path as *u8, pn as i64, out as *u8) as i32 {
+    if (pn <= 0 || pn > 255) { return 0; }
+    mem.memcpy(out, path, pn);
+    out[pn] = cast(u8, 0);
+    return 1;
+}
+
+// The thumbnail of side max for the picture at path, pn bytes, kept already:
+// into out, 1; 0 when none is kept (or the picture is not there).
+fn cached(path as *u8, pn as i64, max as i64, out as *Thumb) as i32 {
+    let is [256]u8 as zp;
+    if (_zpath(path, pn, cast(*u8, &zp[0])) == 0) { return 0; }
+    let is [5]i64 as st;
+    if (cos.statx(cast(*u8, &zp[0]), cast(*u8, &st[0])) < 0 || st[3] != 0) { return 0; }
+    let is [48]u8 as cp;
+    _cache_path(path, pn, st[0], st[4], max, cast(*u8, &cp[0]));
+    let is i64 as n with mut = 0;
+    let is *u8 as data = slurp(cast(*u8, &cp[0]), &n);
+    if (cast(i64, data) == 0) { return 0; }
+    let is i32 as ok = decode(data, n, out);
+    mem.core.munmap(data, n);
+    return ok;
+}
+
+// The thumbnail of side max for the picture at path, pn bytes: the one kept,
+// or made now — decoded, shrunk and kept for next time. 1 into out, or 0 when
+// the picture cannot be read.
+fn get(path as *u8, pn as i64, max as i64, out as *Thumb) as i32 {
+    if (cached(path, pn, max, out) == 1) { return 1; }
+    let is [256]u8 as zp;
+    if (_zpath(path, pn, cast(*u8, &zp[0])) == 0) { return 0; }
+    let is [5]i64 as st;
+    if (cos.statx(cast(*u8, &zp[0]), cast(*u8, &st[0])) < 0 || st[3] != 0) { return 0; }
+    let is i64 as n with mut = 0;
+    let is *u8 as data = slurp(cast(*u8, &zp[0]), &n);
+    if (cast(i64, data) == 0) { return 0; }
+    let is Thumb as whole;
+    let is i32 as ok = decode(data, n, &whole);
+    mem.core.munmap(data, n);
+    if (ok == 0) { return 0; }
+    let is i32 as made = fit(whole.px, whole.w, whole.h, max, out);
+    free(&whole);
+    if (made == 0) { return 0; }
+    let is [48]u8 as cp;
+    _cache_path(path, pn, st[0], st[4], max, cast(*u8, &cp[0]));
+    _keep(cast(*u8, &cp[0]), out);
+    return 1;
+}
+
+// t written to path as QOI, by way of a name of its own and a rename, so a
+// reader never finds half of one. Nothing when it cannot be: it is made again.
+fn _keep(path as *u8, t as *Thumb) as void {
+    cos.mkdir("/var/cache");
+    cos.mkdir("/var/cache/thumbs");
+    let is cimage.Image as img;
+    img.pixels = t.px;
+    img.width = t.w;
+    img.height = t.h;
+    img.stride = t.w * 4;
+    img.fmt = pixfmt.FMT_RGBA8;
+    img.owned = 0;
+    let is cb.Bytes as out = cb.bytes_new(t.w * t.h + 64);
+    if (cast(i64, out.ptr) <= 0) { return; }
+    if (cencode.encode(&img, sniff.SNIFF_QOI, &out) > 0) {
+        let is [52]u8 as tmp;
+        mem.memcpy(cast(*u8, &tmp[0]), path, 38);
+        mem.memcpy(cast(*u8, &tmp[38]), ".new", 5);
+        let is i64 as fd = cos.open_write(cast(*u8, &tmp[0]));
+        if (fd >= 0) {
+            let is i64 as done with mut = 0;
+            let is i64 as w with mut = 1;
+            while (done < out.len && w > 0) {
+                w = cos.write(fd, cast(*u8, cast(i64, out.ptr) + done), out.len - done);
+                if (w > 0) { done = done + w; }
+            }
+            cos.close(fd);
+            if (done == out.len) { cos.rename(cast(*u8, &tmp[0]), path); } else { cos.unlink(cast(*u8, &tmp[0])); }
+        }
+    }
+    cb.bytes_free(&out);
+}
