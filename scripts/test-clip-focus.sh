@@ -115,9 +115,11 @@ qmp('qmp_capabilities')
 
 # A terminal, maximised so the word lands at a known place: the sixth text row
 # (the four-line banner, then the command), from the left edge. The terminal
-# draws its own 40 px title bar (caustic-media's toolkit), and its grid starts
-# 6 px inside what is under it, in cells of 8.4 x 20 px (Noto Sans Mono at
-# 14 px): the sixth row is y 146..166, the seventh cell ends at x 64.8.
+# draws its own 46 px title bar (caustic-media's toolkit, shaped by apps/look),
+# and its grid starts 12 px inside what is under it plus half of what the whole
+# cells leave over — 2 px each way on a maximised 1280 x 720 screen —, in cells
+# of 8.4 x 20 px (Noto Sans Mono at 14 px): the sixth row is y 160..180, the
+# first cell starts at x 14 and the seventh ends at x 72.8.
 before = len(lines('proc: created'))
 ready_before = len(lines('wterm: ready'))
 keys('meta_l', 'ret')
@@ -133,11 +135,11 @@ time.sleep(2)
 # Dragging over the seven cells selects them, and letting go copies them. The
 # end of a selection is the cell boundary nearest the pointer, so the drag ends
 # just past the seventh cell, not inside it.
-pointer(8, 156)
-pointer(8, 156, True)
-pointer(36, 156)
-pointer(66, 156)
-pointer(66, 156, False)
+pointer(16, 170)
+pointer(16, 170, True)
+pointer(44, 170)
+pointer(74, 170)
+pointer(74, 170, False)
 time.sleep(1)
 
 keys('meta_l', 'spc')
