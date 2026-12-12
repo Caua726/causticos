@@ -1,0 +1,247 @@
+// wm/backdrop/backdrop.cst — the living background of the desktop.
+//
+// Started by the window manager when its config names a scene (wm/desk.cst),
+// with a channel of its own as KEY_WM. It draws the scene (lib/scenes) into
+// one segment of two screen-sized buffers and shows them in turn: the base —
+// what does not move — once per scene and screen, the light every frame on
+// top of it. A frame is drawn only once the last one is on the screen
+// (MSG_FRAME), at most FPS a second, and none while a maximised window hides
+// the desktop (STATE_COVERED) or the scene is asked to hold still
+// (DESK_MOTION off: one frame, and another only when the pointer moves it).
+//
+// The pointer (MSG_MOUSE_MOVE, screen pixels) is followed eased, never
+// jumped to; while it rests, or when the scene is not to follow it, the
+// point the scene answers to wanders slowly by itself, as in the pictures
+// this was drawn from. The water (drop) drips where the pointer goes, and by
+// itself every few seconds when nobody moves it.
+use "std/os/causticos.cst" as sys;
+use "../../lib/wmproto/wmproto.cst" as wmp;
+use "../../lib/scenes/scenes.cst" as sc;
+
+let is i64 as FPS_NS with imut = 50000000;      // 20 a second at most
+
+let is i64 as scr_w with mut = 0;
+let is i64 as scr_h with mut = 0;
+let is *u8 as base_px with mut;
+let is *u8 as cov with mut;
+let is *u8 as light_px with mut;
+let is *u8 as field_px with mut;         // a scene's light worked out once (sc.field)
+let is i64 as seg_va with mut = 0;
+let is i64 as scene with mut = 0;
+let is i64 as flags with mut = 0;
+let is i64 as covered with mut = 0;
+let is i64 as free_buf with mut = 0;         // the buffer it may draw in; -1: wait for MSG_FRAME
+let is i64 as dirty with mut = 0;            // a still frame is owed
+let is i64 as last_draw with mut = 0;
+let is i64 as gap with mut = 0;           // the wait from one frame to the next, ns
+let is i64 as t0 with mut = 0;
+let is f64 as mx with mut = 0.0;             // the eased point, scene units
+let is f64 as my with mut = 0.0;
+let is f64 as tx with mut = 0.0;             // where the pointer is
+let is f64 as ty with mut = 0.0;
+let is i64 as moved_at with mut = 0;         // when the pointer last moved, ns; 0 never
+let is [18]f64 as drops with mut;
+let is i64 as drop_i with mut = 0;
+let is f64 as last_drop with mut = 0.0;
+
+fn _secs(now as i64) as f64 { return cast(f64, now - t0) / 1000000000.0 + 20.0; }
+
+fn _drop(x as f64, y as f64, t as f64) as void {
+    let is i64 as k = drop_i % sc.DROPS;
+    drops[k * 3] = x;
+    drops[k * 3 + 1] = y;
+    drops[k * 3 + 2] = t;
+    drop_i = drop_i + 1;
+    last_drop = t;
+}
+
+// Where the scene's point wanders without the pointer: a slow loop of its
+// own for each scene.
+fn _idle_x(t as f64, i as f64) as f64 { return 0.45 * sc.fsin(t * 0.11 + i * 1.7) + 0.15 * sc.fsin(t * 0.23 + i); }
+fn _idle_y(t as f64, i as f64) as f64 { return 0.22 * sc.fcos(t * 0.09 + i * 2.3) + 0.08 * sc.fsin(t * 0.19 + i * 0.5); }
+
+// The point eased towards the pointer, or its wander, over dt seconds.
+fn _ease(now as i64, dt as f64) as void {
+    let is f64 as t = _secs(now);
+    let is i64 as follow = cast(i64, (flags & wmp.DESK_POINTER) != 0 && moved_at > 0 && now - moved_at < 4000000000);
+    let is f64 as gx with mut = _idle_x(t, cast(f64, scene));
+    let is f64 as gy with mut = _idle_y(t, cast(f64, scene));
+    let is f64 as rate with mut = 1.5;
+    if (follow == 1) {
+        gx = tx;
+        gy = ty;
+        rate = 6.0;
+    }
+    let is f64 as k = 1.0 - sc.fexp(0.0 - dt * rate);
+    mx = mx + (gx - mx) * k;
+    my = my + (gy - my) * k;
+    if (scene == sc.GOTA && (flags & wmp.DESK_MOTION) != 0 && follow == 0 && t - last_drop > 3.2) {
+        _drop(_idle_x(t * 3.1, 4.0) * 1.2, _idle_y(t * 2.7, 9.0) * 1.3, t);
+    }
+}
+
+fn _alloc(n as i64) as *u8 {
+    let is i64 as va = sys.mmap(0, (n + 4095) / 4096 * 4096, sys.PROT_READ | sys.PROT_WRITE);
+    if (va < 0) { return cast(*u8, 0); }
+    return cast(*u8, va);
+}
+
+// One frame into the free buffer, and shown.
+let is i64 as ndraw with mut = 0;
+let is [2]i64 as laid with mut;          // the scene each buffer holds the base of; -1 none
+fn draw(now as i64, dt as f64) as void {
+    _ease(now, dt);
+    let is f64 as t with mut = _secs(now);
+    if ((flags & wmp.DESK_MOTION) == 0) { t = 20.0; }
+    let is *u8 as out = cast(*u8, seg_va + free_buf * scr_w * scr_h * 4);
+    // A buffer holds the whole base once (laid[b]); after that only where
+    // the light falls changes.
+    let is i64 as lit_only with mut = 1;
+    if (laid[free_buf] != scene) { lit_only = 0; laid[free_buf] = scene; }
+    if (sc.needs_field(scene) == 1) {
+        sc.horizon_frame(scr_w, scr_h, mx, base_px, field_px, out, lit_only);
+    } else {
+        sc.light(scene, scr_w, scr_h, t, mx, my, cast(*f64, &drops[0]), light_px);
+        sc.compose(scene, scr_w, scr_h, base_px, light_px, out, 0, scr_h, lit_only);
+    }
+    wmp.msg_send(wmp.wm_fd(), wmp.MSG_PRESENT, free_buf, 0, 0);
+    free_buf = 0 - 1;
+    let is i64 as cost = sys.time_ns() - now;
+    ndraw = ndraw + 1;
+    last_draw = now;
+    // a frame costing more than the cadence allows waits longer, so drawing
+    // never takes more than about two fifths of one processor
+    gap = FPS_NS;
+    if (cost * 5 / 2 > gap) { gap = cost * 5 / 2; }
+    dirty = 0;
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    let is i64 as wm = wmp.wm_fd();
+    if (wm < 0) { return 1; }
+    let is [4]i64 as m;
+    let is [32]u8 as acc;
+    let is i64 as fill with mut = 0;
+    let is i64 as got with mut = 0;
+    while (got != 1) {
+        got = wmp.msg_read(wm, &fill, cast(*u8, &acc[0]), &m[0]);
+        if (got < 0) { return 1; }
+        if (got == 0) {
+            let is [3]i64 as pw;
+            pw[0] = wm; pw[1] = sys.POLL_READABLE; pw[2] = 0;
+            sys.poll(&pw[0], 1, 0 - 1);
+        }
+    }
+    if (m[0] != wmp.MSG_WELCOME) { return 1; }
+    scr_w = m[1];
+    scr_h = m[2];
+    if (scr_w <= 0 || scr_h <= 0) { return 1; }
+    base_px = _alloc(scr_w * scr_h * 4);
+    light_px = _alloc(scr_w * scr_h * 4);
+    cov = _alloc(scr_w * scr_h);
+    field_px = _alloc(scr_w * scr_h * sc.FIELD_BYTES);
+    if (cast(i64, base_px) == 0 || cast(i64, light_px) == 0 || cast(i64, cov) == 0 || cast(i64, field_px) == 0) { return 2; }
+    let is i64 as pages = (2 * scr_w * scr_h * 4 + 4095) / 4096;
+    let is i64 as seg = sys.seg_create(pages, 0);
+    if (seg < 0) { return 2; }
+    seg_va = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg);
+    if (seg_va < 0) { return 2; }
+    let is i64 as i with mut = 0;
+    while (i < sc.DROPS) { drops[i * 3 + 2] = 0.0 - 100.0; i = i + 1; }
+    t0 = sys.time_ns();
+    laid[0] = 0 - 1;
+    laid[1] = 0 - 1;
+    scene = 0 - 1;
+    flags = 0;
+    free_buf = 0;
+    let is i64 as handed with mut = 0;
+    let is i64 as last with mut = sys.time_ns();
+    while (1 == 1) {
+        let is i64 as now with mut = sys.time_ns();
+        // Draw when there is something to draw and somewhere to draw it.
+        let is i64 as want with mut = 0;
+        if (scene >= 0 && covered == 0 && free_buf >= 0) {
+            if (dirty == 1 || (flags & wmp.DESK_MOTION) != 0) { want = 1; }
+        }
+        let is i64 as tmo with mut = 0 - 1;
+        if (want == 1) {
+            tmo = last_draw + gap - now;
+            if (tmo < 0) { tmo = 0; }
+        }
+        let is [3]i64 as pe;
+        pe[0] = wm; pe[1] = sys.POLL_READABLE; pe[2] = 0;
+        sys.poll(&pe[0], 1, tmo);
+        let is i64 as r with mut = 1;
+        while (r == 1) {
+            // a read waits for bytes: only once the channel says it has some
+            pe[0] = wm; pe[1] = sys.POLL_READABLE; pe[2] = 0;
+            sys.poll(&pe[0], 1, 0);
+            if ((pe[2] & (sys.POLL_READABLE | sys.POLL_CLOSED)) == 0) { r = 0; } else {
+            r = wmp.msg_read(wm, &fill, cast(*u8, &acc[0]), &m[0]);
+            if (r < 0) { return 0; }
+            if (r == 1) {
+                if (m[0] == wmp.MSG_DESK_SCENE) {
+                    let is i64 as ns = m[1];
+                    if (ns >= 0 && ns < sc.COUNT) {
+                        if (ns != scene) {
+                            sc.base(ns, scr_w, scr_h, base_px, cov);
+                            if (sc.needs_field(ns) == 1) { sc.field(ns, scr_w, scr_h, field_px); }
+                            // the light buffer starts dark: a span-lit scene reads only its spans
+                            let is i64 as z with mut = 0;
+                            while (z < scr_w * scr_h * 4) { light_px[z] = cast(u8, 0); z = z + 1; }
+                            scene = ns;
+                            ndraw = 0;
+                            wmp.log_kv(cast(*u8, "backdrop: scene "), 16, ns);
+                        }
+                        flags = m[2];
+                        dirty = 1;
+                        if (handed == 0) {
+                            // the segment once the first base is drawn: the
+                            // desktop goes from the wallpaper to the scene
+                            // without a frame of nothing between
+                            if (sys.fd_send(wm, seg) == 0) {
+                                wmp.msg_send(wm, wmp.MSG_DESK_SURFACE, pages, wmp.pack_wh(scr_w, scr_h), 0);
+                                handed = 1;
+                            }
+                        }
+                    }
+                } else if (m[0] == wmp.MSG_FRAME) {
+                    if (m[1] == 0 || m[1] == 1) { free_buf = m[1]; }
+                } else if (m[0] == wmp.MSG_MOUSE_MOVE) {
+                    tx = (cast(f64, m[2]) - cast(f64, scr_w) * 0.5) / cast(f64, scr_h);
+                    ty = (cast(f64, scr_h) * 0.5 - cast(f64, m[3])) / cast(f64, scr_h);
+                    let is i64 as was = moved_at;
+                    moved_at = sys.time_ns();
+                    if ((flags & wmp.DESK_POINTER) != 0) {
+                        if ((flags & wmp.DESK_MOTION) == 0) { dirty = 1; }
+                        let is f64 as t = _secs(moved_at);
+                        if (scene == sc.GOTA && was > 0 && t - last_drop > 0.55) { _drop(tx, ty, t); }
+                    }
+                } else if (m[0] == wmp.MSG_STATE) {
+                    let is i64 as c = cast(i64, (m[1] & wmp.STATE_COVERED) != 0);
+                    if (c == 0 && covered == 1) { dirty = 1; }
+                    covered = c;
+                } else if (m[0] == wmp.MSG_CLOSE_REQ) {
+                    wmp.msg_send(wm, wmp.MSG_CLOSE, 0, 0, 0);
+                    return 0;
+                }
+            }
+            }
+        }
+        if (handed == 0 && scene >= 0) {
+            if (sys.fd_send(wm, seg) == 0) {
+                wmp.msg_send(wm, wmp.MSG_DESK_SURFACE, pages, wmp.pack_wh(scr_w, scr_h), 0);
+                handed = 1;
+            }
+        }
+        now = sys.time_ns();
+        if (handed == 1 && scene >= 0 && covered == 0 && free_buf >= 0 && now - last_draw >= gap) {
+            if (dirty == 1 || (flags & wmp.DESK_MOTION) != 0) {
+                let is f64 as dt = sc.fmin(0.25, cast(f64, now - last) / 1000000000.0);
+                last = now;
+                draw(now, dt);
+            }
+        }
+    }
+    return 0;
+}

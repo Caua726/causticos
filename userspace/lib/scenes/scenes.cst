@@ -1,0 +1,1353 @@
+// lib/scenes — the desktop's eight living backgrounds, drawn on the CPU.
+//
+// CausticOS composes the screen with the processor: there is no GPU to run a
+// shader on. So each scene is split in two the way a painter would split it:
+//
+//   - BASE: everything that does not move — the room, the ground, the glass,
+//     the text — drawn once at the screen's size, with a MASK in its alpha
+//     byte that says how much light may fall on each pixel (0 under a hill or
+//     a letter, 255 in open air, the vignette folded in);
+//   - LIGHT: what moves — the caustic web, the beam, the sheets of silk, the
+//     glint on the rim — drawn every frame, at a fraction of the screen's
+//     size where it is soft (factor() pixels to one), and added onto the base
+//     through the mask, scaled up bilinearly (compose).
+//
+// Light only ever ADDS: that is what light does, and it is what lets a soft
+// layer at a quarter of the size sit on a sharp one without blurring it.
+//
+// Coordinates are the shaders' they were designed as: p is the pixel from the
+// screen's middle in units of its height, y up; t is seconds; (mx, my) the
+// pointer in the same units. Every buffer is 4 bytes a pixel: the base R, G,
+// B, mask; the light R, G, B, unused; what compose writes R, G, B, 255 — the
+// order the compositor reads a wallpaper in.
+//
+// Nothing here allocates or touches a file: the caller owns every buffer.
+
+use "names.cst" as nm;
+
+let is i64 as COUNT with imut = 8;
+let is i64 as SEDA      with imut = 0;
+let is i64 as CHAPA     with imut = 1;
+let is i64 as FEIXE     with imut = 2;
+let is i64 as AURORA    with imut = 3;
+let is i64 as GOTA      with imut = 4;
+let is i64 as RAIOS     with imut = 5;
+let is i64 as PRISMA    with imut = 6;
+let is i64 as HORIZONTE with imut = 7;
+let is i64 as DROPS     with imut = 6;   // drops the water remembers (gota)
+
+fn name(id as i64) as *u8 { return nm.name(id); }
+fn title(id as i64) as *u8 { return nm.title(id); }
+fn by_name(s as *u8, n as i64) as i64 { return nm.by_name(s, n); }
+
+// How many screen pixels make one pixel of the scene's light.
+fn factor(id as i64) as i64 {
+    if (id == HORIZONTE) { return 1; }
+    if (id == SEDA) { return 2; }
+    if (id == PRISMA) { return 3; }
+    if (id == AURORA) { return 5; }
+    return 4;
+}
+
+fn light_w(id as i64, w as i64) as i64 { return (w + factor(id) - 1) / factor(id); }
+fn light_h(id as i64, h as i64) as i64 { return (h + factor(id) - 1) / factor(id); }
+
+// --- Arithmetic, fast enough for a pixel loop ---
+
+let is f64 as TAU with imut = 6.283185307179586;
+
+fn ffloor(x as f64) as f64 {
+    let is f64 as t = cast(f64, cast(i64, x));
+    if (t > x) { return t - 1.0; }
+    return t;
+}
+fn fract(x as f64) as f64 { return x - ffloor(x); }
+fn fabs(x as f64) as f64 { if (x < 0.0) { return 0.0 - x; } return x; }
+fn fmin(a as f64, b as f64) as f64 { if (a < b) { return a; } return b; }
+fn fmax(a as f64, b as f64) as f64 { if (a > b) { return a; } return b; }
+fn clamp(x as f64, a as f64, b as f64) as f64 { if (x < a) { return a; } if (x > b) { return b; } return x; }
+fn sat(x as f64) as f64 { if (x < 0.0) { return 0.0; } if (x > 1.0) { return 1.0; } return x; }
+fn mixf(a as f64, b as f64, t as f64) as f64 { return a + (b - a) * t; }
+fn sstep(a as f64, b as f64, x as f64) as f64 {
+    let is f64 as t = sat((x - a) / (b - a));
+    return t * t * (3.0 - 2.0 * t);
+}
+fn fsqrt(x as f64) as f64 { if (x <= 0.0) { return 0.0; } return __builtin_sqrt(x); }
+fn len2(x as f64, y as f64) as f64 { return __builtin_sqrt(x * x + y * y); }
+
+// sin to about 1e-4 over any range: reduced to a quarter turn, then a
+// polynomial.
+fn fsin(x0 as f64) as f64 {
+    let is f64 as y = x0 * 0.15915494309189535;
+    let is f64 as x with mut = (y - ffloor(y)) * TAU;
+    if (x > 3.141592653589793) { x = x - TAU; }
+    if (x > 1.5707963267948966) { x = 3.141592653589793 - x; }
+    else if (x < 0.0 - 1.5707963267948966) { x = 0.0 - 3.141592653589793 - x; }
+    let is f64 as z = x * x;
+    return x * (1.0 + z * (0.0 - 0.16666666666666666 + z * (0.008333333333333333 + z * (0.0 - 0.0001984126984126984 + z * 0.0000027557319223985893))));
+}
+fn fcos(x as f64) as f64 { return fsin(x + 1.5707963267948966); }
+
+// e^x from 2^n, made from its bits, times a polynomial for 2^f.
+fn fexp(x as f64) as f64 {
+    if (x < 0.0 - 700.0) { return 0.0; }
+    let is f64 as xx = fmin(x, 700.0);
+    let is f64 as y = xx * 1.4426950408889634;
+    let is f64 as n = ffloor(y);
+    let is f64 as f = y - n;
+    let is f64 as p = 1.0 + f * (0.6931471805599453 + f * (0.2402265069591007 + f * (0.05550410866482158 + f * (0.009618129107628477 + f * 0.0013333558146428443))));
+    let is i64 as bits = (cast(i64, n) + 1023) << 52;
+    return p * *cast(*f64, &bits);
+}
+
+// ln x for x > 0: the exponent from its bits, the mantissa by atanh's series.
+fn flog(x as f64) as f64 {
+    if (x <= 0.0) { return 0.0 - 700.0; }
+    let is i64 as bits = *cast(*i64, &x);
+    let is i64 as e with mut = ((bits >> 52) & 2047) - 1023;
+    let is i64 as mb = (bits & 4503599627370495) | (1023 << 52);
+    let is f64 as m with mut = *cast(*f64, &mb);
+    if (m > 1.4142135623730951) { m = m * 0.5; e = e + 1; }
+    let is f64 as t = (m - 1.0) / (m + 1.0);
+    let is f64 as t2 = t * t;
+    let is f64 as lm = 2.0 * t * (1.0 + t2 * (0.3333333333333333 + t2 * (0.2 + t2 * (0.14285714285714285 + t2 * 0.1111111111111111))));
+    return lm + cast(f64, e) * 0.6931471805599453;
+}
+fn fpow(x as f64, y as f64) as f64 { if (x <= 0.0) { return 0.0; } return fexp(y * flog(x)); }
+
+// e^-x for x >= 0, from a table with straight lines between: for the soft
+// falloffs a pixel loop takes many of, where 1e-4 is plenty.
+let is [1025]f64 as _ext with mut;
+let is i64 as _ext_ready with mut = 0;
+fn expneg(x as f64) as f64 {
+    if (_ext_ready == 0) {
+        let is i64 as i with mut = 0;
+        while (i <= 1024) { _ext[i] = fexp(0.0 - cast(f64, i) / 64.0); i = i + 1; }
+        _ext_ready = 1;
+    }
+    if (x <= 0.0) { return 1.0; }
+    if (x >= 16.0) { return 0.0; }
+    let is f64 as f = x * 64.0;
+    let is i64 as i = cast(i64, f);
+    let is f64 as r = f - cast(f64, i);
+    return _ext[i] + (_ext[i + 1] - _ext[i]) * r;
+}
+
+// atan2, to about 1e-5.
+fn fatan2(y as f64, x as f64) as f64 {
+    let is f64 as ax = fabs(x);
+    let is f64 as ay = fabs(y);
+    if (ax == 0.0 && ay == 0.0) { return 0.0; }
+    let is f64 as a = fmin(ax, ay) / fmax(ax, ay);
+    let is f64 as s = a * a;
+    let is f64 as r with mut = ((0.0 - 0.0464964749 * s + 0.15931422) * s - 0.327622764) * s * a + a;
+    if (ay > ax) { r = 1.5707963267948966 - r; }
+    if (x < 0.0) { r = 3.141592653589793 - r; }
+    if (y < 0.0) { r = 0.0 - r; }
+    return r;
+}
+
+// --- Noise ---
+
+fn hi(ix as i64, iy as i64) as f64 {
+    let is i64 as h with mut = ix * 374761393 + iy * 668265263;
+    h = (h ^ (h >> 13)) * 1274126177;
+    h = h ^ (h >> 16);
+    return cast(f64, h & 16777215) * 0.000000059604644775390625;
+}
+fn hf(x as f64, y as f64) as f64 { return hi(cast(i64, ffloor(x)), cast(i64, ffloor(y))); }
+
+fn noise(x as f64, y as f64) as f64 {
+    let is f64 as fx = ffloor(x);
+    let is f64 as fy = ffloor(y);
+    let is i64 as ix = cast(i64, fx);
+    let is i64 as iy = cast(i64, fy);
+    let is f64 as u0 = x - fx;
+    let is f64 as v0 = y - fy;
+    let is f64 as u = u0 * u0 * (3.0 - 2.0 * u0);
+    let is f64 as v = v0 * v0 * (3.0 - 2.0 * v0);
+    let is f64 as a = hi(ix, iy);
+    let is f64 as b = hi(ix + 1, iy);
+    let is f64 as c = hi(ix, iy + 1);
+    let is f64 as d = hi(ix + 1, iy + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+fn fbm(x0 as f64, y0 as f64, oct as i64) as f64 {
+    let is f64 as s with mut = 0.0;
+    let is f64 as a with mut = 0.5;
+    let is f64 as x with mut = x0;
+    let is f64 as y with mut = y0;
+    let is i64 as i with mut = 0;
+    while (i < oct) {
+        s = s + a * noise(x, y);
+        x = x * 2.03 + 17.1;
+        y = y * 2.03 + 17.1;
+        a = a * 0.5;
+        i = i + 1;
+    }
+    return s;
+}
+
+// The web of light on the floor of shallow water: waves folded over each
+// other, bright where they crowd.
+fn caustic(u as f64, v as f64, time as f64) as f64 {
+    let is f64 as px = (u - ffloor(u)) * TAU - 250.0;
+    let is f64 as py = (v - ffloor(v)) * TAU - 250.0;
+    let is f64 as ix with mut = px;
+    let is f64 as iy with mut = py;
+    let is f64 as c with mut = 1.0;
+    let is i64 as n with mut = 0;
+    while (n < 5) {
+        let is f64 as tt = time * (1.0 - 3.5 / cast(f64, n + 1));
+        let is f64 as nx = px + fcos(tt - ix) + fsin(tt + iy);
+        let is f64 as ny = py + fsin(tt - iy) + fcos(tt + ix);
+        ix = nx;
+        iy = ny;
+        let is f64 as sa with mut = fsin(ix + tt);
+        let is f64 as ca with mut = fcos(iy + tt);
+        if (fabs(sa) < 0.000001) { sa = 0.000001; }
+        if (fabs(ca) < 0.000001) { ca = 0.000001; }
+        let is f64 as qx = px * 0.005 / sa;
+        let is f64 as qy = py * 0.005 / ca;
+        c = c + 1.0 / fmax(0.000001, __builtin_sqrt(qx * qx + qy * qy));
+        n = n + 1;
+    }
+    c = c / 5.0;
+    c = 1.17 - fpow(c, 1.4);
+    let is f64 as c2 = c * c;
+    let is f64 as c4 = c2 * c2;
+    return clamp(c4 * c4, 0.0, 3.0);
+}
+
+// The vignette every scene shares, at q in 0..1.
+fn vig(qx as f64, qy as f64) as f64 {
+    return 0.55 + 0.45 * fpow(16.0 * qx * qy * (1.0 - qx) * (1.0 - qy), 0.25);
+}
+
+fn _b(v as f64) as u8 {
+    if (v <= 0.0) { return cast(u8, 0); }
+    if (v >= 1.0) { return cast(u8, 255); }
+    return cast(u8, cast(i64, v * 255.0 + 0.5));
+}
+
+// --- The palette (Lampião) ---
+// as r, g, b in 0..1, by index: what a scene mixes.
+let is [36]f64 as PAL with mut;
+let is i64 as _pal_ready with mut = 0;
+let is i64 as C_BG with imut = 0;
+let is i64 as C_WIN with imut = 1;
+let is i64 as C_AMBER with imut = 2;
+let is i64 as C_WARM with imut = 3;
+let is i64 as C_EMBER with imut = 4;
+let is i64 as C_HOT with imut = 5;
+let is i64 as C_HI with imut = 6;
+let is i64 as C_SAGE with imut = 7;
+let is i64 as C_ROSE with imut = 8;
+let is i64 as C_RUST with imut = 9;
+
+fn _set(i as i64, r as f64, g as f64, b as f64) as void {
+    PAL[i * 3] = r / 255.0;
+    PAL[i * 3 + 1] = g / 255.0;
+    PAL[i * 3 + 2] = b / 255.0;
+}
+fn _pal() as void {
+    if (_pal_ready == 1) { return; }
+    _set(C_BG, 21.0, 17.0, 14.0);
+    _set(C_WIN, 29.0, 24.0, 20.0);
+    _set(C_AMBER, 240.0, 180.0, 110.0);
+    _set(C_WARM, 245.0, 199.0, 140.0);
+    _set(C_EMBER, 224.0, 138.0, 106.0);
+    _set(C_HOT, 255.0, 120.0, 40.0);
+    _set(C_HI, 246.0, 236.0, 224.0);
+    _set(C_SAGE, 181.0, 176.0, 127.0);
+    _set(C_ROSE, 201.0, 154.0, 168.0);
+    _set(C_RUST, 122.0, 52.0, 22.0);
+    _pal_ready = 1;
+}
+fn pr(i as i64) as f64 { return PAL[i * 3]; }
+fn pg(i as i64) as f64 { return PAL[i * 3 + 1]; }
+fn pb(i as i64) as f64 { return PAL[i * 3 + 2]; }
+
+// --- Strokes: the mark and the type, drawn as lines ---
+//
+// What a scene writes over itself (the C, the name) is drawn as round-capped
+// lines into a coverage buffer of one byte a pixel, max of what covers each,
+// and laid on the base at the end: white where covered, no light under it.
+
+let is *u8 as _cov with mut;
+let is i64 as _cw with mut = 0;
+let is i64 as _ch with mut = 0;
+
+fn _seg(x0 as f64, y0 as f64, x1 as f64, y1 as f64, hw as f64) as void {
+    let is i64 as bx0 with mut = cast(i64, fmin(x0, x1) - hw - 2.0);
+    let is i64 as by0 with mut = cast(i64, fmin(y0, y1) - hw - 2.0);
+    let is i64 as bx1 with mut = cast(i64, fmax(x0, x1) + hw + 2.0);
+    let is i64 as by1 with mut = cast(i64, fmax(y0, y1) + hw + 2.0);
+    if (bx0 < 0) { bx0 = 0; }
+    if (by0 < 0) { by0 = 0; }
+    if (bx1 > _cw - 1) { bx1 = _cw - 1; }
+    if (by1 > _ch - 1) { by1 = _ch - 1; }
+    let is f64 as dx = x1 - x0;
+    let is f64 as dy = y1 - y0;
+    let is f64 as ll with mut = dx * dx + dy * dy;
+    if (ll < 0.000001) { ll = 0.000001; }
+    let is i64 as y with mut = by0;
+    while (y <= by1) {
+        let is i64 as x with mut = bx0;
+        while (x <= bx1) {
+            let is f64 as px = cast(f64, x) + 0.5 - x0;
+            let is f64 as py = cast(f64, y) + 0.5 - y0;
+            let is f64 as h = sat((px * dx + py * dy) / ll);
+            let is f64 as ex = px - dx * h;
+            let is f64 as ey = py - dy * h;
+            let is f64 as d = __builtin_sqrt(ex * ex + ey * ey);
+            let is f64 as cv = sat(hw + 0.5 - d);
+            let is i64 as v = cast(i64, cv * 255.0);
+            let is i64 as k = y * _cw + x;
+            if (v > cast(i64, _cov[k])) { _cov[k] = cast(u8, v); }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+// An arc of the ellipse at (cx, cy), radii (rx, ry), y down, from angle a0 to
+// a1 (radians, 0 at the right, a quarter turn down), as lines.
+fn _arc(cx as f64, cy as f64, rx as f64, ry as f64, a0 as f64, a1 as f64, hw as f64) as void {
+    let is i64 as n = 18;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is f64 as t0 = a0 + (a1 - a0) * cast(f64, i) / cast(f64, n);
+        let is f64 as t1 = a0 + (a1 - a0) * cast(f64, i + 1) / cast(f64, n);
+        _seg(cx + rx * fcos(t0), cy + ry * fsin(t0), cx + rx * fcos(t1), cy + ry * fsin(t1), hw);
+        i = i + 1;
+    }
+}
+
+// One letter at (x, y), top left, h tall, stroke half-width hw; its advance
+// (without spacing). A geometric sans of straight lines and true arcs, the
+// letters the scenes write and no more.
+fn _glyph(c as u8, x as f64, y as f64, h as f64, hw as f64) as f64 {
+    let is f64 as w = h * 0.72;
+    let is i64 as k = cast(i64, c);
+    if (k == 65) {          // A
+        _seg(x, y + h, x + w * 0.5, y, hw); _seg(x + w * 0.5, y, x + w, y + h, hw);
+        _seg(x + w * 0.2, y + h * 0.64, x + w * 0.8, y + h * 0.64, hw);
+        return w;
+    }
+    if (k == 67) {          // C
+        _arc(x + h * 0.5, y + h * 0.5, h * 0.5, h * 0.5, 0.75, 5.53, hw);
+        return h * 0.92;
+    }
+    if (k == 69) {          // E
+        _seg(x + w * 0.8, y, x, y, hw); _seg(x, y, x, y + h, hw); _seg(x, y + h, x + w * 0.8, y + h, hw);
+        _seg(x, y + h * 0.5, x + w * 0.7, y + h * 0.5, hw);
+        return w * 0.8;
+    }
+    if (k == 72) {          // H
+        _seg(x, y, x, y + h, hw); _seg(x + w, y, x + w, y + h, hw); _seg(x, y + h * 0.5, x + w, y + h * 0.5, hw);
+        return w;
+    }
+    if (k == 73) {          // I
+        _seg(x, y, x, y + h, hw);
+        return 0.0;
+    }
+    if (k == 75) {          // K
+        _seg(x, y, x, y + h, hw); _seg(x + w * 0.85, y, x, y + h * 0.58, hw); _seg(x + w * 0.28, y + h * 0.4, x + w * 0.9, y + h, hw);
+        return w * 0.9;
+    }
+    if (k == 76) {          // L
+        _seg(x, y, x, y + h, hw); _seg(x, y + h, x + w * 0.75, y + h, hw);
+        return w * 0.75;
+    }
+    if (k == 77) {          // M
+        _seg(x, y + h, x, y, hw); _seg(x, y, x + w * 0.6, y + h * 0.7, hw);
+        _seg(x + w * 0.6, y + h * 0.7, x + w * 1.2, y, hw); _seg(x + w * 1.2, y, x + w * 1.2, y + h, hw);
+        return w * 1.2;
+    }
+    if (k == 78) {          // N
+        _seg(x, y + h, x, y, hw); _seg(x, y, x + w, y + h, hw); _seg(x + w, y + h, x + w, y, hw);
+        return w;
+    }
+    if (k == 79) {          // O
+        _arc(x + h * 0.5, y + h * 0.5, h * 0.5, h * 0.5, 0.0, TAU, hw);
+        return h;
+    }
+    if (k == 80 || k == 82) {   // P, R
+        _seg(x, y + h, x, y, hw); _seg(x, y, x + w * 0.55, y, hw);
+        _arc(x + w * 0.55, y + h * 0.27, h * 0.27, h * 0.27, 0.0 - 1.5708, 1.5708, hw);
+        _seg(x + w * 0.55, y + h * 0.54, x, y + h * 0.54, hw);
+        if (k == 82) { _seg(x + w * 0.45, y + h * 0.54, x + w * 0.85, y + h, hw); }
+        return w * 0.55 + h * 0.27;
+    }
+    if (k == 83) {          // S
+        let is f64 as r = h * 0.25;
+        _arc(x + w * 0.5, y + r, w * 0.5, r, 0.0 - 0.45, 0.0 - 4.7124, hw);
+        _arc(x + w * 0.5, y + h - r, w * 0.5, r, 0.0 - 1.5708, 2.6, hw);
+        return w;
+    }
+    if (k == 84) {          // T
+        _seg(x, y, x + w, y, hw); _seg(x + w * 0.5, y, x + w * 0.5, y + h, hw);
+        return w;
+    }
+    if (k == 85) {          // U
+        let is f64 as r = w * 0.5;
+        _seg(x, y, x, y + h - r, hw); _seg(x + w, y, x + w, y + h - r, hw);
+        _arc(x + r, y + h - r, r, r, 0.0, 3.14159, hw);
+        return w;
+    }
+    if (k == 86) {          // V
+        _seg(x, y, x + w * 0.5, y + h, hw); _seg(x + w * 0.5, y + h, x + w, y, hw);
+        return w;
+    }
+    if (k == 118) {         // v
+        _seg(x, y + h * 0.4, x + w * 0.35, y + h, hw); _seg(x + w * 0.35, y + h, x + w * 0.7, y + h * 0.4, hw);
+        return w * 0.7;
+    }
+    if (k == 48) {          // 0
+        _arc(x + w * 0.4, y + h * 0.5, w * 0.4, h * 0.5, 0.0, TAU, hw);
+        return w * 0.8;
+    }
+    if (k == 49) {          // 1
+        _seg(x, y + h * 0.22, x + w * 0.3, y, hw); _seg(x + w * 0.3, y, x + w * 0.3, y + h, hw);
+        return w * 0.3;
+    }
+    if (k == 46) {          // .
+        _seg(x, y + h, x, y + h, hw * 1.2);
+        return 0.0;
+    }
+    if (k == 47) {          // /
+        _seg(x, y + h, x + w * 0.5, y, hw);
+        return w * 0.5;
+    }
+    return w * 0.6;         // a space
+}
+
+// s at (x, y) top left, letters h tall, track pixels between them; how wide.
+fn _text(s as *u8, x as f64, y as f64, h as f64, hw as f64, track as f64) as f64 {
+    let is f64 as cx with mut = x;
+    let is i64 as i with mut = 0;
+    while (s[i] != cast(u8, 0)) {
+        cx = cx + _glyph(s[i], cx, y, h, hw) + track;
+        i = i + 1;
+    }
+    return cx - track - x;
+}
+
+// How wide _text would be, measured by drawing it off the buffer.
+fn _measure(s as *u8, h as f64, hw as f64, track as f64) as f64 {
+    let is i64 as w = _cw;
+    _cw = 0;
+    let is f64 as r = _text(s, 0.0 - 100000.0, 0.0 - 100000.0, h, hw, track);
+    _cw = w;
+    return r;
+}
+
+// The mark: a hexagon open on the right, a C. (cx, cy) its middle, r its
+// circumradius, hw half its stroke.
+fn _mark(cx as f64, cy as f64, r as f64, hw as f64) as void {
+    let is f64 as k = 0.8660254037844386;
+    _seg(cx + k * r, cy - 0.5 * r, cx, cy - r, hw);
+    _seg(cx, cy - r, cx - k * r, cy - 0.5 * r, hw);
+    _seg(cx - k * r, cy - 0.5 * r, cx - k * r, cy + 0.5 * r, hw);
+    _seg(cx - k * r, cy + 0.5 * r, cx, cy + r, hw);
+    _seg(cx, cy + r, cx + k * r, cy + 0.5 * r, hw);
+}
+
+// The coverage laid on the base: the colour (r, g, b) where covered, and no
+// light under it.
+fn _lay(base as *u8, w as i64, h as i64, r as f64, g as f64, b as f64) as void {
+    let is i64 as i with mut = 0;
+    while (i < w * h) {
+        let is i64 as c = cast(i64, _cov[i]);
+        if (c > 0) {
+            let is i64 as k = i * 4;
+            base[k] = cast(u8, (cast(i64, base[k]) * (255 - c) + cast(i64, r * 255.0) * c) / 255);
+            base[k + 1] = cast(u8, (cast(i64, base[k + 1]) * (255 - c) + cast(i64, g * 255.0) * c) / 255);
+            base[k + 2] = cast(u8, (cast(i64, base[k + 2]) * (255 - c) + cast(i64, b * 255.0) * c) / 255);
+            base[k + 3] = cast(u8, cast(i64, base[k + 3]) * (255 - c) / 255);
+        }
+        i = i + 1;
+    }
+}
+
+// --- Base: what stays ---
+
+// The base of scene id, w by h, into base (w * h * 4 bytes). cov is w * h
+// bytes of scratch for the strokes.
+fn base(id as i64, w as i64, h as i64, out as *u8, cov as *u8) as void {
+    _pal();
+    if (id == HORIZONTE) { _horizon(cast(f64, w) / cast(f64, h)); }
+    _cov = cov;
+    _cw = w;
+    _ch = h;
+    let is i64 as i with mut = 0;
+    while (i < w * h) { cov[i] = cast(u8, 0); i = i + 1; }
+    let is f64 as fw = cast(f64, w);
+    let is f64 as fh = cast(f64, h);
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        let is i64 as x with mut = 0;
+        while (x < w) {
+            let is f64 as fx = cast(f64, x) + 0.5;
+            let is f64 as fy = cast(f64, y) + 0.5;
+            let is f64 as p_x = (fx - fw * 0.5) / fh;
+            let is f64 as p_y = (fh * 0.5 - fy) / fh;
+            let is f64 as v = vig(fx / fw, fy / fh);
+            let is f64 as gr = (hi(x, y) - 0.5) * 0.018;
+            let is i64 as k = (y * w + x) * 4;
+            _base_px(id, p_x, p_y, fx, fy, fw, fh, out, k);
+            out[k] = _b(cast(f64, out[k]) / 255.0 * v + gr);
+            out[k + 1] = _b(cast(f64, out[k + 1]) / 255.0 * v + gr);
+            out[k + 2] = _b(cast(f64, out[k + 2]) / 255.0 * v + gr);
+            out[k + 3] = _b(cast(f64, out[k + 3]) / 255.0 * v);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    _overlay(id, fw, fh);
+    if (id == SEDA) { _lay(out, w, h, 1.0, 1.0, 1.0); }
+    if (id == HORIZONTE) { _lay(out, w, h, pr(C_HI), pg(C_HI), pb(C_HI)); }
+}
+
+// What the scene writes over itself, into the coverage.
+fn _overlay(id as i64, fw as f64, fh as f64) as void {
+    let is f64 as cq = fw / 100.0;          // the pictures' "cqw": a hundredth of the width
+    if (id == SEDA) {
+        // the mark and the name, in the middle
+        let is f64 as unit = 5.4 * cq / 2.4;
+        _mark(fw * 0.5, fh * 0.445, unit, 0.18 * unit);
+        let is f64 as th = 2.05 * cq * 0.7;
+        let is f64 as tr = 2.05 * cq * 0.62;
+        let is f64 as thin = fmax(0.6, th * 0.05);
+        let is f64 as wa = _measure("CAUSTIC", th, thin, tr);
+        let is f64 as wb = _measure("OS", th, thin * 2.2, tr);
+        let is f64 as x0 = fw * 0.5 - (wa + tr + wb) * 0.5;
+        let is f64 as ty = fh * 0.514 + 2.05 * cq * 0.25;
+        _text("CAUSTIC", x0, ty, th, thin, tr);
+        _text("OS", x0 + wa + tr, ty, th, thin * 2.2, tr);
+        // the corners
+        let is f64 as ch = 0.78 * cq * 0.72;
+        let is f64 as ct = 0.78 * cq * 0.38;
+        let is f64 as cx = 2.7 * cq;
+        let is f64 as cy = 2.6 * cq;
+        _text("CAUSTICOS", cx, cy, ch, fmax(0.55, ch * 0.11), ct);
+        _text("v1.0.0", cx, cy + ch * 2.6, ch, fmax(0.5, ch * 0.07), ct);
+        _seg(cx, cy + ch * 4.6, cx + 0.9 * cq, cy + ch * 4.6, 0.5);
+        let is f64 as sh = 0.62 * cq * 0.72;
+        let is f64 as sb = fh - 2.6 * cq;
+        _text("SHELL", cx, sb - sh, sh, fmax(0.5, sh * 0.11), ct);
+        _text("COMPOSITOR", cx, sb - sh * 3.8, sh, fmax(0.5, sh * 0.11), ct);
+        _text("KERNEL", cx, sb - sh * 6.6, sh, fmax(0.5, sh * 0.11), ct);
+        _seg(cx, sb - sh * 8.8, cx + 0.9 * cq, sb - sh * 8.8, 0.5);
+        // a plus at the top right, five slashes at the bottom right
+        let is f64 as px = fw - 2.3 * cq - 1.1 * cq;
+        let is f64 as py = 2.0 * cq + 1.1 * cq;
+        _seg(px - 1.1 * cq, py, px + 1.1 * cq, py, 0.5);
+        _seg(px, py - 1.1 * cq, px, py + 1.1 * cq, 0.5);
+        let is f64 as sx = fw - 2.6 * cq - 6.5 * cq * 0.42;
+        let is f64 as sy = fh - 3.3 * cq;
+        let is i64 as j with mut = 0;
+        while (j < 5) {
+            let is f64 as ox = sx + cast(f64, j) * 1.5 * cq * 0.42;
+            _seg(ox, sy, ox + 1.5 * cq * 0.3, sy - 1.5 * cq * 0.75, 0.6);
+            j = j + 1;
+        }
+    }
+    if (id == HORIZONTE) {
+        let is f64 as unit = 4.2 * cq / 2.4;
+        _mark(fw * 0.5, fh * 0.462, unit, 0.2 * unit);
+    }
+}
+
+fn _put(out as *u8, k as i64, r as f64, g as f64, b as f64, m as f64) as void {
+    out[k] = _b(r);
+    out[k + 1] = _b(g);
+    out[k + 2] = _b(b);
+    out[k + 3] = _b(m);
+}
+
+fn steel(px as f64, py as f64) as f64 {
+    let is f64 as s = noise(px * 2.0, py * 220.0) * 0.5 + noise(px * 6.0, py * 600.0) * 0.5;
+    return (0.75 + 0.35 * s) * (0.8 + 0.4 * fbm(px * 3.0, py * 3.0, 4));
+}
+
+// The etched plate's grid: which cell a point is in, and its line's facts.
+fn _line_indent(line as i64) as f64 { return ffloor(hi(line, 3) * 6.0) * 2.0; }
+fn _line_len(line as i64) as f64 { return 14.0 + ffloor(hi(line, 7) * 46.0); }
+
+// The horizon's curve, for a screen asp wide to 1 tall.
+let is f64 as hz_cx with mut = 0.0;
+let is f64 as hz_cy with mut = 0.0;
+let is f64 as hz_r with mut = 0.0;
+let is f64 as hz_ax with mut = 0.0;
+let is f64 as hz_ay with mut = 0.0;
+let is f64 as hz_dx with mut = 0.0;
+let is f64 as hz_dy with mut = 0.0;
+let is f64 as hz_half with mut = 0.0;
+fn _horizon(asp as f64) as void {
+    hz_ax = 0.0 - 0.5 * asp;
+    hz_ay = 0.0 - 0.43;
+    let is f64 as bx = 0.5 * asp;
+    let is f64 as by = 0.03;
+    let is f64 as l = len2(bx - hz_ax, by - hz_ay);
+    hz_dx = (bx - hz_ax) / l;
+    hz_dy = (by - hz_ay) / l;
+    hz_r = 4.2;
+    hz_half = l * 0.5;
+    let is f64 as mx = (hz_ax + bx) * 0.5;
+    let is f64 as my = (hz_ay + by) * 0.5;
+    let is f64 as off = fsqrt(hz_r * hz_r - hz_half * hz_half);
+    // the normal, rotated a quarter left; the centre is down from it
+    hz_cx = mx - (0.0 - hz_dy) * off;
+    hz_cy = my - hz_dx * off;
+}
+
+fn _tri(px0 as f64, py0 as f64, r as f64) as f64 {
+    let is f64 as k = 1.7320508075688772;
+    let is f64 as px with mut = fabs(px0) - r;
+    let is f64 as py with mut = py0 + r / k;
+    if (px + k * py > 0.0) {
+        let is f64 as nx = (px - k * py) / 2.0;
+        let is f64 as ny = (0.0 - k * px - py) / 2.0;
+        px = nx;
+        py = ny;
+    }
+    px = px - clamp(px, 0.0 - 2.0 * r, 0.0);
+    let is f64 as l = len2(px, py);
+    if (py < 0.0) { return l; }
+    return 0.0 - l;
+}
+
+// One base pixel at p (and fx, fy in pixels): r, g, b, mask into out[k..].
+fn _base_px(id as i64, p_x as f64, p_y as f64, fx as f64, fy as f64, fw as f64, fh as f64, out as *u8, k as i64) as void {
+    if (id == SEDA) {
+        let is f64 as g = 0.006 + 0.012 * sstep(1.2, 0.0, len2(p_x - 0.3, p_y - 0.1));
+        _put(out, k, g, g, g, 1.0);
+        return;
+    }
+    if (id == CHAPA) {
+        let is f64 as s = steel(p_x, p_y) * 1.15;
+        let is f64 as r with mut = 0.11 * s;
+        let is f64 as g with mut = 0.1 * s;
+        let is f64 as b with mut = 0.095 * s;
+        let is f64 as gx = p_x * 52.0 + 60.0;
+        let is f64 as gy = p_y * 26.0;
+        let is f64 as cx = ffloor(gx);
+        let is f64 as cy = ffloor(gy);
+        let is f64 as fpx = gx - cx;
+        let is f64 as fpy = gy - cy;
+        let is i64 as line = cast(i64, cy);
+        let is f64 as ind = _line_indent(line);
+        let is f64 as ln = _line_len(line);
+        let is f64 as glyph with mut = 0.0;
+        if (cx >= ind && cx <= ind + ln && hi(cast(i64, cx) * 7 + 1, line) >= 0.25 && hi(line, 11) >= 0.3) { glyph = 1.0; }
+        let is f64 as body with mut = 0.0;
+        if (glyph > 0.0 && fpx >= 0.18 && fpx <= 0.82 && fpy >= 0.2 && fpy <= 0.8) { body = 1.0; }
+        let is f64 as pit = noise(fx * 0.35, fy * 0.35);
+        if (body > 0.0) {
+            r = 0.05 + pr(C_RUST) * 0.15 * pit;
+            g = 0.04 + pg(C_RUST) * 0.15 * pit;
+            b = 0.035 + pb(C_RUST) * 0.15 * pit;
+        }
+        if (glyph > 0.0 && fpy >= 0.8 && fpy <= 0.84 && fpx >= 0.18 && fpx <= 0.82) {
+            r = r + pr(C_HI) * 0.12; g = g + pg(C_HI) * 0.12; b = b + pb(C_HI) * 0.12;
+        }
+        let is f64 as am = 0.06 * fexp(0.0 - len2(p_x - 0.3, p_y + 0.1) * 2.0);
+        r = r + pr(C_AMBER) * am; g = g + pg(C_AMBER) * am; b = b + pb(C_AMBER) * am;
+        _put(out, k, r, g, b, body);
+        return;
+    }
+    if (id == FEIXE) {
+        let is f64 as t = sstep(0.0 - 0.6, 0.5, p_y) * 0.6;
+        let is f64 as r with mut = mixf(pr(C_BG) * 0.8, pr(C_WIN), t);
+        let is f64 as g with mut = mixf(pg(C_BG) * 0.8, pg(C_WIN), t);
+        let is f64 as b with mut = mixf(pb(C_BG) * 0.8, pb(C_WIN), t);
+        // the window the light comes through, turned half a radian
+        let is f64 as dx = p_x + 0.62;
+        let is f64 as dy = p_y - 0.58;
+        let is f64 as c = 0.8775825618903728;
+        let is f64 as s = 0.0 - 0.479425538604203;
+        let is f64 as qx = c * dx + s * dy;
+        let is f64 as qy = 0.0 - s * dx + c * dy;
+        let is f64 as frame = fmax(fabs(qx) - 0.07, fabs(qy) - 0.1);
+        let is f64 as a = sstep(0.01, 0.0 - 0.01, frame) * 0.9;
+        let is f64 as gl = fexp(0.0 - fmax(frame, 0.0) * 22.0) * 0.5;
+        r = r + pr(C_HI) * a + pr(C_WARM) * gl;
+        g = g + pg(C_HI) * a + pg(C_WARM) * gl;
+        b = b + pb(C_HI) * a + pb(C_WARM) * gl;
+        _put(out, k, r, g, b, 1.0);
+        return;
+    }
+    if (id == AURORA) {
+        let is f64 as t = sstep(0.0 - 0.5, 0.5, p_y);
+        let is f64 as r with mut = mixf(0.07, 0.02, t);
+        let is f64 as g with mut = mixf(0.055, 0.025, t);
+        let is f64 as b with mut = mixf(0.06, 0.035, t);
+        let is f64 as st = hi(cast(i64, fx * 0.5), cast(i64, fy * 0.5));
+        if (st > 0.993) {
+            let is f64 as sv = fpow(st, 600.0) * 0.8 * sstep(0.0 - 0.1, 0.4, p_y);
+            r = r + sv; g = g + sv; b = b + sv;
+        }
+        let is f64 as hills = 0.0 - 0.12 + 0.06 * fsin(p_x * 2.3 + 0.4) + 0.03 * fsin(p_x * 5.1);
+        let is f64 as hm = sstep(0.003, 0.0 - 0.003, p_y - hills) * sstep(0.0 - 0.3, 0.0 - 0.28, p_y);
+        r = mixf(r, 0.02, hm); g = mixf(g, 0.016, hm); b = mixf(b, 0.015, hm);
+        let is f64 as lake = sstep(0.0 - 0.29, 0.0 - 0.31, p_y);
+        r = mixf(r, r * 0.25, lake); g = mixf(g, g * 0.25, lake); b = mixf(b, b * 0.25, lake);
+        _put(out, k, r, g, b, (1.0 - hm) * (1.0 - 0.75 * lake));
+        return;
+    }
+    if (id == GOTA) {
+        let is f64 as ux = p_x * 1.2;
+        let is f64 as uy = p_y * 1.2;
+        let is f64 as f1 = fbm(ux * 3.0, uy * 3.0, 4);
+        let is f64 as f2 = 0.55 + 0.45 * fbm(ux * 1.3 + 5.0, uy * 1.3 + 5.0, 4);
+        let is f64 as r with mut = mixf(0.16, 0.32, f1) * f2;
+        let is f64 as g with mut = mixf(0.11, 0.22, f1) * f2;
+        let is f64 as b with mut = mixf(0.08, 0.15, f1) * f2;
+        let is f64 as dk = sstep(0.1, 1.1, len2(p_x, p_y));
+        r = mixf(r, r * 0.55 + 0.02, dk); g = mixf(g, g * 0.55 + 0.03, dk); b = mixf(b, b * 0.55 + 0.03, dk);
+        _put(out, k, r, g, b, 1.0 - 0.45 * dk);
+        return;
+    }
+    if (id == RAIOS) {
+        let is f64 as t = sstep(0.0 - 0.6, 0.55, p_y);
+        let is f64 as r with mut = mixf(0.06, 0.42, t);
+        let is f64 as g with mut = mixf(0.045, 0.28, t);
+        let is f64 as b with mut = mixf(0.04, 0.17, t);
+        let is f64 as gl = 0.0 - 0.22 + 0.03 * fsin(p_x * 3.0);
+        let is f64 as below = gl - p_y;
+        let is f64 as st = sstep(0.0, 0.35, below);
+        let is f64 as sm = sstep(0.0, 0.01, below);
+        r = mixf(r, mixf(0.4, 0.14, st), sm);
+        g = mixf(g, mixf(0.28, 0.1, st), sm);
+        b = mixf(b, mixf(0.18, 0.08, st), sm);
+        _put(out, k, r, g, b, 1.0);
+        return;
+    }
+    if (id == PRISMA) {
+        let is f64 as t = 0.5 + 0.4 * p_y;
+        let is f64 as r with mut = mixf(pr(C_BG), pr(C_WIN), t);
+        let is f64 as g with mut = mixf(pg(C_BG), pg(C_WIN), t);
+        let is f64 as b with mut = mixf(pb(C_BG), pb(C_WIN), t);
+        let is f64 as fl = sstep(0.0 - 0.28, 0.0 - 0.3, p_y);
+        r = r * (1.0 - 0.6 * fl); g = g * (1.0 - 0.6 * fl); b = b * (1.0 - 0.6 * fl);
+        let is f64 as d = _tri(p_x + 0.12, p_y - 0.02, 0.2);
+        let is f64 as gs = sstep(0.003, 0.0 - 0.003, d) * 0.7;
+        let is f64 as gt = 0.5 + p_y * 2.0;
+        r = mixf(r, mixf(0.2, 0.38, gt), gs); g = mixf(g, mixf(0.16, 0.3, gt), gs); b = mixf(b, mixf(0.13, 0.24, gt), gs);
+        let is f64 as e1 = fexp(0.0 - fabs(d) * 160.0) * 0.64;
+        let is f64 as e2 = fexp(0.0 - fabs(d) * 20.0) * 0.08;
+        r = r + pr(C_HI) * e1 + pr(C_WARM) * e2;
+        g = g + pg(C_HI) * e1 + pg(C_WARM) * e2;
+        b = b + pb(C_HI) * e1 + pb(C_WARM) * e2;
+        _put(out, k, r, g, b, 1.0);
+        return;
+    }
+    // HORIZONTE
+    let is f64 as t = sstep(0.0 - 0.5, 0.5, p_y);
+    let is f64 as r with mut = mixf(0.052, 0.042, t);
+    let is f64 as g with mut = mixf(0.03, 0.026, t);
+    let is f64 as b with mut = mixf(0.022, 0.02, t);
+    let is f64 as d = len2(p_x - hz_cx, p_y - hz_cy) - hz_r;
+    let is f64 as inside = sstep(0.0015, 0.0 - 0.0015, d);
+    let is f64 as m with mut = 1.0;
+    if (inside > 0.0) {
+        let is f64 as gx = p_x * hz_dx + p_y * hz_dy;
+        let is f64 as tex = fbm(gx * 140.0, d * 520.0, 3) * 0.55 + fbm(gx * 28.0, d * 90.0, 3) * 0.45;
+        r = mixf(r, 0.045 * (0.7 + 0.5 * tex), inside);
+        g = mixf(g, 0.026 * (0.7 + 0.5 * tex), inside);
+        b = mixf(b, 0.018 * (0.7 + 0.5 * tex), inside);
+        m = mixf(1.0, sat(0.65 + 0.45 * tex), inside);
+    }
+    _put(out, k, r, g, b, m);
+}
+
+// --- Where the light can be ---
+//
+// A scene whose light is a band (the horizon's rim) says, row by row, the
+// one or two spans of pixels it can fall in; light() draws and compose()
+// lays only those, and everything else in a buffer stays the base it was
+// laid with once. Other scenes light the whole row.
+
+let is f64 as HZ_OUT with imut = 0.22;    // how far above the rim the haze reaches
+let is f64 as HZ_IN  with imut = 0.5;     // how far into the ground the grazing light goes
+
+// The spans of row y (screen pixels) the light of scene id can fall in, into
+// sp[0..4] as x0, x1, x2, x3 (each [x0, x1) and [x2, x3), empty when equal);
+// whether the whole row is one span.
+fn spans(id as i64, y as i64, w as i64, h as i64, sp as *i64) as i64 {
+    sp[0] = 0; sp[1] = w; sp[2] = 0; sp[3] = 0;
+    if (id != HORIZONTE) { return 1; }
+    let is f64 as fw = cast(f64, w);
+    let is f64 as fh = cast(f64, h);
+    let is f64 as py = (fh * 0.5 - (cast(f64, y) + 0.5)) / fh;
+    let is f64 as dy = py - hz_cy;
+    let is f64 as ro = hz_r + HZ_OUT;
+    let is f64 as ri = hz_r - HZ_IN;
+    sp[0] = 0; sp[1] = 0;
+    if (ro * ro - dy * dy <= 0.0) { return 0; }
+    let is f64 as xo = fsqrt(ro * ro - dy * dy);
+    let is f64 as xi with mut = 0.0 - 1.0;
+    if (ri * ri - dy * dy > 0.0) { xi = fsqrt(ri * ri - dy * dy); }
+    // in screen pixels: x = (px * h) + w / 2
+    let is f64 as a0 = (hz_cx - xo) * fh + fw * 0.5;
+    let is f64 as a3 = (hz_cx + xo) * fh + fw * 0.5;
+    if (xi < 0.0) {
+        sp[0] = cast(i64, clamp(ffloor(a0), 0.0, fw));
+        sp[1] = cast(i64, clamp(ffloor(a3) + 1.0, 0.0, fw));
+        return 0;
+    }
+    let is f64 as a1 = (hz_cx - xi) * fh + fw * 0.5;
+    let is f64 as a2 = (hz_cx + xi) * fh + fw * 0.5;
+    sp[0] = cast(i64, clamp(ffloor(a0), 0.0, fw));
+    sp[1] = cast(i64, clamp(ffloor(a1) + 1.0, 0.0, fw));
+    sp[2] = cast(i64, clamp(ffloor(a2), 0.0, fw));
+    sp[3] = cast(i64, clamp(ffloor(a3) + 1.0, 0.0, fw));
+    return 0;
+}
+
+// --- The horizon's light, worked out once ---
+//
+// Everything about the light on the horizon is fixed but how far along the
+// rim the glint is: per pixel it is X * shape * (0.45 + 0.75 * glint(s)),
+// where s is how far along the rim the pixel is. So the field holds, per
+// pixel, s (in 1024ths) and X * shape twice — what the glint adds, and what
+// is there without it — and a frame is a table of 1024 glints and a multiply.
+// FIELD_BYTES a pixel: s (2 bytes), the still light R G B, the glint's R G B.
+
+let is i64 as FIELD_BYTES with imut = 8;
+let is i64 as GL_N with imut = 1024;
+let is [1024]i64 as glint_t with mut;
+
+fn needs_field(id as i64) as i64 { return cast(i64, id == HORIZONTE); }
+
+fn field(id as i64, w as i64, h as i64, fd as *u8) as void {
+    if (id != HORIZONTE) { return; }
+    _pal();
+    let is f64 as fw = cast(f64, w);
+    let is f64 as fh = cast(f64, h);
+    _horizon(fw / fh);
+    let is f64 as rimr = mixf(pr(C_AMBER), pr(C_WARM), 0.5) * 1.15;
+    let is f64 as rimg = mixf(pg(C_AMBER), pg(C_WARM), 0.5) * 1.15;
+    let is f64 as rimb = mixf(pb(C_AMBER), pb(C_WARM), 0.5) * 1.15;
+    let is f64 as gr0 = mixf(pr(C_EMBER), pr(C_AMBER), 0.4) * 0.5;
+    let is f64 as gg0 = mixf(pg(C_EMBER), pg(C_AMBER), 0.4) * 0.5;
+    let is f64 as gb0 = mixf(pb(C_EMBER), pb(C_AMBER), 0.4) * 0.5;
+    let is [4]i64 as sp;
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        let is i64 as q with mut = y * w * FIELD_BYTES;
+        let is i64 as e = (y + 1) * w * FIELD_BYTES;
+        while (q < e) { fd[q] = cast(u8, 0); q = q + 1; }
+        spans(id, y, w, h, &sp[0]);
+        let is i64 as part with mut = 0;
+        let is i64 as x with mut = sp[0];
+        let is i64 as xe with mut = sp[1];
+        while (part < 2) {
+            while (x < xe) {
+                let is f64 as p_x = (cast(f64, x) + 0.5 - fw * 0.5) / fh;
+                let is f64 as p_y = (fh * 0.5 - (cast(f64, y) + 0.5)) / fh;
+                let is f64 as d = len2(p_x - hz_cx, p_y - hz_cy) - hz_r;
+                let is f64 as s = sat(((p_x - hz_ax) * hz_dx + (p_y - hz_ay) * hz_dy) / (2.0 * hz_half));
+                let is f64 as shape = sstep(0.0, 0.25, s) * sstep(1.05, 0.55, s);
+                let is f64 as rim = fexp(0.0 - fabs(d) * fh / 2.2);
+                let is f64 as haze = fexp(0.0 - fmax(d, 0.0) * 26.0) * 0.32;
+                let is f64 as inside = sstep(0.0015, 0.0 - 0.0015, d);
+                let is f64 as dn = fmin(d, 0.0);
+                let is f64 as gt = fexp(dn * 9.0) * inside * sstep(0.0 - 0.5, 0.0 - 0.05, d);
+                let is f64 as wm = 0.2 * fexp(dn * 40.0) * inside;
+                let is f64 as xr = (rim * rimr + haze * pr(C_EMBER) + gt * gr0 + wm * pr(C_WARM)) * shape;
+                let is f64 as xg = (rim * rimg + haze * pg(C_EMBER) + gt * gg0 + wm * pg(C_WARM)) * shape;
+                let is f64 as xb = (rim * rimb + haze * pb(C_EMBER) + gt * gb0 + wm * pb(C_WARM)) * shape;
+                let is i64 as k = (y * w + x) * FIELD_BYTES;
+                let is i64 as si = cast(i64, s * 1023.0);
+                fd[k] = cast(u8, si & 255);
+                fd[k + 1] = cast(u8, si >> 8);
+                fd[k + 2] = _b(xr * 0.45);
+                fd[k + 3] = _b(xg * 0.45);
+                fd[k + 4] = _b(xb * 0.45);
+                fd[k + 5] = _b(xr * 0.75);
+                fd[k + 6] = _b(xg * 0.75);
+                fd[k + 7] = _b(xb * 0.75);
+                x = x + 1;
+            }
+            part = part + 1;
+            if (sp[3] > sp[2]) { x = sp[2]; xe = sp[3]; sp[3] = 0; } else { part = 2; }
+        }
+        y = y + 1;
+    }
+}
+
+// The horizon's frame: the glint along the rim where the pointer points, and
+// base + the field's light, through the mask, into out — only in the band.
+fn horizon_frame(w as i64, h as i64, mx as f64, bs as *u8, fd as *u8, out as *u8, only_lit as i64) as void {
+    let is f64 as fw = cast(f64, w);
+    let is f64 as fh = cast(f64, h);
+    _horizon(fw / fh);
+    let is f64 as asp = fw / fh;
+    let is f64 as target = clamp(0.5 + mx / asp, 0.15, 0.85);
+    let is i64 as i with mut = 0;
+    while (i < GL_N) {
+        let is f64 as gd = (cast(f64, i) / 1023.0 - target) * 3.2;
+        glint_t[i] = cast(i64, fexp(0.0 - gd * gd) * 256.0);
+        i = i + 1;
+    }
+    let is [4]i64 as sp;
+    let is i64 as y with mut = 0;
+    while (y < h) {
+        let is i64 as x with mut = 0;
+        let is i64 as xe with mut = w;
+        if (only_lit == 1) {
+            spans(HORIZONTE, y, w, h, &sp[0]);
+            x = sp[0];
+            xe = sp[1];
+        } else {
+            sp[2] = 0;
+            sp[3] = 0;
+        }
+        let is i64 as part with mut = 0;
+        while (part < 2) {
+            while (x < xe) {
+                let is i64 as k = (y * w + x) * 4;
+                let is i64 as q = (y * w + x) * FIELD_BYTES;
+                let is i64 as g = glint_t[cast(i64, fd[q]) | (cast(i64, fd[q + 1]) << 8)];
+                let is i64 as m = cast(i64, bs[k + 3]);
+                let is i64 as r with mut = cast(i64, bs[k]) + (cast(i64, fd[q + 2]) + cast(i64, fd[q + 5]) * g / 256) * m / 255;
+                let is i64 as gg with mut = cast(i64, bs[k + 1]) + (cast(i64, fd[q + 3]) + cast(i64, fd[q + 6]) * g / 256) * m / 255;
+                let is i64 as b with mut = cast(i64, bs[k + 2]) + (cast(i64, fd[q + 4]) + cast(i64, fd[q + 7]) * g / 256) * m / 255;
+                if (r > 255) { r = 255; }
+                if (gg > 255) { gg = 255; }
+                if (b > 255) { b = 255; }
+                out[k] = cast(u8, r);
+                out[k + 1] = cast(u8, gg);
+                out[k + 2] = cast(u8, b);
+                out[k + 3] = cast(u8, 255);
+                x = x + 1;
+            }
+            part = part + 1;
+            if (sp[3] > sp[2]) { x = sp[2]; xe = sp[3]; sp[3] = 0; } else { part = 2; }
+        }
+        y = y + 1;
+    }
+}
+
+// --- Light: what moves ---
+
+// The light of scene id at t, the pointer at (mx, my), for a screen w by h,
+// into light (light_w * light_h * 4 bytes). drops: DROPS triples x, y, when
+// it fell (the water's; others ignore it).
+fn light(id as i64, w as i64, h as i64, t as f64, mx as f64, my as f64, drops as *f64, out as *u8) as void {
+    _pal();
+    let is i64 as f = factor(id);
+    let is i64 as lw = light_w(id, w);
+    let is i64 as lh = light_h(id, h);
+    let is f64 as fw = cast(f64, w);
+    let is f64 as fh = cast(f64, h);
+    if (id == HORIZONTE) { _horizon(fw / fh); }
+    if (id == SEDA) {
+        _sheet_table(0, 1.6, 0.18, 1.5, 0.02, 0.36, 1.3, 0.3, 0.05, t);
+        _sheet_table(1, 1.9, 0.14, 1.7, 0.04, 0.3, 1.6, 2.1, 0.045, t);
+        _sheet_table(2, 1.3, 0.1, 2.2, 0.1, 0.22, 1.9, 4.2, 0.06, t);
+        _sheet_table(3, 1.1, 0.08, 2.6, 0.02, 0.14, 2.4, 5.3, 0.07, t);
+        sheet_cs[0] = fcos(0.0 - 0.55); sheet_cs[1] = fsin(0.0 - 0.55);
+        sheet_cs[2] = fcos(0.26); sheet_cs[3] = fsin(0.26);
+        sheet_cs[4] = fcos(0.62); sheet_cs[5] = fsin(0.62);
+        sheet_cs[6] = fcos(0.0 - 1.1); sheet_cs[7] = fsin(0.0 - 1.1);
+    }
+    let is [4]i64 as sp;
+    let is i64 as y with mut = 0;
+    while (y < lh) {
+        let is i64 as x with mut = 0;
+        let is i64 as xe with mut = lw;
+        let is i64 as part with mut = 0;
+        if (f == 1 && spans(id, y, w, h, &sp[0]) == 0) { x = sp[0]; xe = sp[1]; }
+        while (part < 2) {
+        while (x < xe) {
+            let is f64 as fx = (cast(f64, x) + 0.5) * cast(f64, f);
+            let is f64 as fy = (cast(f64, y) + 0.5) * cast(f64, f);
+            let is f64 as p_x = (fx - fw * 0.5) / fh;
+            let is f64 as p_y = (fh * 0.5 - fy) / fh;
+            let is i64 as k = (y * lw + x) * 4;
+            _light_px(id, p_x, p_y, cast(f64, x), cast(f64, y), fh, t, mx, my, drops, out, k);
+            x = x + 1;
+        }
+        part = part + 1;
+        if (f == 1 && sp[3] > sp[2]) { x = sp[2]; xe = sp[3]; sp[3] = 0; } else { part = 2; }
+        }
+        y = y + 1;
+    }
+}
+
+let is f64 as lr with mut = 0.0;
+let is f64 as lg with mut = 0.0;
+let is f64 as lb with mut = 0.0;
+fn _add(c as i64, s as f64) as void { lr = lr + PAL[c * 3] * s; lg = lg + PAL[c * 3 + 1] * s; lb = lb + PAL[c * 3 + 2] * s; }
+
+// One sheet of silk, as the shader drew it: a band along a curve whose width
+// swings through zero so it twists, lit like satin from the pointer.
+let is [8]f64 as sheet_cs with mut;   // each sheet's turn, cos and sin: once a frame, not a pixel
+// Along each sheet, what depends only on how far along it a pixel is — its
+// middle line, its width, how much of it there is — tabled once a frame:
+// SHEET_N samples over [-len, len].
+let is i64 as SHEET_N with imut = 512;
+let is [2048]f64 as sheet_c with mut;
+let is [2048]f64 as sheet_w with mut;
+let is [2048]f64 as sheet_a with mut;
+let is [4]f64 as sheet_len with mut;
+
+fn _sheet_table(n as i64, ln as f64, amp as f64, freq as f64, w0 as f64, w1 as f64, wf as f64, ph as f64, spd as f64, t as f64) as void {
+    sheet_len[n] = ln;
+    let is i64 as i with mut = 0;
+    while (i < SHEET_N) {
+        let is f64 as qx = (cast(f64, i) / cast(f64, SHEET_N - 1) * 2.0 - 1.0) * ln;
+        sheet_c[n * SHEET_N + i] = amp * fsin(qx * freq + ph + t * spd) + 0.08 * fsin(qx * freq * 2.1 + ph * 1.7 + t * spd * 1.3);
+        sheet_w[n * SHEET_N + i] = w0 + w1 * fsin(qx * wf + ph * 1.3 + t * spd * 1.6);
+        sheet_a[n * SHEET_N + i] = sstep(0.0 - ln, 0.0 - ln * 0.55, qx) * sstep(ln, ln * 0.4, qx);
+        i = i + 1;
+    }
+}
+
+fn _sheet(p_x as f64, p_y as f64, ax as f64, ay as f64, n as i64, ln as f64, amp as f64, freq as f64,
+          w0 as f64, w1 as f64, wf as f64, ph as f64, spd as f64, lit as f64, t as f64, mx as f64, my as f64, fh as f64) as f64 {
+    let is f64 as c = sheet_cs[n * 2];
+    let is f64 as s = sheet_cs[n * 2 + 1];
+    let is f64 as dx = p_x - ax;
+    let is f64 as dy0 = p_y - ay;
+    let is f64 as qx = c * dx + s * dy0;
+    let is f64 as qy = 0.0 - s * dx + c * dy0;
+    if (qx <= 0.0 - ln || qx >= ln) { return 0.0; }
+    let is f64 as fi = (qx / ln + 1.0) * 0.5 * cast(f64, SHEET_N - 1);
+    let is i64 as i0 = cast(i64, fi);
+    let is f64 as fr = fi - cast(f64, i0);
+    let is i64 as b0 = n * SHEET_N + i0;
+    let is i64 as b1 with mut = b0 + 1;
+    if (i0 >= SHEET_N - 1) { b1 = b0; }
+    let is f64 as along = sheet_a[b0] + (sheet_a[b1] - sheet_a[b0]) * fr;
+    if (along <= 0.0) { return 0.0; }
+    let is f64 as cc = sheet_c[b0] + (sheet_c[b1] - sheet_c[b0]) * fr;
+    let is f64 as w = sheet_w[b0] + (sheet_w[b1] - sheet_w[b0]) * fr;
+    let is f64 as dy = qy - cc;
+    let is f64 as aw = fabs(w);
+    let is f64 as v = dy / fmax(aw, 0.0001);
+    let is f64 as edge = fabs(fabs(dy) - aw);
+    // the edge line and the halo only where they show: past these they are
+    // under a 255th, and an exp each is most of what a sheet costs
+    let is f64 as line with mut = 0.0;
+    if (edge * fh < 16.0) { line = expneg(edge * fh / 2.0) * along * lit; }
+    let is f64 as halo_d = fmax(fabs(dy) - aw, 0.0);
+    let is f64 as fold with mut = 0.0;
+    if (aw < 0.5) { fold = expneg(aw * 9.0); }
+    let is f64 as halo with mut = 0.0;
+    if (halo_d < 0.35) { halo = expneg(halo_d * 9.0) * along * lit * 0.05 * (1.0 + fold * 3.0); }
+    if (fabs(v) > 1.0) { return line * 0.75 + halo; }
+    let is f64 as lx = mx - ax;
+    let is f64 as ly = my - ay;
+    let is f64 as ll = fmax(0.0001, len2(lx, ly));
+    let is f64 as rly = (0.0 - s * lx + c * ly) / ll;
+    let is f64 as sg with mut = 1.0;
+    if (w < 0.0) { sg = 0.0 - 1.0; }
+    let is f64 as side = sat(0.5 + 0.5 * v * sg * rly);
+    let is f64 as satin = side * side * (0.25 + 0.75 * sstep(0.0, 0.35, aw)) + fold * 0.9;
+    let is f64 as bb = satin * lit * (0.65 + 0.35 * noise(qx * 1.2, qy * 18.0 + t * 0.02));
+    return bb * along * 0.78 + line * 0.75 + halo;
+}
+
+fn _screen(a as f64, b as f64) as f64 { return 1.0 - (1.0 - a) * (1.0 - b); }
+
+fn _light_px(id as i64, p_x as f64, p_y as f64, lx as f64, ly as f64, fh as f64, t as f64, mx as f64, my as f64,
+             drops as *f64, out as *u8, k as i64) as void {
+    lr = 0.0;
+    lg = 0.0;
+    lb = 0.0;
+    if (id == SEDA) {
+        let is f64 as px = mx * 0.025;
+        let is f64 as py = my * 0.025;
+        let is f64 as v with mut = 0.0;
+        v = _screen(v, _sheet(p_x + px * 0.6, p_y + py * 0.6, 0.55, 0.32, 0, 1.6, 0.18, 1.5, 0.02, 0.36, 1.3, 0.3, 0.05, 0.95, t, mx, my, fh));
+        v = _screen(v, _sheet(p_x + px, p_y + py, 0.1, 0.0 - 0.33, 1, 1.9, 0.14, 1.7, 0.04, 0.3, 1.6, 2.1, 0.045, 0.85, t, mx, my, fh));
+        v = _screen(v, _sheet(p_x + px * 1.4, p_y + py * 1.4, 0.62, 0.0 - 0.42, 2, 1.3, 0.1, 2.2, 0.1, 0.22, 1.9, 4.2, 0.06, 0.45, t, mx, my, fh));
+        v = _screen(v, _sheet(p_x + px * 0.3, p_y + py * 0.3, 0.9, 0.05, 3, 1.1, 0.08, 2.6, 0.02, 0.14, 2.4, 5.3, 0.07, 0.55, t, mx, my, fh));
+        lr = v; lg = v; lb = v;
+    } else if (id == CHAPA) {
+        let is f64 as gx = p_x * 52.0 + 60.0;
+        let is f64 as gy = p_y * 26.0;
+        let is i64 as line = cast(i64, ffloor(gy));
+        let is f64 as cx = ffloor(gx);
+        let is f64 as ind = _line_indent(line);
+        let is f64 as ln = _line_len(line);
+        let is f64 as heat with mut = 0.0;
+        if (hi(line, 21) >= 0.8) {
+            let is f64 as run = fract(t * (0.03 + 0.04 * hi(line, 5)) + hi(line, 9));
+            let is f64 as behind = gx - (ind + run * (ln + 8.0));
+            if (behind <= 0.5) { heat = heat + fexp(0.0 - fabs(behind) * 1.6) * 1.6; }
+            if (behind <= 0.0) { heat = heat + fexp(behind * 0.25) * 0.45; }
+        }
+        let is f64 as near = fexp(0.0 - len2(p_x - mx, p_y - my) * 9.0);
+        if (near > 0.01) {
+            let is f64 as boil = 0.5 + 0.5 * fsin(t * 6.0 + hi(cast(i64, cx), line) * 30.0);
+            heat = heat + near * (0.6 + 0.8 * boil);
+        }
+        lr = mixf(pr(C_EMBER), pr(C_HOT), 0.5) * heat;
+        lg = mixf(pg(C_EMBER), pg(C_HOT), 0.5) * heat;
+        lb = mixf(pb(C_EMBER), pb(C_HOT), 0.5) * heat;
+    } else if (id == FEIXE) {
+        let is f64 as sx = clamp(mx, 0.0 - 0.6, 0.75);
+        let is f64 as sy = clamp(my * 0.35 - 0.3, 0.0 - 0.42, 0.0 - 0.18);
+        let is f64 as flick = 0.93 + 0.07 * fsin(t * 1.3) * fsin(t * 0.7);
+        let is f64 as on = sstep(1.05, 0.7, len2((p_x - sx) / 0.52, (p_y - sy) / 0.15));
+        if (on > 0.0) {
+            let is f64 as fu = (p_x - sx) / 0.52 * 1.8;
+            let is f64 as fv = (p_y - sy) / 0.15 * 0.9 / fmax(0.25, 0.55 - p_y * 0.4);
+            let is f64 as cs = caustic(fu * 0.9 + 0.3 + sx * 0.5, fv * 0.9 + 0.3 + sy * 0.5, 3.1 + t * 0.4);
+            _add(C_AMBER, on * (0.35 + cs * 1.1) * flick);
+            _add(C_HI, on * cs * cs * 0.35);
+        }
+        let is f64 as srx = 0.0 - 0.62;
+        let is f64 as sry = 0.58;
+        let is f64 as ddx = sx - srx;
+        let is f64 as ddy = sy - sry;
+        let is f64 as tt = sat(((p_x - srx) * ddx + (p_y - sry) * ddy) / (ddx * ddx + ddy * ddy));
+        let is f64 as wd = mixf(0.05, 0.5, tt);
+        let is f64 as off = len2(p_x - (srx + ddx * tt), p_y - (sry + ddy * tt));
+        let is f64 as beam = sstep(wd, wd * 0.15, off) * (1.0 - tt * 0.35) * sstep(0.0, 0.05, tt);
+        if (beam > 0.0) {
+            let is f64 as dust = 0.7 + 0.6 * fbm(p_x * 9.0 + t * 0.05, p_y * 9.0 + t * 0.08, 2);
+            _add(C_WARM, beam * 0.22 * dust * flick);
+            let is f64 as sp = hf(lx + t * 0.75, ly - t * 1.5);
+            if (sp > 0.985) { _add(C_HI, beam * (sp - 0.985) * 60.0); }
+        }
+    } else if (id == AURORA) {
+        let is i64 as kk with mut = 0;
+        while (kk < 3) {
+            let is f64 as fk = cast(f64, kk);
+            let is f64 as lean = (mx - p_x) * (p_y + 0.2) * 0.25;
+            let is f64 as x = p_x + lean + (fbm(p_x * 1.1 + fk * 3.0 + t * 0.035, fk + t * 0.025, 3) - 0.5) * 0.6 + mx * 0.04 * (fk + 1.0);
+            let is f64 as bs = 0.0 - 0.05 + fk * 0.12 + 0.1 * fsin(x * 2.0 + fk * 2.0 + t * 0.12);
+            let is f64 as up = p_y - bs;
+            let is f64 as curtain = sstep(0.0 - 0.01, 0.03, up) * fexp(0.0 - fmax(up, 0.0) * (3.2 - fk * 0.6));
+            if (curtain > 0.003) {
+                let is f64 as th = caustic(x * 1.6 + fk + t * 0.015, up * 0.18 + fk * 0.3, 2.0 + fk + t * 0.2);
+                let is f64 as rays = 0.55 + 0.45 * sstep(0.3, 0.75, fbm(x * 7.0 + t * 0.08, fk * 5.0, 3));
+                let is f64 as v = curtain * (0.18 + th * 0.9) * rays * (0.8 + 0.4 * fexp(0.0 - fabs(p_x - mx) * 2.0));
+                if (kk == 0) { _add(C_AMBER, v); } else if (kk == 1) { _add(C_EMBER, v); } else { _add(C_SAGE, v); }
+            }
+            kk = kk + 1;
+        }
+    } else if (id == GOTA) {
+        let is f64 as nx with mut = 0.0;
+        let is f64 as ny with mut = 0.0;
+        let is f64 as crest with mut = 0.0;
+        let is i64 as i with mut = 0;
+        while (i < DROPS) {
+            let is f64 as age = t - drops[i * 3 + 2];
+            if (age >= 0.0 && age <= 6.0) {
+                let is f64 as dx = p_x - drops[i * 3];
+                let is f64 as dy = p_y - drops[i * 3 + 1];
+                let is f64 as r = len2(dx, dy);
+                let is f64 as front = age * 0.17;
+                if (r <= front + 0.02 && r > 0.0001) {
+                    let is f64 as env = fexp(0.0 - fmax(r - front, 0.0) * 40.0) * fexp(0.0 - r * 4.0) * sstep(0.0, 0.04, r) * sstep(6.0, 2.0, age);
+                    let is f64 as ph = r * 48.0 - age * 8.0;
+                    let is f64 as cph = fcos(ph);
+                    nx = nx + dx / r * cph * 48.0 * env * 0.0011;
+                    ny = ny + dy / r * cph * 48.0 * env * 0.0011;
+                    if (cph > 0.0) {
+                        let is f64 as c2 = cph * cph;
+                        let is f64 as c4 = c2 * c2;
+                        crest = crest + c4 * c4 * c2 * env;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        let is f64 as cs = caustic(p_x * 1.2 + nx * 1.5 + 0.4, p_y * 1.2 + ny * 1.5 + 0.4, 1.9 + t * 0.3);
+        _add(C_AMBER, cs * 0.9);
+        _add(C_HI, cs * cs * 0.25 + crest * crest * 0.3);
+        _add(C_WARM, crest * 0.5);
+    } else if (id == RAIOS) {
+        let is f64 as sunx = clamp(mx, 0.0 - 0.8, 0.8) * 0.8;
+        let is f64 as gl = 0.0 - 0.22 + 0.03 * fsin(p_x * 3.0);
+        let is f64 as below = gl - p_y;
+        let is f64 as sm = sstep(0.0, 0.01, below);
+        if (sm < 1.0) {
+            let is f64 as dx = p_x - sunx;
+            let is f64 as dy = p_y - 1.1;
+            let is f64 as ang = fatan2(dx, 0.0 - dy);
+            let is f64 as sway = fsin(t * 0.25) * 0.12 + fsin(t * 0.17 + 1.0) * 0.08;
+            let is f64 as r1 = fbm(ang * 16.0 + sway, 1.3 + t * 0.04, 4);
+            let is f64 as r2 = fbm(ang * 41.0 - sway * 2.0, 7.0 + t * 0.06, 4);
+            let is f64 as rays = (fpow(r1, 2.2) * 2.2 + r2 * r2 * r2 * 1.5) * sstep(0.0 - 0.6, 0.4, p_y) * 0.55;
+            let is f64 as wv = 1.0 - sm;
+            _add(C_WARM, wv * (rays * 0.45 + 0.25 * fexp(0.0 - len2(p_x - sunx, p_y - 0.55) * 3.0) * sstep(0.2, 0.55, p_y)));
+            if (p_y > 0.36) {
+                let is f64 as su = caustic(p_x * 1.5 + 2.0, p_y * 5.0 + 2.0, 3.0 + t * 0.5) * sstep(0.36, 0.5, p_y);
+                _add(C_HI, wv * su * 0.35);
+            }
+        }
+        if (sm > 0.0) {
+            let is f64 as bb = fmax(below, 0.0);
+            let is f64 as cs = caustic(p_x / (0.5 + bb * 2.0) * 0.35 + 1.0, 1.0 / (bb + 0.08) * 0.35 + 1.0, 2.2 + t * 0.35);
+            _add(C_AMBER, sm * cs * 0.8 * sstep(0.4, 0.0, bb) * (0.6 + 0.6 * fexp(0.0 - fabs(p_x - sunx * 0.6) * 2.0)));
+        }
+    } else if (id == PRISMA) {
+        let is f64 as cx = 0.0 - 0.12;
+        let is f64 as cy = 0.02;
+        let is f64 as d = _tri(p_x - cx, p_y - cy, 0.2);
+        let is f64 as glass = sstep(0.003, 0.0 - 0.003, d);
+        let is f64 as aim = clamp(my, 0.0 - 0.4, 0.4);
+        let is f64 as pulse = 0.82 + 0.18 * fsin(t * 1.1);
+        let is f64 as fl = sstep(0.0 - 0.28, 0.0 - 0.3, p_y);
+        if (p_x < cx - 0.1) {
+            let is f64 as yin = 0.07 + aim * 0.25 + (p_x + 0.9) * (0.0 - 0.05 - aim * 0.25);
+            let is f64 as dd = fabs(p_y - yin);
+            _add(C_HI, sstep(0.006, 0.0, dd) * 0.9 * pulse);
+            _add(C_WARM, fexp(0.0 - dd * 60.0) * 0.25 * pulse);
+        }
+        let is f64 as vx = p_x - cx - 0.08;
+        let is f64 as vy = p_y - cy;
+        if (vx >= 0.0) {
+            let is f64 as a = fatan2(vy, vx) + aim * 0.6;
+            let is f64 as fan = sstep(0.05, 0.02, a) * sstep(0.0 - 0.62, 0.0 - 0.58, a);
+            if (fan > 0.0) {
+                let is f64 as s = sat((0.0 - (a - 0.03)) / 0.62);
+                let is f64 as sr with mut = 0.0;
+                let is f64 as sg with mut = 0.0;
+                let is f64 as sb with mut = 0.0;
+                if (s < 0.33) {
+                    sr = mixf(pr(C_HI), pr(C_WARM), s * 3.0); sg = mixf(pg(C_HI), pg(C_WARM), s * 3.0); sb = mixf(pb(C_HI), pb(C_WARM), s * 3.0);
+                } else if (s < 0.66) {
+                    sr = mixf(pr(C_WARM), pr(C_EMBER), s * 3.0 - 1.0); sg = mixf(pg(C_WARM), pg(C_EMBER), s * 3.0 - 1.0); sb = mixf(pb(C_WARM), pb(C_EMBER), s * 3.0 - 1.0);
+                } else {
+                    sr = mixf(pr(C_EMBER), pr(C_ROSE), s * 3.0 - 2.0); sg = mixf(pg(C_EMBER), pg(C_ROSE), s * 3.0 - 2.0); sb = mixf(pb(C_EMBER), pb(C_ROSE), s * 3.0 - 2.0);
+                }
+                let is f64 as vl = len2(vx, vy);
+                let is f64 as cs = caustic(vl * 1.4 - t * 0.07 + 3.0, a * 2.0 + 3.0, 2.0 + t * 0.35);
+                let is f64 as amt = fan * (0.22 + cs * 0.7) * fexp(0.0 - vl * 0.5) * pulse * (1.0 - 0.6 * fl) + fan * cs * 0.5 * fl;
+                lr = lr + sr * amt; lg = lg + sg * amt; lb = lb + sb * amt;
+            }
+        }
+        lr = lr * (1.0 - 0.7 * glass); lg = lg * (1.0 - 0.7 * glass); lb = lb * (1.0 - 0.7 * glass);
+        if (glass > 0.0) {
+            _add(C_WARM, caustic((p_x - cx) * 3.0, (p_y - cy) * 3.0, 1.2 + t * 0.25) * 0.245 * glass);
+        }
+    } else {
+        // HORIZONTE: the rim, its haze and the light grazing the ground
+        let is f64 as d = len2(p_x - hz_cx, p_y - hz_cy) - hz_r;
+        if (d < HZ_OUT && d > 0.0 - HZ_IN) {
+            let is f64 as asp = hz_half * 2.0 * hz_dx;
+            let is f64 as s = sat(((p_x - hz_ax) * hz_dx + (p_y - hz_ay) * hz_dy) / (2.0 * hz_half));
+            let is f64 as target = clamp(0.5 + mx / fmax(asp, 0.1), 0.15, 0.85);
+            let is f64 as gd = (s - target) * 3.2;
+            let is f64 as glint = fexp(0.0 - gd * gd);
+            let is f64 as shape = sstep(0.0, 0.25, s) * sstep(1.05, 0.55, s);
+            let is f64 as lit = shape * (0.45 + 0.75 * glint);
+            if (lit > 0.0) {
+                let is f64 as rim = fexp(0.0 - fabs(d) * fh / 2.2) * lit;
+                let is f64 as haze = fexp(0.0 - fmax(d, 0.0) * 26.0) * lit;
+                let is f64 as inside = sstep(0.0015, 0.0 - 0.0015, d);
+                let is f64 as dn = fmin(d, 0.0);
+                let is f64 as gt = (fexp(dn * 15.0) * 0.5 * lit) * inside * sstep(0.0 - 0.3, 0.0 - 0.12, d);
+                lr = mixf(pr(C_EMBER), pr(C_AMBER), 0.4) * gt;
+                lg = mixf(pg(C_EMBER), pg(C_AMBER), 0.4) * gt;
+                lb = mixf(pb(C_EMBER), pb(C_AMBER), 0.4) * gt;
+                _add(C_WARM, 0.2 * fexp(dn * 40.0) * lit * inside);
+                let is f64 as rr = rim * 1.15;
+                lr = lr + mixf(pr(C_AMBER), pr(C_WARM), glint) * rr;
+                lg = lg + mixf(pg(C_AMBER), pg(C_WARM), glint) * rr;
+                lb = lb + mixf(pb(C_AMBER), pb(C_WARM), glint) * rr;
+                _add(C_EMBER, haze * 0.32);
+            }
+        }
+    }
+    out[k] = _b(lr);
+    out[k + 1] = _b(lg);
+    out[k + 2] = _b(lb);
+    out[k + 3] = cast(u8, 0);
+}
+
+// --- Putting them together ---
+
+// base + light through the mask, the light scaled up bilinearly, into out
+// (w * h * 4: R, G, B, 255), rows y0 to y1. only_lit: just where the light
+// can fall (spans), the rest of out holding the base already.
+fn compose(id as i64, w as i64, h as i64, bs as *u8, lt as *u8, out as *u8, y0 as i64, y1 as i64, only_lit as i64) as void {
+    let is i64 as f = factor(id);
+    let is i64 as lw = light_w(id, w);
+    let is i64 as lh = light_h(id, h);
+    let is i64 as y with mut = y0;
+    if (f == 1) {
+        let is [4]i64 as sp;
+        while (y < y1) {
+            let is i64 as x with mut = 0;
+            let is i64 as xe with mut = w;
+            let is i64 as row = y * w * 4;
+            if (only_lit == 1 && spans(id, y, w, h, &sp[0]) == 0) { x = sp[0]; xe = sp[1]; }
+            let is i64 as part with mut = 0;
+            while (part < 2) {
+            while (x < xe) {
+                let is i64 as k = row + x * 4;
+                let is i64 as m = cast(i64, bs[k + 3]);
+                let is i64 as r with mut = cast(i64, bs[k]) + cast(i64, lt[k]) * m / 255;
+                let is i64 as g with mut = cast(i64, bs[k + 1]) + cast(i64, lt[k + 1]) * m / 255;
+                let is i64 as b with mut = cast(i64, bs[k + 2]) + cast(i64, lt[k + 2]) * m / 255;
+                if (r > 255) { r = 255; }
+                if (g > 255) { g = 255; }
+                if (b > 255) { b = 255; }
+                out[k] = cast(u8, r);
+                out[k + 1] = cast(u8, g);
+                out[k + 2] = cast(u8, b);
+                out[k + 3] = cast(u8, 255);
+                x = x + 1;
+            }
+            part = part + 1;
+            if (only_lit == 1 && sp[3] > sp[2]) { x = sp[2]; xe = sp[3]; sp[3] = 0; } else { part = 2; }
+            }
+            y = y + 1;
+        }
+        return;
+    }
+    while (y < y1) {
+        // the two light rows around this one and how far between, in 256ths
+        let is i64 as sy256 with mut = ((2 * y + 1) * 256) / (2 * f) - 128;
+        if (sy256 < 0) { sy256 = 0; }
+        let is i64 as j0 with mut = sy256 >> 8;
+        let is i64 as wy = sy256 & 255;
+        let is i64 as j1 with mut = j0 + 1;
+        if (j0 > lh - 1) { j0 = lh - 1; }
+        if (j1 > lh - 1) { j1 = lh - 1; }
+        let is i64 as r0 = j0 * lw * 4;
+        let is i64 as r1 = j1 * lw * 4;
+        let is i64 as row = y * w * 4;
+        let is i64 as x with mut = 0;
+        while (x < w) {
+            let is i64 as sx256 with mut = ((2 * x + 1) * 256) / (2 * f) - 128;
+            if (sx256 < 0) { sx256 = 0; }
+            let is i64 as i0 with mut = sx256 >> 8;
+            let is i64 as wx = sx256 & 255;
+            let is i64 as i1 with mut = i0 + 1;
+            if (i0 > lw - 1) { i0 = lw - 1; }
+            if (i1 > lw - 1) { i1 = lw - 1; }
+            let is i64 as a = r0 + i0 * 4;
+            let is i64 as b2 = r0 + i1 * 4;
+            let is i64 as c = r1 + i0 * 4;
+            let is i64 as d = r1 + i1 * 4;
+            let is i64 as k = row + x * 4;
+            let is i64 as m = cast(i64, bs[k + 3]);
+            let is i64 as ch with mut = 0;
+            while (ch < 3) {
+                let is i64 as top = cast(i64, lt[a + ch]) * (256 - wx) + cast(i64, lt[b2 + ch]) * wx;
+                let is i64 as bot = cast(i64, lt[c + ch]) * (256 - wx) + cast(i64, lt[d + ch]) * wx;
+                let is i64 as l = (top * (256 - wy) + bot * wy) >> 16;
+                let is i64 as v with mut = cast(i64, bs[k + ch]) + l * m / 255;
+                if (v > 255) { v = 255; }
+                out[k + ch] = cast(u8, v);
+                ch = ch + 1;
+            }
+            out[k + 3] = cast(u8, 255);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}

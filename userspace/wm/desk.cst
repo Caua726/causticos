@@ -1,0 +1,216 @@
+// wm/desk.cst — the living background: keeping backdrop.cse running and fed.
+//
+// The config names a scene (s.desk_want, lib/scenes/names) or none. When it
+// names one, the WM starts /backdrop.cse with a channel of its own as KEY_WM
+// — not a window: no slot in the window table, no frame, no focus, no
+// taskbar button — tells it the screen and the scene, and from then on
+// passes between it and the compositor what a window's surface would pass:
+// its segment once, each buffer it presents, and back the moment that buffer
+// is on the screen, so it draws the next one only then. It is told where the
+// pointer is (the latest position, at most once a WM frame) and whether a
+// maximised window covers the desktop, so it draws nothing nobody can see.
+//
+// When the config names none, or another kind of wallpaper, it is asked to
+// close and the compositor goes back to the wallpaper. If it dies, it is
+// started again — at most once every five seconds, so a scene that cannot
+// run does not cost the machine a spawn a frame.
+use "state.cst" as s;
+use "window.cst" as win;
+use "std/os/causticos.cst" as sys;
+use "../lib/wmproto/wmproto.cst" as wmp;
+use "../lib/compo_proto/compo_proto.cst" as cp;
+
+let is i64 as fd with mut = 0;            // our end of its channel; -1 none
+let is i64 as pid with mut = 0;
+let is i64 as fill with mut = 0;
+let is [32]u8 as acc with mut;
+let is i64 as scene_sent with mut = 0;    // what it was last told
+let is i64 as flags_sent with mut = 0;
+let is i64 as mx_sent with mut = 0;
+let is i64 as my_sent with mut = 0;
+let is i64 as cov_sent with mut = 0;
+let is i64 as next_try with mut = 0;      // no start before this
+let is i64 as shown with mut = 0;         // the compositor shows its buffers
+let is i64 as ready with mut = 0;
+let is i64 as seg_wait with mut = 0;      // its segment, not yet taken by the compositor; -1 none
+let is i64 as seg_pages with mut = 0;
+let is i64 as seg_wh with mut = 0;
+
+fn _init() as void {
+    if (ready == 1) { return; }
+    fd = 0 - 1;
+    pid = 0 - 1;
+    scene_sent = 0 - 1;
+    flags_sent = 0 - 1;
+    mx_sent = 0 - 1;
+    my_sent = 0 - 1;
+    cov_sent = 0 - 1;
+    seg_wait = 0 - 1;
+    ready = 1;
+}
+
+fn running() as i64 { _init(); return cast(i64, fd >= 0); }
+fn chan() as i64 { _init(); return fd; }
+
+fn _start() as void {
+    let is i64 as now = sys.time_ns();
+    if (now < next_try) { return; }
+    next_try = now + 5000000000;
+    let is [4]i64 as st;
+    if (sys.stat(cast(*u8, "/backdrop.cse"), cast(*u8, &st[0])) != 0) {
+        sys.write_serial(cast(*u8, "wm: no /backdrop.cse\n"), 21);
+        return;
+    }
+    let is [2]i64 as ch;
+    if (sys.channel_create(&ch[0]) != 0) { return; }
+    wmp.msg_send(ch[0], wmp.MSG_WELCOME, s.scr_w, s.scr_h, 0);
+    let is [2]i64 as acts;
+    acts[0] = sys.KEY_WM;
+    acts[1] = ch[1];
+    let is [2]i64 as av;
+    av[0] = cast(i64, "backdrop"); av[1] = 8;
+    let is i64 as p = sys.spawn_path(cast(*u8, "/backdrop.cse"), cast(*u8, &acts[0]), 1, cast(*u8, &av[0]), 1);
+    sys.close(ch[1]);
+    if (p < 0) {
+        wmp.log_kv(cast(*u8, "wm: backdrop did not start rc="), 30, p);
+        sys.close(ch[0]);
+        return;
+    }
+    wmp.log_kv(cast(*u8, "wm: backdrop pid="), 17, p);
+    fd = ch[0];
+    pid = p;
+    fill = 0;
+    scene_sent = 0 - 1;
+    flags_sent = 0 - 1;
+    mx_sent = 0 - 1;
+    my_sent = 0 - 1;
+    cov_sent = 0 - 1;
+    shown = 0;
+}
+
+// It is gone: the channel let go, the process reaped, the wallpaper back.
+fn _gone() as void {
+    if (fd >= 0) { sys.write_serial(cast(*u8, "wm: backdrop gone\n"), 18); }
+    if (seg_wait >= 0) { sys.close(seg_wait); seg_wait = 0 - 1; }
+    if (fd < 0) { return; }
+    sys.close(fd);
+    fd = 0 - 1;
+    if (pid >= 0) {
+        let is i64 as stv with mut = 0;
+        sys.wait(pid, &stv);
+        pid = 0 - 1;
+    }
+    if (shown == 1) { cp.msg_send(s.wc_fd, cp.MSG_WC_DESK_OFF, 0, 0, 0); }
+    shown = 0;
+}
+
+fn _stop() as void {
+    if (fd < 0) { return; }
+    wmp.msg_send(fd, wmp.MSG_CLOSE_REQ, 0, 0, 0);
+    _gone();
+}
+
+// Whether a window hides the whole desktop: a maximised one in view.
+fn _covered() as i64 {
+    let is i64 as i with mut = 0;
+    while (i < s.MAX_WIN) {
+        if (s.wins[i].used == 1 && s.wins[i].role == wmp.ROLE_TOPLEVEL && s.wins[i].maximized == 1
+            && win.win_visible(i) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Once a WM frame: started or stopped as the config says, told what changed.
+fn sync() as void {
+    _init();
+    if (s.desk_want < 0) {
+        _stop();
+        next_try = 0;
+        return;
+    }
+    if (fd < 0) { _start(); }
+    if (fd < 0) { return; }
+    _hand();
+    if (s.desk_want != scene_sent || s.desk_flags != flags_sent) {
+        wmp.msg_send(fd, wmp.MSG_DESK_SCENE, s.desk_want, s.desk_flags, 0);
+        scene_sent = s.desk_want;
+        flags_sent = s.desk_flags;
+    }
+    let is i64 as cv = _covered();
+    if (cv != cov_sent) {
+        let is i64 as bits with mut = 0;
+        if (cv == 1) { bits = wmp.STATE_COVERED; }
+        wmp.msg_send(fd, wmp.MSG_STATE, bits, 0, 0);
+        cov_sent = cv;
+    }
+    if ((s.desk_flags & wmp.DESK_POINTER) != 0 && (s.mx != mx_sent || s.my != my_sent)) {
+        wmp.msg_send(fd, wmp.MSG_MOUSE_MOVE, 0, s.mx, s.my);
+        mx_sent = s.mx;
+        my_sent = s.my;
+    }
+}
+
+// Its segment on to the compositor, when the channel's one object slot is
+// free (a window's surface may be on its way through it): the object first,
+// then the message that names it. Tried again each frame until it goes.
+fn _hand() as void {
+    if (seg_wait < 0) { return; }
+    if (sys.fd_send(s.wc_fd, seg_wait) != 0) { return; }
+    cp.msg_send(s.wc_fd, cp.MSG_WC_DESK_SURFACE, seg_pages, seg_wh, 0);
+    sys.close(seg_wait);
+    seg_wait = 0 - 1;
+}
+
+// What it said. Called when its channel is readable or closed.
+fn service(got as i64) as void {
+    _init();
+    if (fd < 0) { return; }
+    let is [4]i64 as m;
+    let is i64 as guard with mut = 0;
+    while (guard < 64) {
+        // a read waits for bytes: only once the channel says it has some
+        if (guard > 0) {
+            let is [3]i64 as pe;
+            pe[0] = fd; pe[1] = sys.POLL_READABLE; pe[2] = 0;
+            sys.poll(&pe[0], 1, 0);
+            if ((pe[2] & sys.POLL_READABLE) == 0) { return; }
+        }
+        let is i64 as r = wmp.msg_read(fd, &fill, cast(*u8, &acc[0]), &m[0]);
+        if (r < 0) { _gone(); return; }
+        if (r == 0) { guard = 64; }
+        if (r == 1) {
+            if (m[0] == wmp.MSG_DESK_SURFACE) {
+                // its segment, on to the compositor: fd first, then the message
+                let is i64 as seg = sys.fd_recv(fd);
+                if (seg >= 0) {
+                    if (seg_wait >= 0) { sys.close(seg_wait); }
+                    seg_wait = seg;
+                    seg_pages = m[1];
+                    seg_wh = m[2];
+                    _hand();
+                }
+            } else if (m[0] == wmp.MSG_PRESENT && seg_wait >= 0) {
+                sys.write_serial(cast(*u8, "wm: background frame before its segment\n"), 40);
+            } else if (m[0] == wmp.MSG_PRESENT && seg_wait < 0) {
+                cp.msg_send(s.wc_fd, cp.MSG_WC_DESK_SHOW, m[1], 0, 0);
+                shown = 1;
+            } else if (m[0] == wmp.MSG_CLOSE) {
+                _gone();
+                return;
+            }
+        }
+        guard = guard + 1;
+    }
+    if ((got & (sys.POLL_CLOSED | sys.POLL_ERROR)) != 0 && (got & sys.POLL_READABLE) == 0) { _gone(); }
+}
+
+// The compositor has buffer b on the screen: the other is free.
+fn frame_done(b as i64) as void {
+    _init();
+    if (fd < 0) { return; }
+    wmp.msg_send(fd, wmp.MSG_FRAME, 1 - b, 0, 0);
+}
+
+// Going down: it is asked to close with everything else.
+fn shutdown() as void { _init(); _stop(); }
