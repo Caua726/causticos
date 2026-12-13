@@ -25,6 +25,10 @@ bin  wmprobe
 # is read after this one and overrides it key by key, and /var/wm also holds the
 # saved layout. The directory has to exist for either to work.
 file userspace/wm/wm.default.cst  /etc/wm.cst
+# The horizon (the default living background) is shown from this picture,
+# and drawn without it when it is missing.
+dir  /etc/wallpapers
+file assets/wallpapers/horizon.webp  /etc/wallpapers/horizon.webp
 dir  /var/wm
 
 # The toolkit's programs keep their windows, fonts and images in memory of
