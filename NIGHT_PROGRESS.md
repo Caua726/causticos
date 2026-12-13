@@ -195,3 +195,66 @@ them from the committed tree:
 - Temporary measurement edits were all removed; `git diff` for
   `comp_fx.cst`, `comp_scene.cst` and `comp_state.cst` is empty.
 
+## 2026-11-22 04:30 — direct measurements for items 1, 2 and 5
+
+Process gap closed: a read-only Scout and a read-only Reviewer were run
+sequentially in this session (one active at a time). The Scout designed the
+counter A/B; the Reviewer verdict is in `NIGHT_REPORT.md`. The earlier standing
+"no subagents" note is superseded for this session by the explicit policy that
+allows sequential subagents.
+
+Measurements (temporary counters only; all reverted; source diff clean):
+
+- Item 1: clip-focus PASS, `show=16 skip=16 flush=0 eff=16`. Pre-fix would
+  flush 16 times; each cursor flush is 8x2 = 16 no-op `_putpix` calls plus one
+  mark, so 256 no-op pixel calls + 16 marks removed. `HELLO_NS` was raised to
+  30 s only for this loaded-host run, then restored to 5 s.
+- Item 2: shell-interaction PASS, `place=16384 ascii=16384 table=0`. Pre-fix
+  would run the 493-range width search 16,384 times; committed code ran it 0.
+- Item 5: shell-interaction PASS with a temporary `seq 5000` command,
+  `bytes=24416 reads=16 eq256=103 flush=16`: 16 presents instead of 103 under
+  the old 256-byte cadence (6.4x fewer), output correctness still checked.
+- Raw lines: `build/night-logs/item1-dbg.txt`,
+  `build/night-logs/item25-dbg.txt`.
+
+Final state: all temporary source edits reversed, tracked source diff empty,
+affected binaries rebuilt at 04:28, `verify.sh --live-only --smp 1` PASS 2/2.
+A final clip-focus retry under host load 4.35 missed the 5 s HELLO deadline;
+that is environmental, and the earlier committed-source clip-focus run passed.
+
+Final Reviewer (this session, read-only): no CONFIRMED correctness regressions
+in the five commits; `userspace scripts profiles` diff empty and no
+instrumentation remains. It qualified item 5's 103 as a modeled count (floor 96,
+so "about 6x", now in the report) and noted items 3/4 raw serial logs were not
+retained. Those are recorded in `NIGHT_REPORT.md`.
+
+Branch-level blocker: the shared branch advanced during the session with
+concurrent commits touching `kernel/ipc/channel.cst`, `kernel/mm/pmm.cst` and
+`kernel/random_asm.s` (HEAD `7d23a6c`). This session did not author, verify,
+merge, rebase or revert them; `main` is still `19e1629`. The five userspace
+commits are intact. The user must decide where those kernel commits belong.
+No userspace item is BLOCKED.
+
+
+## 2026-11-22 19:25-19:35 — branch cleanup and final verification
+
+- Reflog: 24 commits on `agent/night-os`; this conversation authored
+  `af1d7e0`, `f064b50`, `91acecc`. Commits from `fe43152` on (kernel pmm/asm/
+  ipc/syscall and out-of-backlog userspace) came from another, unidentified
+  writer. Nothing was writing at 19:26.
+- With the user's approval: `agent/night-os-extra` = old tip `f108e58`
+  (nothing lost); `agent/night-os` moved to `af1d7e0`; final docs committed on
+  top. `git diff --name-only 19e1629..HEAD -- kernel` is empty.
+- Session cgroup had no limits after a host reboot, so heavy jobs ran under
+  `systemd-run --user --scope -p MemoryMax=2684354560 -p MemoryHigh=2147483648
+  -p CPUQuota=100%`.
+- `verify.sh --live-only --smp 1` (forced kernel + userspace rebuild): PASS 2/2.
+  Kernel image 1,161,168 bytes = baseline.
+- `test-clip-focus.sh` at the shipped `-smp 2`: failed twice; in both boots the
+  boot-time launcher (pid 5, untouched by the backlog) missed the WM's 5 s
+  HELLO deadline first, then the terminal. Same test at `-smp 1` (matches the
+  one-CPU cap; temporary edit, reverted): PASS.
+- Item 5 bound: old code needs >= ceil(24416/256) = 96 full-screen presents
+  for `seq 5000`; committed code measured 16 (>= 6.0x fewer).
+- Status: five items committed and verified; no kernel change on the branch;
+  nothing BLOCKED.

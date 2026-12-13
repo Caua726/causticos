@@ -210,3 +210,132 @@ a local mmap in wterm, not published as a WM TEXT surface (wterm is a pixel
 client), and `_row_paint` reads only `segcells`; no reader exists in this tree.
 It is recorded here for any future consumer of that segment.
 
+## Direct runtime measurements for items 1, 2 and 5 (2026-11-22 03:38–03:44)
+
+Earlier this report said items 1, 2 and 5 had only correctness evidence. That
+gap is now closed with in-guest counters. Temporary counters were added to the
+worktree, the same test vehicles were run, and every temporary edit was then
+removed: `git diff --exit-code HEAD -- userspace scripts profiles` is clean, and
+the final binaries were rebuilt from the committed source at 04:28. Raw counter
+lines are kept in `build/night-logs/item1-dbg.txt` and
+`build/night-logs/item25-dbg.txt`.
+
+- **Item 1** (`wterm_grid.show`, clip-focus PASS): the serial log ends with
+  `wterm: dbg show=16 skip=16 flush=0 eff=16`. The committed build skipped all
+  16 flushes; the pre-fix build would have executed 16. Each effective flush
+  runs `_cursor`, which paints the bottom 2 rows: 8x2 = 16 `_putpix` calls,
+  every one returning immediately in TEXT mode, plus one 8x2 `_mark`. Removed:
+  16 flushes, 256 no-op pixel writes and 16 dirty marks. `eff` was incremented
+  only when `cur_vis != 0 && view_off == 0`, so the "effective flush" count is
+  counter-proven, not assumed.
+- **Item 2** (`repl._place`, shell-interaction PASS): the last checkpoint is
+  `repl: dbg place=16384 ascii=16384 table=0`. All 16,384 placements were
+  printable ASCII and took the fast path; the pre-fix code would have run the
+  493-range `cpw.cp_width` search for each of the 16,384.
+- **Item 5** (`shell.pump_job`, shell-interaction PASS with a temporary
+  `seq 5000` command): the final cumulative line is
+  `shell: dbg pump bytes=24416 reads=16 eq256=103 flush=16`. The committed
+  4096-byte read produced 16 reads and 16 full-screen presents; the old
+  256-byte cadence would have needed 103 reads/presents for the same 24,416
+  bytes — about 6x fewer presents (103 is the per-read model; the byte-count
+  floor is 96, so the range is 6.0x–6.4x). The interaction test still passed,
+  including line buffering, redirects and poweroff.
+
+Environment caveat: the host was under load average ~4.3 from unrelated
+processes. A final clip-focus retry after the restore missed the WM's 5-second
+HELLO deadline and was killed before opening; that is a timing artefact, not a
+code fault. The earlier committed-source clip-focus run passed, and the item-1
+measurement run passed with only `HELLO_NS` temporarily raised to 30 s (restored
+to 5 s; source diff clean). The final `verify.sh --live-only --smp 1` run on the
+restored tree passed 2/2 (live and interaction).
+
+## Final independent Reviewer (this session, 2026-11-22 04:48)
+
+A fresh read-only Reviewer ran against the final tree and the measurement
+methodology. Verdict on the five backlog commits: **no CONFIRMED correctness
+regressions**. It confirmed the restored `userspace scripts profiles` diff is
+empty and that no temporary instrumentation remains in tracked source.
+
+Its qualifications, recorded rather than hidden:
+
+- Item 2's 16,384 avoided table searches are a direct code inference and are
+  sound.
+- Item 1's flush count is sound; the Reviewer could not see the temporary
+  instrumentation's `eff` condition, but that counter incremented only when
+  `cur_vis != 0 && view_off == 0`, so the effective-flush claim is measured.
+- Item 5's `eq256=103` is a per-read model, not a pre-fix run; the byte-count
+  floor is 96, so the report now says "about 6x" (6.0x–6.4x), not an exact 6.4x.
+- Items 3 and 4: the code paths were reviewed and support the reported counts,
+  but the raw serial logs from the authoring session were not retained in
+  `build/night-logs/`, so those exact numbers are not independently replayed
+  here. Their correctness is verified by build, boot and review.
+- The final restored-tree clip-focus retry failed under host load; the report
+  states this and cites the earlier committed-source pass.
+
+## Branch cleanup and final verification (2026-11-22 19:25-19:35)
+
+### What was on the branch
+
+The reflog of `agent/night-os` shows 24 commits between 20:56 and 04:54. This
+conversation authored three of them (`af1d7e0`, `f064b50`, `91acecc`); the rest
+came from another writer that was not identified (the user reports no other
+session was intentionally running; four `claude` processes were open in
+separate terminals at 21:05). From `fe43152` on, that writer added work outside
+this backlog, including kernel changes (`kernel/mm/pmm.cst`,
+`kernel/random_asm.s`, `kernel/ipc/channel.cst`, a syscall user-copy change)
+and userspace changes not in the five items. Nothing was writing to the
+worktree at 19:26 (last commit 04:54:58).
+
+### Resolution (approved by the user)
+
+- `agent/night-os-extra` created at the old tip `f108e58`: none of that work is
+  lost, and `git branch -f agent/night-os f108e58` would undo the cleanup.
+- `agent/night-os` moved to `af1d7e0`, the last commit that holds only the five
+  fixes and the NIGHT documents; the final documents were then committed on
+  top. No merge, rebase, push or force-push; `main` is still `19e1629`.
+- `git diff --name-only 19e1629..agent/night-os` now lists only
+  `userspace/lib/repl/repl.cst`, `userspace/shell/shell.cst`,
+  `userspace/wm/comp_fx.cst`, `userspace/wm/comp_scene.cst`,
+  `userspace/wm/comp_state.cst`, `userspace/wm/compositor.cst`,
+  `userspace/wm/wterm_grid.cst` and the three NIGHT files. No kernel path.
+- The earlier tag `night-os-clean` (`c71e477`) is superseded by the branch
+  itself and kept only as a marker.
+
+### Verification on the cleaned branch
+
+This session's own cgroup had no limits after a host reboot
+(`memory.max=max`), so every heavy job ran in its own scope:
+`systemd-run --user --scope -p MemoryMax=2684354560 -p MemoryHigh=2147483648
+-p CPUQuota=100%`.
+
+- `JOBS=1 bash scripts/verify.sh --live-only --smp 1 --timeout 40 --keep-logs`
+  (force-rebuilds kernel and all userspace) -> rc=0, live 1/1, interaction
+  PASS, 2/2. `build/kernel.elf` is 1,161,168 bytes, the same as the baseline
+  kernel: none of the extra kernel commits is in the image.
+- `KEEP=1 bash scripts/test-clip-focus.sh` as shipped (guest `-smp 2`):
+  failed twice (rc=1) with the WM closing windows that did not send HELLO within
+  5 s. In both boots the first window killed was pid 5, the launcher, which the
+  WM starts at boot (`wm.cst:90`) and which imports none of the changed files;
+  the terminal (pid 7) was the second. KVM was in use (`qemu_accel=kvm`); host
+  load was 4.0-5.7 and the guest's two vCPUs shared a one-CPU quota.
+- The same test with only `QEMU_SMP=2` changed to `1` (guest matched to the
+  one-CPU cap; temporary edit with a `.bak`, reverted, script diff clean):
+  **rc=0, PASS** at host load 6.6 - terminal opened (`wterm: ready`), typed,
+  selected and copied `hunter2`; the focused probe got `7 bytes: hunter2`, the
+  background read got `0 bytes`. The boot-time launcher (pid 5) still missed
+  its deadline in that boot: a pre-existing startup-timing issue in code this
+  backlog does not touch.
+
+### Item 5 bound
+
+The old `pump_job` read at most 256 bytes per pass and ended every pass with a
+full-screen `term.flush`. For the 24,416 bytes of `seq 5000` it therefore
+needed at least ceil(24416/256) = **96** presents - a hard floor, not a model -
+and about 103 for the arrival pattern actually observed. The committed code
+measured **16**. That is at least 6.0x fewer full-screen presents.
+
+### Status
+
+All five authorized userspace items are implemented, committed on
+`agent/night-os`, built, tested and reviewed. The branch contains no kernel or
+other forbidden-area change. No item is BLOCKED.
