@@ -258,3 +258,19 @@ No userspace item is BLOCKED.
   for `seq 5000`; committed code measured 16 (>= 6.0x fewer).
 - Status: five items committed and verified; no kernel change on the branch;
   nothing BLOCKED.
+
+## 2026-11-22 19:35-19:50 — A/B against the baseline and final review
+
+- Detached at `19e1629` (no edits to the fixes), built baseline userspace
+  (sizes = original baseline), tested, returned to `agent/night-os`, rebuilt.
+- Shipped clip-focus (`-smp 2`): baseline 0/2, fixes 0/3, same signature
+  (boot launcher pid 5 misses the 5 s HELLO deadline first). Not caused by the
+  fixes. Fixes pass at `-smp 1`.
+- Item 5 real before/after (same counters, `seq 5000`): 104 vs 16 presents
+  cumulative; 94 vs 7 for `seq 5000` alone. Temporary counters and test edit
+  reverted; `git diff` clean before returning to the branch.
+- Shell screens: 11/12 byte-identical baseline vs fixes; the 12th differs only
+  by ping timing (same text, shifted two lines).
+- Final gate on `cb9069f`: `verify.sh --live-only --smp 1` PASS 2/2.
+- Final read-only Reviewer: no confirmed regressions; wording issues fixed in
+  `NIGHT_REPORT.md`.

@@ -326,13 +326,58 @@ This session's own cgroup had no limits after a host reboot
   its deadline in that boot: a pre-existing startup-timing issue in code this
   backlog does not touch.
 
-### Item 5 bound
+### Item 5 — measured against the baseline
 
-The old `pump_job` read at most 256 bytes per pass and ended every pass with a
-full-screen `term.flush`. For the 24,416 bytes of `seq 5000` it therefore
-needed at least ceil(24416/256) = **96** presents - a hard floor, not a model -
-and about 103 for the arrival pattern actually observed. The committed code
-measured **16**. That is at least 6.0x fewer full-screen presents.
+The same test (shell interaction plus `seq 5000`, same counters) was run on the
+pre-fix baseline `19e1629` and on the fixes:
+
+| build | bytes | reads = full-screen presents |
+|---|---|---|
+| baseline `19e1629` (256-byte reads) | 24,416 cumulative | **104** |
+| fixes (4096-byte reads) | 24,416 cumulative | **16** |
+| `seq 5000` alone (minus the 523 bytes before it) | 23,893 | **94 → 7** |
+
+6.5x fewer presents over the whole test and about 13x for `seq 5000` alone; the
+baseline sat exactly at ceil(23893/256) = 94. Logs:
+`build/night-logs/item5-baseline-dbg.txt`, `build/night-logs/item25-dbg.txt`.
+(The earlier "24,416 bytes of `seq 5000`" / "≥96" wording in this report used
+the cumulative count and a floor; the table above supersedes it.)
+
+### A/B against the baseline (2026-11-22 19:35-19:50)
+
+`agent/night-os` was briefly detached at `19e1629` (no edits to the fixes),
+the baseline userspace was built (sizes equal the original baseline), tested,
+and the branch was checked out again and rebuilt.
+
+- **Shipped `test-clip-focus.sh` (`-smp 2`):** baseline 0/2 (rc=1:
+  `baseline-clip-1.log`, `baseline-clip-2.log`), fixes 0/3 (`clip-clean-branch*.log`,
+  `fixed-clip-smp2-paired.log`). Every failing boot has the same signature: the
+  WM kills pid 5, the boot-time launcher (`wm.cst:90`, imports none of the
+  changed files), for not sending HELLO within 5 s, then the next window. The
+  fixes do not cause this failure; it exists without them. Host load was 4-14
+  and the guest's 2 vCPUs shared a one-CPU quota; the exact cause (load,
+  quota, or a pre-existing tight 5 s deadline) is not isolated.
+- **Same test with the guest at `-smp 1`:** fixes PASS
+  (`clip-clean-branch-smp1.log`). It also passed at `-smp 2` on the fixes at
+  03:05 (`clip-focus-verify.log`).
+- **Screens:** the shell interaction test saves 12 screendumps. Baseline
+  (`/tmp/causticos-interaction.36yJVy`) vs fixes
+  (`/tmp/causticos-interaction.2gEkM9`): 11 byte-identical; the 12th,
+  `background-output.ppm`, renders the same text but captured one fewer ping
+  reply and a shorter typed prefix (timing), so it is shifted two lines
+  (`build/night-logs/screens-ab.txt`). Items 2 and 5 change nothing visible.
+- **Item 1 (wterm) and screens:** no screendump vehicle exists for the
+  windowed terminal; the removed call wrote no pixel in TEXT mode
+  (`_putpix` returns at its first branch), so it cannot change a frame. Its
+  runtime evidence is the passing clip-focus run (typing, selection, copy).
+- Counters for items 1 and 2 were logged at powers of two, so
+  `show=16 skip=16 flush=0` and `place=16384 ascii=16384 table=0` are lower
+  bounds of the totals; at every logged checkpoint every flush was skipped and
+  no table lookup ran.
+
+Final Reviewer (read-only, 2026-11-22 19:47): no confirmed regressions in the
+five commits; scope, cleanliness and git safety confirmed; item-5 A/B
+confirmed; the wording issues it raised are fixed above.
 
 ### Status
 
