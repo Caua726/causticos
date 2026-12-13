@@ -1,0 +1,296 @@
+# PERFORMANCE_STATUS — inventário item a item
+
+Branch: `agent/night-os`
+Worktree: `/home/caua/Documentos/Projetos-Pessoais/.agent-night-os`
+Base: `19e1629`
+Plano: `PERFORMANCE_MASTER_PLAN.md`
+Data: 2026-11-22
+
+Este arquivo é o inventário de acompanhamento. Cada subitem do plano tem uma
+linha. Os estados permitidos são exatamente:
+
+- `TODO` — não iniciado.
+- `IN_PROGRESS` — iniciado, sem evidência final.
+- `VERIFIED_DONE` — código no branch + correção verificada + evidência
+  registrada.
+- `BLOCKED` — depende de repositório externo, hardware, decisão de produto ou
+  pré-requisito que não está disponível.
+- `NOT_APPLICABLE` — a medição/código mostra que o custo não existe ou que a
+  mudança não se aplica ao escopo.
+
+`VERIFIED_DONE` só foi usado depois de reler o código atual e a evidência dos
+commits. Nenhum item foi marcado por memória ou por suposição.
+
+## Resumo
+
+| Estado | Quantidade |
+|---|---:|
+| TODO | 57 |
+| IN_PROGRESS | 0 |
+| VERIFIED_DONE | 14 |
+| BLOCKED | 4 |
+| NOT_APPLICABLE | 6 |
+| **Total** | **81** |
+
+Observação: os 26 grupos do levantamento original estão cobertos. O documento
+completo da auditoria não está disponível; ver §0.1 do plano. Os subitens foram
+derivados do código, não recuperados do texto original.
+
+## Commits de código existentes
+
+| Commit | Assunto | Itens | Estado |
+|---|---|---|---|
+| `f6d5bdd` | perfil só mede com `PROF=1` | G9.1 | VERIFIED_DONE |
+| `eb2001a` | RTC 1×/s | G8.1 | VERIFIED_DONE |
+| `318b22f` | wterm TEXT sem flush de pixels | G3.1 | VERIFIED_DONE |
+| `4b0358e` | ASCII = 1 célula | G3.2 | VERIFIED_DONE |
+| `e696c56` | shell 4096/um present por bloco | G4.1, G18.1 | VERIFIED_DONE |
+
+Os commits `5b57d44`, `be974a5` e `af1d7e0` são documentação e não alteram
+código. A instrução fala em "sete commits"; o branch tem oito desde a base —
+cinco de código e três de docs.
+
+## Inventário
+
+### G1 — Desktop animado
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G1.1 | Re-bake do wallpaper + `damage_all` 1×/s | TODO | `[CÓDIGO]`; comentário de 12.4 ms não reproduzido | Medir pixels/s e testar dano por coluna/faixa |
+| G1.2 | Backdrop desenha coberto; `_covered` só maximizada | TODO | `[CÓDIGO]`; `desk.cst:113-122`, `backdrop.cst:197` | Medir custo coberto; propor clip/limiar |
+| G1.3 | Parallax full-damage + fundo por retângulo | TODO | `[CÓDIGO]`; `comp_fx.cst:108`, `comp_wallpaper.cst:199-209` | Medir travessias/s; danificar faixas |
+
+### G2 — Scheduler/context switch
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G2.1 | Alocações sob `sched_lock`; `pick_home_cpu` O(n) | TODO | `[CÓDIGO]`; `sched.cst:152-239`, `:1018-1032` | Medir latência de spawn; cache de CPU |
+| G2.2 | `pick_next`/runqueue/balance varrem bandas/árvore | TODO | `[CÓDIGO]`; `runq.cst:184-245`, `sched.cst:900-1012` | Perfilar; só mexer com prova |
+| G2.3 | Latência de IPC (parking) | VERIFIED_DONE | Pré-existente; comentário `channel.cst:20-30` (5.38 ms → 52–890 µs) | Nenhuma; não regredir |
+
+### G3 — Terminal
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G3.1 | Flush de pixels em TEXT | VERIFIED_DONE | `318b22f`; `wterm_grid.cst:187-195`; clip-focus PASS | Nenhuma |
+| G3.2 | ASCII = 1 célula sem tabela | VERIFIED_DONE | `4b0358e`; `repl.cst:263-272`; testes PASS | Nenhuma |
+| G3.3 | wterm lê 256 B e `show` por leitura | TODO | `[CÓDIGO]`; `wterm_child.cst:151-180` | Espelhar 4096 do shell; medir syscalls |
+| G3.4 | Scrollback repinta tela inteira | BLOCKED | `[CÓDIGO]`; `../Caustic/std/causticos/term.cst:320-360` | Autorização para repo externo |
+
+### G4 — Shell fullscreen
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G4.1 | 256 → 4096, um present/bloco | VERIFIED_DONE | `e696c56`; `shell.cst:418-426`; shell-interaction PASS | Nenhuma |
+
+### G5 — FAT32
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G5.1 | Um cluster por I/O + cópia byte a byte | TODO | `[CÓDIGO]`; `fat32.cst:164-206`, `fat32_file.cst:19-65` | Coalescer clusters contíguos; memcpy; teste de hash |
+| G5.2 | Cache FAT/hint/batch | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:106-118`, `:459-527` | Nenhuma |
+| G5.3 | `count_free` em páginas | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:700-735` | Nenhuma |
+| G5.4 | Escrita read-modify-write por cluster | TODO | `[HIPÓTESE]`; `fat32_file.cst:81-280` | Medir R/W por byte; só depois mexer |
+
+### G6 — Operações de memória do kernel
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G6.1 | Zeroing do PMM byte a byte | TODO | `[CÓDIGO]`; `pmm.cst:1203-1206`, `:1285-1295` | `rep stosb`/palavras; teste de canário |
+| G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | TODO | `[CÓDIGO]`; `userspace.cst:117-141`, `netbuf.cst:52-108`, `channel.cst:127-163` | Memops; testes de borda |
+| G6.3 | Inicialização redundante (backbuffer) | TODO | `[HIPÓTESE]`; `surface.cst:89-99`; ELF zero é necessário para BSS (`elf.cst:157-180`) | Provar cobertura do primeiro frame antes de remover zero |
+
+### G7 — Compositor
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G7.1 | Fundo sob janelas opacas em dano normal | TODO | `[CÓDIGO]`; `comp_scene.cst:190-206` | Recorte por união opaca; oráculo de frame |
+| G7.2 | Janelas inferiores cobertas ainda pintadas | TODO | `[CÓDIGO]`; `comp_scene.cst:196-280` | Cobertura opaca; pular totalmente cobertas |
+| G7.3 | >8 danos → full-screen | TODO | `[CÓDIGO]`; `comp_damage.cst:42`; `dmg[32]` | Medir distribuição; elevar/fundir |
+| G7.4 | Sombras/chamfrado/texto por célula | TODO | `[HIPÓTESE]`; `comp_scene.cst:16-71`, `comp_render.cst:36-180` | `PROF=1` por primitiva; runs de bg |
+| G7.5 | `desk_blit` palavra a palavra 1:1 sem gamma | TODO | `[CÓDIGO]`; `comp_wallpaper.cst:148-185` | Fast path u64/u32; frame idêntico |
+| G7.6 | `_vis_cut` para em 64 peças | TODO | `[CÓDIGO]`; `comp_scene.cst:371`; `vis[256]` | Aumentar/medir; sem overflow |
+
+### G8 — RTC
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G8.1 | RTC por frame | VERIFIED_DONE | `eb2001a`; 18 vs 223/20 s | Nenhuma |
+
+### G9 — Profiling
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G9.1 | `time_ns` com `PROF=0` | VERIFIED_DONE | `f6d5bdd`; 60 vs 0 linhas/15 s | Nenhuma |
+
+### G10 — Clocksource
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G10.1 | HPET 3 MMIO/chamada; TSC não usado | TODO | `[CÓDIGO]`; `timer.cst:37-41`, `hpet.cst:83-99`; 139 call sites | Calibrar TSC/CPUID; fallback; monotonicidade |
+| G10.2 | `busy_wait_ns` no boot | NOT_APPLICABLE | `[CÓDIGO]`; `hpet.cst:144-153` | Nenhuma |
+| G10.3 | Conversão com divisão | TODO | `[HIPÓTESE]`; `hpet.cst:120-138` | Medir antes; recíproco/TSC |
+
+### G11 — TLB/PCID/global
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G11.1 | PCID/ASID ausente | TODO | `[CÓDIGO]`; `tlb.cst:24-32`; sem `CR4.PCIDE` | Milestones PCID + INVPCID + shootdown; stress |
+| G11.2 | `PTE_GLOBAL` definido e não usado | TODO | `[CÓDIGO]`; `vmm.cst:23` | Marcar kernel, `CR4.PGE`, ajustar shootdown |
+| G11.3 | `map_range`/flush página a página | TODO | `[CÓDIGO]`; `vmm.cst:408-427`, `tlb.cst:45-66` | Hoist de tabela; flush em lote/2M |
+
+### G12 — Heap do kernel
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G12.1 | `heap_lock` global | TODO | `[CÓDIGO]`; `heap.cst:27-33` | Medir contenção; magazines por CPU |
+| G12.2 | Grow de slab fora do lock | VERIFIED_DONE | Pré-existente; `heap.cst:331-393` | Nenhuma |
+| G12.3 | Busca linear em large extents | NOT_APPLICABLE | `[CÓDIGO]`; `heap.cst:438-520` | Reavaliar se o conjunto crescer |
+
+### G13 — Timing do scheduler
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G13.1 | Cap de 50 ms do poll parking | TODO | `[CÓDIGO]`; `sched.cst:580-590`, `:736-770` | Medir wakes/CPU ocioso; cap adaptativo |
+| G13.2 | Lista/mínimo de sleepers | VERIFIED_DONE | Pré-existente; `sched.cst:391-545` | Nenhuma |
+| G13.3 | `tick_wake` só com deadline vencido | VERIFIED_DONE | Pré-existente; `sched.cst:515-545` | Nenhuma |
+
+### G14 — Rede
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G14.1 | `netbuf` copy/fill/equal/sum16 | TODO | `[CÓDIGO]`; `netbuf.cst:52-108` | Palavras + unroll; vetores RFC 1071 |
+| G14.2 | TX e1000/vnet com bounce copy | TODO | `[CÓDIGO]`; `e1000.cst:497-501`, `vnet.cst:111-117` | Memcpy primeiro; zero-copy só com contrato |
+| G14.3 | RX netdev byte a byte | TODO | `[CÓDIGO]`; `netdev.cst:288-345` | Dois memcpy (wrap); teste de ring |
+| G14.4 | `Pbuf` 2048 / jumbo | NOT_APPLICABLE | `[CÓDIGO]`; `netbuf.cst:133-170` | Nenhuma na MTU 1500 |
+
+### G15 — Toolkit damage (externo)
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G15.1 | Merge de retângulos que se tocam → bbox | BLOCKED | `[CÓDIGO]`; `caustic-media/window/damage.cst:15-120` | Autorização do repo externo; testes do toolkit |
+| G15.2 | Frame inteiro com idade desconhecida | BLOCKED | `[CÓDIGO]`; `window/device.cst:604-630` | Autorização; medir `whole` |
+
+### G16 — File manager
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G16.1 | `grid_build` destrói/recria tudo | TODO | `[CÓDIGO]`; `files.cst:2037-2060`, `:1676-1701` | Reconciliar por identidade; medir 1000 entradas |
+| G16.2 | Grid sem virtualização | TODO | `[CÓDIGO]`; `files.cst:1910-1955` | Pool de tiles da viewport; 10k entradas |
+| G16.3 | `set_filter` relê a pasta por tecla | BLOCKED | `[CÓDIGO]`; `dirmodel.cst:280-406` | Autorização `caustic-media` |
+| G16.4 | Miniaturas/memória | TODO | `[HIPÓTESE]`; `files.cst:1965-1995` | Ler `kinds.cst`; medir paint/RSS |
+
+### G17 — IPC
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G17.1 | Rings byte a byte | TODO | `[CÓDIGO]`; `channel.cst:127-190` | Dois memcpy; teste de wrap |
+| G17.2 | Read/poll redundantes | TODO | `[HIPÓTESE]`; `channel.cst:220-335`, `shell.cst:1013+` | Contadores de syscall; drenar |
+| G17.3 | Batching de mensagens do WM | NOT_APPLICABLE | `[CÓDIGO]`; protocolo/ABI | Só com versão nova e clientes |
+
+### G18 — Saída de processos no terminal
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G18.1 | Shell 4096 | VERIFIED_DONE | `e696c56`; `shell.cst:418-426` | Nenhuma |
+| G18.2 | wterm 256 B + show/leitura | TODO | `[CÓDIGO]`; `wterm_child.cst:151-180` | Patch 4096; teste de 1 MB |
+| G18.3 | Guards de drenagem | TODO | `[HIPÓTESE]`; `wterm.cst:162-165`, `:1464` | Medir; ajustar orçamento |
+
+### G19 — Interrupções
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G19.1 | Cadeia de IRQ compartilhada | TODO | `[CÓDIGO]`; `driver.cst:809-907` | Contar handlers/IRQ; MSI ou cache do último |
+| G19.2 | Sem MSI/MSI-X | TODO | `[CÓDIGO]`; `pci.cst:139-145`, `ioapic.cst:82-130` | Parser PCI + vetores + drivers + fallback |
+| G19.3 | RMW do IOAPIC no boot | NOT_APPLICABLE | `[CÓDIGO]`; `ioapic.cst:82-130` | Nenhuma |
+
+### G20 — Memória virtual/2 MiB
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G20.1 | Só páginas de 4 KiB em mapeamentos novos | TODO | `[CÓDIGO]`; `vmm.cst:317-427` | `map_huge_2m`; usar em ranges; testes |
+| G20.2 | Ordem 9 contígua/fragmentação | TODO | `[CÓDIGO]`; `pmm.cst:1221-1299` | Tentar ordem 9; fallback; medir taxa |
+| G20.3 | Huge pages do Limine preservadas | VERIFIED_DONE | Pré-existente; `vmm.cst:1160-1185` | Nenhuma |
+| G20.4 | Backbuffer 4 MiB contíguo | TODO | `[CÓDIGO]`; `surface.cst:89-99` | Acompanhar G25.2 |
+
+### G21 — VFS write-behind
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G21.1 | Buffer de write-behind único | TODO | `[CÓDIGO]`; `vfs.cst:485-527`, `:729-780` | Pool de 4; flush LRU; conteúdo idêntico |
+| G21.2 | `fs_lock` global | TODO | `[CÓDIGO]`; `vfs.cst:48`, `:964-1040` | Medir espera; lock por volume |
+| G21.3 | Semântica de erro/ordem do write-behind | TODO | `[CÓDIGO]`; `vfs.cst:492-527` | Testes de erro antes de G21.1 |
+
+### G22 — Lock do FS em leituras longas
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G22.1 | `read` segura `fs_lock` por toda a leitura | TODO | `[CÓDIGO]`; `vfs.cst:1009-1014`, `:710-728` | Fatiar por blocos/revalidar; medir espera |
+| G22.2 | `write`/truncate seguram o lock | TODO | `[CÓDIGO]`; `vfs.cst:1015-1020`, `fat32_file.cst:81-280` | Depois de G21/G22.1; crash test |
+
+### G23 — PMM zeroing/refill
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G23.1 | Zeroing byte a byte | TODO | `[CÓDIGO]`; `pmm.cst:1203-1206`, `:1285-1295` | Mesmo patch de G6.1 |
+| G23.2 | Pool 64 + refill de 1 | TODO | `[CÓDIGO]`; `pmm.cst:1164-1219` | Medir hit rate; cap/lote |
+| G23.3 | Frequência/custo do refill no idle | TODO | `[CÓDIGO]`; `pmm.cst:1191-1219` | Medir CPU ocioso × hit rate |
+
+### G24 — Stacks de thread
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G24.1 | `KSTACK_SIZE=32768` | TODO | `[CÓDIGO]`; `thread.cst:64-74`, `sched.cst:183-185` | Watermark antes de reduzir |
+| G24.2 | Threads de renderização transitórias | TODO | `[HIPÓTESE]`; não achadas no repo | Instrumentar `create_thread`; provável N/A |
+| G24.3 | `kvmap`/guarda por spawn | TODO | `[CÓDIGO]`; `sched.cst:183-185`, `vmm.cst:755-832` | Cache de stack; medir spawn |
+
+### G25 — Limites de resolução/capacidade
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G25.1 | `wp_row[2048]` OOB >2048 px | TODO | `[CÓDIGO]`; `comp_state.cst:194`, `comp_wallpaper.cst` | Correção crítica: alocar por `scr_w`/faixas |
+| G25.2 | Backbuffer 4 MiB/altura truncada | TODO | `[CÓDIGO]`; `surface.cst:15-18`, `:89-99` | Backbuffer não contíguo; 1080p/1440p |
+| G25.3 | Danos fixos 8/16/32 | TODO | `[CÓDIGO]`; ver G7.3/G15.1 | Consolidar com G7.3/G15.1 |
+| G25.4 | `IMG_CAP=4 MiB` | TODO | `[CÓDIGO]`; `comp_state.cst:55` | Documentar/tratar erro; testar 4 MiB+ |
+| G25.5 | `MAX_WIN=64`, `Ptr[4]`, `vis`, `dmg` | TODO | `[CÓDIGO]`; `comp_state.cst:57,115,160,273` | Tratar estouro sem corrupção |
+| G25.6 | `Pbuf` 2048/jumbo | NOT_APPLICABLE | `[CÓDIGO]`; `netbuf.cst:133-170` | Nenhuma na MTU 1500 |
+
+### G26 — Boot logging
+
+| ID | Subitem | Estado | Evidência | Próxima ação |
+|---|---|---|---|---|
+| G26.1 | `serial.print` byte a byte/lock por byte | TODO | `[CÓDIGO]`; `serial.cst:257-330`; 1704 B/38 linhas medidos | Medir tempo de boot; um lock/linha |
+| G26.2 | Metodologia para decidir gargalo | TODO | `[MEDIDO]` volume; `[HIPÓTESE]` tempo | A/B 3 boots com/sem log |
+| G26.3 | Buffer/parking/flush de panic | VERIFIED_DONE | Pré-existente; `serial.cst:64-240`, `:330-345` | Nenhuma |
+
+## Itens que precisam de decisão do usuário antes de codar
+
+1. **G3.4, G15.1, G15.2, G16.3** — exigem alterar `../Caustic` ou
+   `caustic-media`. Sem autorização, ficam BLOCKED.
+2. **G24.1** — reduzir stack de 32 KiB é uma decisão de segurança/memória;
+   precisa de watermark e aprovação.
+3. **G1.1** — reduzir a frequência da animação de matiz muda o produto; decidir
+   antes.
+4. **G19.2 (MSI)** e **G20.1 (2 MiB)** — mudanças arquiteturais grandes; só
+   iniciar com um escopo aprovado e hardware/QEMU de teste.
+5. **G17.3** — batching de protocolo do WM exigiria versão nova e atualização de
+   todos os clientes; não fazer por performance sem medição.
+
+## Regras de atualização deste arquivo
+
+- Toda mudança de estado deve citar commit, teste e evidência.
+- Não marcar `VERIFIED_DONE` sem código no branch e teste/oráculo.
+- Não marcar `NOT_APPLICABLE` sem medição ou argumento de código registrado.
+- Não usar este arquivo para listar push/commits pendentes; o usuário não quer
+  lembretes de push.
+- `IN_PROGRESS` só quando houver trabalho efetivamente começado; o estado atual
+  é todo `TODO`/`VERIFIED_DONE`/`BLOCKED`/`NOT_APPLICABLE`.
+
+## Limitações deste inventário
+
+- O levantamento original completo não existe; ver §0.1 do plano.
+- Vários itens são `[HIPÓTESE]` e podem virar `NOT_APPLICABLE` após medição.
+- Não há benchmark de boot, integridade de arquivo, framebuffer ou contenção de
+  lock pronto; esses harnesses são pré-requisitos das fases 1–3.
+- A contagem de 81 subitens é derivada do código atual; não é a contagem da
+  auditoria original.
