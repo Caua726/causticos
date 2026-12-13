@@ -65,7 +65,7 @@ No Reviewer yet.
   by the permission classifier in this session, so verification uses the direct
   non-destructive boot above. No test was claimed as run when it was not.
 
-## Item 3 — disabled profiling syscalls (DONE, verification pending review)
+## Item 3 — disabled profiling syscalls (done, verified)
 
 - `userspace/wm/comp_scene.cst`: `_prof_rect` now calls `sys.time_ns()` and
   updates `prof_compose_ns`/`prof_present_ns`/`prof_px`/`prof_rects` only when
@@ -142,7 +142,9 @@ No Reviewer yet.
 - Runtime: `KEEP=1 bash scripts/test-shell-interaction.sh` PASS — this is the
   output-correctness test the item asked for; it covers pipelines, redirects,
   partial lines, Ctrl+C, background output and poweroff.
-- Independent Reviewer (read-only) running on the diff.
+- Independent Reviewer (read-only): no CONFIRMED findings; spot-checked that
+  4096 equals the kernel's IO page/read chunk, `HELD_LIMIT` is 16 MiB, and
+  `held_show`/`term.puts` take the byte count.
 
 ## 2026-11-22 03:00 — independent re-verification (second session)
 
@@ -169,7 +171,10 @@ them from the committed tree:
 - Cgroup at verification: `memory.max=2684354560`, `memory.high=2147483648`,
   `memory.swap.max=max`, `cpu.max=100%`, `pids.max=max`; `memory.current`
   ~321 MB, `memory.swap.current` ~343 MB, no OOM events; 44 GB free disk.
-- Reviewer: one read-only Reviewer launched on the five commits; result pending.
+- Reviewer: one read-only Reviewer launched on the five commits. Verdict: no
+  CONFIRMED correctness regressions; one PLAUSIBLE latent only (flat TEXT-header
+  cursor fields could go stale on a cursor-only move, but that local segment has
+  no consumer in this tree). Details in `NIGHT_REPORT.md`.
 
 ## 2026-11-22 03:10 — direct measurements (this session)
 

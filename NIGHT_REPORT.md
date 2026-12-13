@@ -178,3 +178,35 @@ from those files, not taken on trust:
 - All temporary measurement edits were removed; `git diff` for
   `comp_fx.cst`, `comp_scene.cst` and `comp_state.cst` is empty and the
   compositor was rebuilt from the committed source.
+
+## Independent Reviewer verdict (2026-11-22 03:19)
+
+A read-only Reviewer examined `19e1629..HEAD` independently of the progress
+notes and found **no CONFIRMED correctness regressions** in any of the five
+commits.
+
+- Item 1: `wterm_grid.show` is the only caller affected; `T` is always
+  `term.init_text` (present_mode 2). In TEXT mode `flush` only runs
+  `_cursor`, whose `_putpix` calls return immediately and whose only side
+  effect is an 8x2 dirty mark; `after()` already invalidates the old and new
+  cursor rows. `shell.cst` has its own show and still flushes.
+- Item 2: the RANGES table only lists exceptions; 0x20..0x7E are all width 1.
+  C1, C0/DEL, combining marks, wide characters and the `cols < 2` rule still
+  take the original path.
+- Item 3: with `s.PROF == 1`, t0/t1/t2 and every counter are unchanged; with
+  0, no `time_ns` or counter work remains. No bare `PROF` reference.
+- Item 4: `gam_next` starts 0, reload zeroes it, RTC failure retries at 1 Hz,
+  and the hour change still damages in the same frame block. Worst-case idle
+  latency is ~1.25 s.
+- Item 5: 4096 equals the kernel's IO page/read chunk; downstream `term.puts`
+  has no fixed sink and `jobs.out_lines` grows to 16 MiB. Partial lines and
+  background behavior are unchanged, and the 4 KiB stack buffer is well within
+  the shell's stack ceiling.
+
+One PLAUSIBLE latent case was flagged, not a regression from these commits:
+the flat TEXT-segment header cursor fields are written only by `flatten_rows`,
+so a cursor show/move with no cell write could leave them stale. The segment is
+a local mmap in wterm, not published as a WM TEXT surface (wterm is a pixel
+client), and `_row_paint` reads only `segcells`; no reader exists in this tree.
+It is recorded here for any future consumer of that segment.
+
