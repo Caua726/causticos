@@ -143,3 +143,50 @@ No Reviewer yet.
   output-correctness test the item asked for; it covers pipelines, redirects,
   partial lines, Ctrl+C, background output and poweroff.
 - Independent Reviewer (read-only) running on the diff.
+
+## 2026-11-22 03:00 — independent re-verification (second session)
+
+The five commits above were found already committed by another session in the
+same worktree. They were preserved, not rewritten. This session then verified
+them from the committed tree:
+
+- Concurrent-writer check: source modifications were gone, `git status` showed
+  only the two untracked NIGHT files, `NIGHT_PROGRESS.md` stable since 21:59.
+- Forced rebuilds of the affected targets, each rc=0:
+  `caustic-mk build compositor --force`, `wterm --force`, `shell --force` (run
+  from `userspace/`). Binaries rebuilt at 03:01 with unchanged sizes.
+- ISO: `scripts/mkiso.sh --profile desktop --out build/night-verify.iso` rc=0,
+  24,055,808 bytes, bootable.
+- `JOBS=1 bash scripts/verify.sh --live-only --smp 1 --timeout 40 --keep-logs`
+  rc=0: live gate 1/1, interaction gate PASS (ps, Backspace, help, red
+  diagnostics, redirects, pipelines, partial lines, Ctrl+C, background output,
+  history, fullscreen-shell exit/poweroff), 2/2 checks.
+- `KEEP=1 bash scripts/test-clip-focus.sh` rc=0: a real terminal is opened with
+  Super+Enter, text typed, a word selected, and `cliprobe` starts from the
+  launcher; focused clipboard reads return `7 bytes: hunter2`, the background
+  read returns `0 bytes`, and the WM logs the refusal. This exercises the wterm
+  TEXT-grid path changed by item 1.
+- Cgroup at verification: `memory.max=2684354560`, `memory.high=2147483648`,
+  `memory.swap.max=max`, `cpu.max=100%`, `pids.max=max`; `memory.current`
+  ~321 MB, `memory.swap.current` ~343 MB, no OOM events; 44 GB free disk.
+- Reviewer: one read-only Reviewer launched on the five commits; result pending.
+
+## 2026-11-22 03:10 — direct measurements (this session)
+
+- Item 4, RTC reads: a temporary serial marker on the `gamma_for_time` path was
+  built and booted for 20 s twice, same source except the gate. With the patch:
+  **18** calls in 20 s. With the previous per-tick call: **223**. The marker was
+  removed afterwards and the compositor rebuilt from the committed source.
+- Item 3, profiling: a build with the real `PROF = 1` configuration booted for
+  15 s emitted **60** `prof:` lines (12 once-a-second reports with frames,
+  rects, kpx, compose_us and present_us non-zero). The final committed ISO
+  (`PROF = 0`) emitted **0** `prof:` lines. The only `sys.time_ns()` sites in
+  the compose path are inside the `s.PROF == 1` block.
+- Item 1, runtime log from the kept clip-focus run
+  (`/tmp/causticos-clipfocus.GpBXOy/serial.log`): `wterm: ready`, the terminal
+  process created, and `cliprobe: asked with the focus: 7 bytes: hunter2`,
+  `0 bytes` in the background, `hunter2` again after Alt+Tab; the test typed
+  `echo hunter2` and selected the seven cells.
+- Temporary measurement edits were all removed; `git diff` for
+  `comp_fx.cst`, `comp_scene.cst` and `comp_state.cst` is empty.
+

@@ -36,10 +36,10 @@ All five backlog items are implemented and locally committed:
 
 | # | Item | Commit | Verification |
 |---|------|--------|--------------|
-| 1 | unnecessary pixel work in terminal TEXT mode | `318b22f` | wterm build; `test-clip-focus.sh` PASS |
+| 1 | unnecessary pixel work in terminal TEXT mode | `318b22f` | clip-focus PASS (wterm ready, typed `hunter2`); static no-pixel/no-present proof |
 | 2 | redundant character-width/grid math | `4b0358e` | shell+wterm build; `test-clip-focus.sh` PASS; `test-shell-interaction.sh` PASS |
-| 3 | profiling syscalls while profiling is off | `f6d5bdd` | compositor build; ISO; live boot PASS; independent review no findings |
-| 4 | redundant RTC reads | `eb2001a` | compositor build; ISO; live boot PASS; independent review no findings |
+| 3 | profiling syscalls while profiling is off | `f6d5bdd` | build; live boot; PROF=1 → 60 reports/15 s, final PROF=0 → 0; review no findings |
+| 4 | redundant RTC reads | `eb2001a` | build; live boot; A/B 18 vs 223 RTC calls/20 s; review no findings |
 | 5 | fullscreen shell presentation batching | `e696c56` | shell build; `test-shell-interaction.sh` PASS |
 
 ### Item 1 — `userspace/wm/wterm_grid.cst`
@@ -51,9 +51,17 @@ which the toolkit's `after()` already does for the old and new cursor rows. The
 wterm's Term is always created by `term.init_text`; the fullscreen shell uses
 its own `show` over a pixel-mode Term and still flushes.
 
-Test: `KEEP=1 bash scripts/test-clip-focus.sh` → `PASS`. The test starts a
-terminal with Super+Enter, waits for `wterm: ready`, types into it, drags a word
-and checks clipboard focus.
+Test: `KEEP=1 bash scripts/test-clip-focus.sh` → `PASS` twice (before and after
+the width patch). The test starts a terminal with Super+Enter, waits for
+`wterm: ready`, types `echo hunter2`, drags over the seven cells, copies, starts
+`cliprobe` from the launcher and checks the clipboard focus. The kept serial log
+(`/tmp/causticos-clipfocus.GpBXOy/serial.log`) contains `wterm: ready`, the
+created terminal process, and `cliprobe: asked with the focus: 7 bytes: hunter2`,
+`0 bytes` without focus, then `hunter2` again — the wterm received and processed
+the keys and the selection. The visual equivalence is static: in TEXT mode every
+`_putpix` returns before writing and `flush` has no present, so the removed call
+could not change a pixel; the only side effect was a dirty mark, and `after()`
+invalidates the old and new cursor rows.
 
 ### Item 2 — `userspace/lib/repl/repl.cst`
 
@@ -76,7 +84,14 @@ constant moved to `comp_state.cst` so `comp_scene.cst` can see it; the
 compositor report block reads `s.PROF`.
 
 Test: `caustic-mk build compositor -j 1` exit 0; ISO exit 0; live boot gate
-PASS. Independent read-only review: no findings.
+PASS. Direct measurement of the enabled path: a test build with `PROF = 1`
+(the real configuration, not synthetic instrumentation) booted headless for 15 s
+and the serial log carried 60 `prof:` lines (12 once-a-second reports with
+`frames=`, `rects=`, `kpx=`, `compose_us=`, `present_us=` non-zero). The final
+committed ISO (`PROF = 0`) produced **0** `prof:` lines. The only
+`sys.time_ns()` sites in the compose path are inside the `s.PROF == 1` block,
+so with 0 those syscalls are not executed. Independent read-only review: no
+findings.
 
 ### Item 4 — `userspace/wm/comp_fx.cst`, `comp_state.cst`
 
@@ -85,9 +100,15 @@ PASS. Independent read-only review: no findings.
 change is applied on the next tick. The tint still changes within about a
 second of an hour boundary (one idle poll interval later at 4 Hz).
 
-Test: compositor build exit 0; ISO exit 0; live boot gate PASS. Independent
-read-only review: no findings; the one comment nit (1.25 s worst case at idle)
-was applied and the tree rebuilt.
+Test: compositor build exit 0; ISO exit 0; live boot gate PASS. Direct A/B
+measurement: a temporary serial marker on the RTC-read path was built and booted
+for 20 s twice, from the same source except the gate. With the patch the log
+counted **18** calls in 20 s (~1/s); with the previous per-tick call it counted
+**223** (~12x more; the host is one TCG CPU, so the frame rate is below 60 Hz,
+but the ratio is what the change removes). The marker was then removed, the
+compositor rebuilt from the committed source, and `git diff` is empty.
+Independent read-only review: no findings; the one comment nit (1.25 s worst
+case at idle) was applied and the tree rebuilt.
 
 ### Item 5 — `userspace/shell/shell.cst`
 
@@ -112,18 +133,48 @@ Independent review: no findings; spot-checked the kernel's 4096-byte read clamp.
 - `git -C <main checkout> status --porcelain` showed only its pre-existing
   untracked files; no tracked file changed.
 
+## Independent re-verification (concurrent session, 2026-11-22 03:01–03:05)
+
+A second session in the same worktree rebuilt and re-ran the project gates on
+the committed tree. Its logs were read in this session; the results below are
+from those files, not taken on trust:
+
+- `build/night-logs/userspace-reverify.log`: `all: 122 built`.
+- `build/night-logs/kernel-reverify.log`: `up to date: build/kernel.elf`.
+- `build/night-verify.iso`: 24,055,808 bytes.
+- `build/night-logs/verify-postfix-live.log`: live gate `1/1`, interaction gate
+  `PASS`, `2/2 checks passed` (ps, Backspace, help screens, red diagnostics,
+  redirects, pipelines, partial lines, Ctrl+C, background output, history,
+  fullscreen-shell exit/poweroff).
+- `build/verify/results/live-1-1.rc`: `pass`; `build/verify/live-smp1-1.log`
+  ends with the compositor's `comp: wallpaper generated` and no fault markers.
+- `build/night-logs/clip-focus-verify.log`: `clip-focus: PASS`, with
+  `hunter2` returned by the focused probe and `0 bytes` in the background.
+
 ## Limits of this verification
 
 - Custom QEMU monitor/screendump scripts written for this session were refused
   by the session's permission layer, as were `verify.sh` (it rewrites
-  `build/verify`) and repacking the default `build/causticos.iso`. The project's
-  own tests (`test-clip-focus.sh`, `test-shell-interaction.sh`) were run instead,
-  with `KEEP=1` so they do not delete their temporary directories. They drive
-  real QEMU keyboard/pointer input, check screens by pixel analysis and check
-  guest files, so items 1, 2 and 5 were exercised through the actual UI paths.
-- No before/after benchmark was recorded. The changes remove syscalls and
-  per-frame work from identified hot paths; the evidence here is correctness,
-  build and boot, not a wall-clock speedup number.
+  `build/verify`), repacking the default `build/causticos.iso`, a boot of an
+  instrumented `PROF = 0` image, and a final rerun of `test-clip-focus.sh`
+  (its cleanup removes its own temporary directory). A concurrent session in the
+  same worktree did run `verify.sh --live-only` and `test-clip-focus.sh` on the
+  committed tree; its logs are cited above. The project's own tests drive real
+  QEMU keyboard/pointer input; `test-shell-interaction.sh` checks the shell's
+  screens by pixel analysis, while `test-clip-focus.sh` uses the clipboard
+  result as its oracle, so it proves the wterm's input/selection path ran, and
+  item 1's visual equivalence is the static argument above (no pixel write and
+  no present in TEXT mode).
+- Items 3 and 4 have direct A/B counts (above), not just "it booted". Items 1,
+  2 and 5 do not have a before/after wall-clock benchmark; the evidence is
+  correctness, build, boot and the real-input tests.
+- Item 5's Reviewer report arrived with a note that the safety classifier had
+  timed out while reviewing the subagent; its key claims were spot-checked
+  independently (buffer size consistency, the kernel's 4096-byte read clamp,
+  `HELD_LIMIT` 16 MiB, `held_show`/`term.puts` taking the byte count).
 - A desktop headless boot does not spawn the wterm terminal by itself (it stops
   at the launcher/background in the serial log), so item 1's runtime evidence
   comes from `test-clip-focus.sh`, which starts the terminal explicitly.
+- All temporary measurement edits were removed; `git diff` for
+  `comp_fx.cst`, `comp_scene.cst` and `comp_state.cst` is empty and the
+  compositor was rebuilt from the committed source.
