@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 56 |
+| TODO | 54 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 15 |
+| VERIFIED_DONE | 17 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -96,7 +96,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G6.1 | Zeroing do PMM byte a byte | TODO | `[CÓDIGO]`; `pmm.cst:1203-1206`, `:1285-1295` | `rep stosb`/palavras; teste de canário |
+| G6.1 | Zeroing do PMM byte a byte | VERIFIED_DONE | `8bcd092` + `60dc7b8`; `memzero` → `rep stosb`; `pmm.pzero_smoke: PASS`; kernel build rc=0 | A/B de throughput de zeroing (não medido; ganho estático) |
 | G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | TODO | `[CÓDIGO]`; `userspace.cst:117-141`, `netbuf.cst:52-108`, `channel.cst:127-163` | Memops; testes de borda |
 | G6.3 | Inicialização redundante (backbuffer) | TODO | `[HIPÓTESE]`; `surface.cst:89-99`; ELF zero é necessário para BSS (`elf.cst:157-180`) | Provar cobertura do primeiro frame antes de remover zero |
 
@@ -232,7 +232,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G23.1 | Zeroing byte a byte | TODO | `[CÓDIGO]`; `pmm.cst:1203-1206`, `:1285-1295` | Mesmo patch de G6.1 |
+| G23.1 | Zeroing byte a byte | VERIFIED_DONE | Mesmo patch de G6.1 (`memzero`/`rep stosb`); smoke PASS | A/B de throughput (não medido) |
 | G23.2 | Pool 64 + refill de 1 | TODO | `[CÓDIGO]`; `pmm.cst:1164-1219` | Medir hit rate; cap/lote |
 | G23.3 | Frequência/custo do refill no idle | TODO | `[CÓDIGO]`; `pmm.cst:1191-1219` | Medir CPU ocioso × hit rate |
 
@@ -315,3 +315,23 @@ cinco de código e três de docs.
   `mkiso.sh` fixa 1280×720 hoje).
 - **Custo:** +24 KiB de BSS no compositor (8192×4 − 2048×4); nenhuma alocação
   no caminho de 1280×720.
+
+## Rodada G6.1/G23.1 — zeroing do PMM (2026-11-22 04:45)
+
+- **Commits:** `8bcd092` (`pmm: zero pages with the string engine`) e
+  `60dc7b8` (`asm: encode the string primitives for caustic-as`; o
+  `caustic-as` não conhece o mnemônico `stosb`, então os primitivos usam
+  `.byte`).
+- **Mudança:** `memzero_asm` (`rep stosb`) em `kernel/random_asm.s`;
+  `pmm.memzero` chama o primitivo; `pzero_refill_one` e o zeroing de
+  `alloc_pages` deixaram de percorrer byte a byte.
+- **Build:** `caustic-mk build kernel -j 1` rc=0.
+- **Smoke:** ISO `--cmdline smoke`, boot `smp 1`; log
+  `build/night-logs/g6-1-smoke-boot.log`: `pmm.pzero_smoke: start` e
+  `pmm.pzero_smoke: PASS`; nenhum `EXCEPTION|panic:|#GP|#PF|FATAL`.
+- **Boot normal:** ISO `build/g6-1-044349.iso`, 30 s headless: `boot:
+  /init.cse launched pid=1`, `wm: ready`, `comp: wallpaper generated`,
+  nenhum fault.
+- **Limite:** não houve A/B de tempo de zeroing; a evidência de ganho é o
+  mecanismo (`rep stosb` em vez de loop de byte) e o smoke de correção. Uma
+  medição de ciclos pode ser feita com TSC quando G10.1 existir.
