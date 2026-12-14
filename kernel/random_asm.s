@@ -76,3 +76,33 @@ random_rdtsc_into:
     .byte   0x48, 0x09, 0xD0              # or rax, rdx
     .byte   0x48, 0x89, 0x07              # mov [rdi], rax
     ret
+
+# The kernel's bulk memory primitives. The Caustic compiler emits a byte
+# loop for a [u8] loop; these let the hot paths (PMM zeroing, user copies,
+# IPC rings) use the CPU's string engine instead.
+#
+# void memzero_asm(void *dst /*rdi*/, uint64_t n /*rsi*/)
+.globl memzero_asm
+memzero_asm:
+    mov %rsi, %rcx
+    xor %eax, %eax
+    cld
+    rep stosb
+    ret
+
+# void memcpy_asm(void *dst /*rdi*/, const void *src /*rsi*/, uint64_t n /*rdx*/)
+.globl memcpy_asm
+memcpy_asm:
+    mov %rdx, %rcx
+    cld
+    rep movsb
+    ret
+
+# void memset_asm(void *dst /*rdi*/, int v /*rsi*/, uint64_t n /*rdx*/)
+.globl memset_asm
+memset_asm:
+    mov %rsi, %rax
+    mov %rdx, %rcx
+    cld
+    rep stosb
+    ret
