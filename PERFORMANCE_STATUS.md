@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 57 |
+| TODO | 56 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 14 |
+| VERIFIED_DONE | 15 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -248,7 +248,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G25.1 | `wp_row[2048]` OOB >2048 px | TODO | `[CÓDIGO]`; `comp_state.cst:194`, `comp_wallpaper.cst` | Correção crítica: alocar por `scr_w`/faixas |
+| G25.1 | `wp_row[2048]` OOB >2048 px | VERIFIED_DONE | `fe43152`; `wp_row[8192]` + `wp_row_get` (mmap >8192, fallback direto); compositor build rc=0; boot 1280×720 sem faults | Testar 2560/4K quando houver ISO com essa resolução |
 | G25.2 | Backbuffer 4 MiB/altura truncada | TODO | `[CÓDIGO]`; `surface.cst:15-18`, `:89-99` | Backbuffer não contíguo; 1080p/1440p |
 | G25.3 | Danos fixos 8/16/32 | TODO | `[CÓDIGO]`; ver G7.3/G15.1 | Consolidar com G7.3/G15.1 |
 | G25.4 | `IMG_CAP=4 MiB` | TODO | `[CÓDIGO]`; `comp_state.cst:55` | Documentar/tratar erro; testar 4 MiB+ |
@@ -294,3 +294,24 @@ cinco de código e três de docs.
   lock pronto; esses harnesses são pré-requisitos das fases 1–3.
 - A contagem de 81 subitens é derivada do código atual; não é a contagem da
   auditoria original.
+
+## Rodada G25.1 — scratch row do wallpaper (2026-11-22 04:36)
+
+- **Commit:** `fe43152` — `wm: the wallpaper scratch row is as wide as the screen`.
+- **Mudança:** `wp_row` passou de 2048 para 8192 entradas (32 KiB), cobrindo
+  telas até 8192 px; acima disso `wp_row_get` faz `sys.mmap(scr_w * 4)` e
+  `wp_blit` escreve direto no framebuffer se o mmap falhar, sem cache de linha.
+- **Correção:** a escrita em `s.wp_row[xx]` não pode mais passar do array nas
+  larguras suportadas; para >8192 o índice é limitado pelo buffer alocado.
+- **Build:** `caustic-mk build compositor -j 1` rc=0.
+- **Boot:** ISO `build/g25-1-043609.iso`, `timeout -s TERM 30s bash
+  scripts/qemu.sh --no-build --iso ... --headless --smp 1`; log
+  `build/night-logs/g25-1-boot.log`: `boot: /init.cse launched pid=1`,
+  `comp: wallpaper generated`, `wm: ready`, `background shown`; nenhum
+  `EXCEPTION|panic:|#GP|#PF|FATAL|kernel halted`.
+- **Limite da verificação:** o QEMU sobe em 1280×720, então o caminho >2048 não
+  foi exercitado em runtime; a prova é o limite estático de 8192 e o fallback
+  dinâmico. Testar 2560×1440/4K exige uma ISO com `limine.conf` ajustado (o
+  `mkiso.sh` fixa 1280×720 hoje).
+- **Custo:** +24 KiB de BSS no compositor (8192×4 − 2048×4); nenhuma alocação
+  no caminho de 1280×720.
