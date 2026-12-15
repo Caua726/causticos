@@ -25,8 +25,8 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 53 |
-| IN_PROGRESS | 0 |
+| TODO | 51 |
+| IN_PROGRESS | 2 |
 | VERIFIED_DONE | 18 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
@@ -74,7 +74,7 @@ cinco de código e três de docs.
 |---|---|---|---|---|
 | G3.1 | Flush de pixels em TEXT | VERIFIED_DONE | `318b22f`; `wterm_grid.cst:187-195`; clip-focus PASS | Nenhuma |
 | G3.2 | ASCII = 1 célula sem tabela | VERIFIED_DONE | `4b0358e`; `repl.cst:263-272`; testes PASS | Nenhuma |
-| G3.3 | wterm lê 256 B e `show` por leitura | TODO | `[CÓDIGO]`; `wterm_child.cst:151-180` | Espelhar 4096 do shell; medir syscalls |
+| G3.3 | wterm lê 256 B e `show` por leitura | IN_PROGRESS | `71def97`; 4096 no `wterm_child.cst`; build wterm rc=0 | Rodar wterm com 1 MB de saída; `test-clip-focus.sh` bloqueado por permissão |
 | G3.4 | Scrollback repinta tela inteira | BLOCKED | `[CÓDIGO]`; `../Caustic/std/causticos/term.cst:320-360` | Autorização para repo externo |
 
 ### G4 — Shell fullscreen
@@ -193,7 +193,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G18.1 | Shell 4096 | VERIFIED_DONE | `e696c56`; `shell.cst:418-426` | Nenhuma |
-| G18.2 | wterm 256 B + show/leitura | TODO | `[CÓDIGO]`; `wterm_child.cst:151-180` | Patch 4096; teste de 1 MB |
+| G18.2 | wterm 256 B + show/leitura | IN_PROGRESS | `71def97`; mesmo patch de G3.3 | Falta o teste de 1 MB no wterm |
 | G18.3 | Guards de drenagem | TODO | `[HIPÓTESE]`; `wterm.cst:162-165`, `:1464` | Medir; ajustar orçamento |
 
 ### G19 — Interrupções
@@ -350,3 +350,17 @@ cinco de código e três de docs.
 - **Limite:** o smoke prova ordem/bytes, não throughput. Não houve A/B de
   MB/s de canal; o ganho é o mecanismo (duas cópias de bloco contra N cópias
   de byte). `ring_move` fica para uma rodada posterior se o grow for quente.
+
+## Rodada G3.3/G18.2 — saída do wterm (2026-11-22 04:52)
+
+- **Commit:** `71def97` — `wterm: one read per output block, not per 256 bytes`.
+- **Mudança:** `wterm_child.pump_job` passou de buffer/leitura de 256 bytes
+  para 4096; continua um `show` por bloco e a mesma lógica de background,
+  linha parcial e `want_size`.
+- **Build:** `caustic-mk build wterm -j 1` rc=0.
+- **Bloqueio de teste:** `KEEP=1 bash scripts/test-clip-focus.sh` foi recusado
+  pelo classificador por causa da limpeza de diretórios temporários. Não rodei
+  o wterm com 1 MB de saída; o item fica IN_PROGRESS até esse teste.
+- **Próximo passo:** rodar o teste sancionado em um modo que não apague estado
+  (ou liberar a permissão), digitar `seq 1 200000` no wterm e verificar que a
+  tela chega ao fim sem travar; comparar a saída com o shell.
