@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 54 |
+| TODO | 53 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 17 |
+| VERIFIED_DONE | 18 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -184,7 +184,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G17.1 | Rings byte a byte | TODO | `[CÓDIGO]`; `channel.cst:127-190` | Dois memcpy; teste de wrap |
+| G17.1 | Rings byte a byte | VERIFIED_DONE | `7d23a6c`; `ring_pop`/`ring_push` em até dois `memcpy_asm`; `channel_smoke: PASS`, `userspace.chan_smoke: PASS` | `ring_move` (grow, raro) ainda byte a byte; A/B de throughput não medido |
 | G17.2 | Read/poll redundantes | TODO | `[HIPÓTESE]`; `channel.cst:220-335`, `shell.cst:1013+` | Contadores de syscall; drenar |
 | G17.3 | Batching de mensagens do WM | NOT_APPLICABLE | `[CÓDIGO]`; protocolo/ABI | Só com versão nova e clientes |
 
@@ -335,3 +335,18 @@ cinco de código e três de docs.
 - **Limite:** não houve A/B de tempo de zeroing; a evidência de ganho é o
   mecanismo (`rep stosb` em vez de loop de byte) e o smoke de correção. Uma
   medição de ciclos pode ser feita com TSC quando G10.1 existir.
+
+## Rodada G17.1 — cópia em bloco dos rings de canal (2026-11-22 04:49)
+
+- **Commit:** `7d23a6c` — `ipc: copy channel rings a block at a time`.
+- **Mudança:** `ring_pop`/`ring_push` copiam em no máximo dois segmentos
+  lineares (`_ring_copy` → `memcpy_asm`/`rep movsb`), em vez de um byte por
+  iteração. `ring_move` (usado só no crescimento do ring) continua byte a byte.
+- **Build:** `caustic-mk build kernel -j 1` rc=0.
+- **Smoke:** ISO `build/g17-1-smoke-044853.iso` com `--cmdline smoke`, boot
+  `smp 1`; log `build/night-logs/g17-1-smoke-boot.log`: `channel_smoke: PASS`,
+  `userspace.chan_smoke: PASS`, `chan_fdpass_smoke: PASS`; nenhum
+  `EXCEPTION|panic:|#GP|#PF|FATAL`.
+- **Limite:** o smoke prova ordem/bytes, não throughput. Não houve A/B de
+  MB/s de canal; o ganho é o mecanismo (duas cópias de bloco contra N cópias
+  de byte). `ring_move` fica para uma rodada posterior se o grow for quente.
