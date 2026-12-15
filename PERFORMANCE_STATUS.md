@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 49 |
-| IN_PROGRESS | 1 |
-| VERIFIED_DONE | 21 |
+| TODO | 46 |
+| IN_PROGRESS | 0 |
+| VERIFIED_DONE | 25 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -97,7 +97,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G6.1 | Zeroing do PMM byte a byte | VERIFIED_DONE | `8bcd092` + `60dc7b8`; `memzero` → `rep stosb`; `pmm.pzero_smoke: PASS`; kernel build rc=0 | A/B de throughput de zeroing (não medido; ganho estático) |
-| G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | IN_PROGRESS | `6680b91` (`copy_*_user` → `memcpy_asm`) + `34041ae` (rings); smoke 56 PASS; `verify.sh --live-only` 2/2 | Falta FAT (`vfs_read`/`file_read`), ELF loader, drivers de rede, netbuf |
+| G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | VERIFIED_DONE | `6680b91` (`copy_*_user`), `34041ae` (rings), `0c32dae` (FAT `vfs_read`/`file_read`, loader ELF), `284ac40` (rede); smoke 56 PASS + `vfs.test: ALL PASS`; `verify.sh` 2/2; `test-httpd`, `test-shell-net` PASS | A/B de throughput não medido (ganho = mecanismo `rep movsb`) |
 | G6.3 | Inicialização redundante (backbuffer) | TODO | `[HIPÓTESE]`; `surface.cst:89-99`; ELF zero é necessário para BSS (`elf.cst:157-180`) | Provar cobertura do primeiro frame antes de remover zero |
 
 ### G7 — Compositor
@@ -159,9 +159,9 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G14.1 | `netbuf` copy/fill/equal/sum16 | TODO | `[CÓDIGO]`; `netbuf.cst:52-108` | Palavras + unroll; vetores RFC 1071 |
-| G14.2 | TX e1000/vnet com bounce copy | TODO | `[CÓDIGO]`; `e1000.cst:497-501`, `vnet.cst:111-117` | Memcpy primeiro; zero-copy só com contrato |
-| G14.3 | RX netdev byte a byte | TODO | `[CÓDIGO]`; `netdev.cst:288-345` | Dois memcpy (wrap); teste de ring |
+| G14.1 | `netbuf` copy/fill/equal/sum16 | VERIFIED_DONE | `cad5451`; palavra a palavra + `sum16` 4×/iteração sem chamada; `nett` 127 checks ALL PASS (5 novos: referência byte a byte len 0..70 × off 0..7, guardas, shift sobreposto do `tcp_conn`); `tcpt`/`netdt`/`httpt`/`tlst`/`pingt` PASS | Microbenchmark de ciclos não feito |
+| G14.2 | TX e1000/vnet com bounce copy | VERIFIED_DONE | `284ac40`: milestone 1 (memcpy no bounce) feito; `test-httpd` (TX guest→host 4096 B byte a byte) PASS | Milestone 2 (zero-copy) não feito: risco alto, exige contrato de vida do buffer — ver relatório final |
+| G14.3 | RX netdev byte a byte | VERIFIED_DONE | `284ac40`: `rx_push`/`rx_pop` em ≤2 cópias com wrap; `netdev_smoke` PASS; `test-shell-net` (64 KiB HTTP+HTTPS byte a byte no FAT) PASS; `stream` 120 KiB/s PASS | Nenhuma |
 | G14.4 | `Pbuf` 2048 / jumbo | NOT_APPLICABLE | `[CÓDIGO]`; `netbuf.cst:133-170` | Nenhuma na MTU 1500 |
 
 ### G15 — Toolkit damage (externo)
@@ -429,3 +429,58 @@ MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
     + 1 com `N=30000`.
 - Logs: `build/night-logs/wterm-output-{4096,256}-*.log`.
 - Limite: a resolução do tempo é a cadência de screendump (~0,1–0,25 s).
+
+## Rodada G6.2/G14.2/G14.3 — cópias restantes do kernel (2026-11-22 20:30–20:50)
+
+- Verificado no binário (desmontagem de `build/kernel.elf`) que os shims
+  `fn x(...) { asm("call memcpy_asm\n"); }` levam `rdi/rsi/rdx` intactos até o
+  `call`: o prólogo só copia os argumentos para registradores callee-saved e
+  pilha. Regra adotada: shim sem nenhuma lógica, guardas de tamanho no chamador.
+- `0c32dae`: `vfs_read`, `file_read` (FAT) e `copy_segment_into_aspace` (loader).
+- `284ac40`: TX do e1000 e do vnet; `rx_push`/`rx_pop` do `netdev` em no máximo
+  duas cópias por quadro (o ring dá a volta).
+- Testes (todos em scope 2,5 GiB/100% CPU):
+  - smoke `--cmdline smoke`: 56 PASS, `vfs.test: ALL PASS`, `netdev_smoke: PASS`,
+    `userspace.elf_smoke: PASS`;
+  - `scripts/test-httpd.sh` PASS (guest serve 4096 B lidos do FAT; o `curl` do
+    host confere byte a byte; 404 e path traversal);
+  - `scripts/test-shell-net.sh` PASS (wget digitado: 64 KiB por HTTP e HTTPS
+    gravados no FAT e comparados byte a byte, mais 8 casos de erro/recuperação);
+  - `verify.sh --live-only --smp 1` 2/2.
+
+## Rodada G14.1 — netbuf (2026-11-22 20:50–21:20)
+
+- `cad5451`: `copy`/`fill`/`equal` de 8 em 8 bytes; `sum16` com quatro palavras
+  big-endian por iteração e loads inline (a chamada a `get_be16` por palavra era
+  o custo). `copy` continua para frente: o `tcp_conn` desloca `rcv_buf`/`snd_buf`
+  para baixo sobre si mesmos (`dst < src` com overlap), e a cópia por palavra
+  para frente é correta nesse caso, como o loop de byte era; `dst > src` nunca
+  foi suportado e nenhum chamador o usa (verificado nos 20 call sites).
+- `nett` ganhou `test_netbuf_bulk`: compara com a implementação byte a byte de
+  referência para todo `len` 0..70 × offset 0..7 (sum16, copy com bytes-guarda,
+  equal detectando diferença no primeiro/último byte, fill com guarda) e o
+  deslocamento sobreposto 1..19. Resultado no guest: `nett: 127 checks`, ALL PASS.
+- `scripts/test-userspace.sh` (todos os testes unitários + integração, 301 s):
+  **28 PASS, 3 FAIL**. PASS: `u64t kabi nett tcpt cryptot x509t appt pingt netdt
+  httpt tlst kmapt tzt globt regext pagert cmdt imgt linkt httpd cseforms shellnet
+  runallwait ahcitwo audio stream(120 KiB/s) soundd record`.
+  FAIL: `clipfocus`, `ttyhold`, `powerbtn` — análise abaixo.
+
+### As três falhas de desktop (pré-existentes, ambientais)
+
+- Assinatura comum: `wm: closed: did not open in time` matando o pid 5 (o
+  launcher que o WM abre no boot) e às vezes o terminal (pid 7) — o prazo de
+  HELLO de 5 s (`state.cst:114`) estourando. Os testes rodam guest `-smp 2`, dois
+  ao mesmo tempo, numa cota de 1 CPU, com host em carga 4–7 (outras sessões).
+- Reexecutados em série e como entregues (`-smp 2`, scripts sem alteração,
+  `git diff` limpo): `test-clip-focus.sh` **PASS** (carga 6,5) e
+  `test-tty-hold.sh` **PASS** (carga 4,8). Nas execuções que passaram o pid 5
+  **também** foi morto: o launcher perde o prazo em todo boot sob esta carga.
+- `test-power-button.sh` falha 3/3 na fase "launcher": o teste digita `pow⏎⏎` no
+  launcher de boot, que já foi morto, então nada aciona o poweroff. As fases
+  desktop/shell/nobody do mesmo teste desligam corretamente
+  (`comp: shutdown -> poweroff`, `acpi: poweroff (S5)`).
+- O relatório da sessão de limpeza (`b10d7ff`) registrou o launcher perdendo o
+  prazo no baseline sem nenhuma mudança deste backlog. Conclusão: não é regressão;
+  é o tempo de abertura do launcher (>5 s com 1 CPU) — anotado como achado de
+  performance novo (G27 no relatório final), fora dos 26 grupos originais.
