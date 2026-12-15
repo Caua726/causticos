@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 50 |
-| IN_PROGRESS | 2 |
-| VERIFIED_DONE | 19 |
+| TODO | 49 |
+| IN_PROGRESS | 1 |
+| VERIFIED_DONE | 21 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -74,7 +74,7 @@ cinco de código e três de docs.
 |---|---|---|---|---|
 | G3.1 | Flush de pixels em TEXT | VERIFIED_DONE | `318b22f`; `wterm_grid.cst:187-195`; clip-focus PASS | Nenhuma |
 | G3.2 | ASCII = 1 célula sem tabela | VERIFIED_DONE | `4b0358e`; `repl.cst:263-272`; testes PASS | Nenhuma |
-| G3.3 | wterm lê 256 B e `show` por leitura | IN_PROGRESS | `71def97`; 4096 no `wterm_child.cst`; build wterm rc=0 | Rodar wterm com 1 MB de saída; `test-clip-focus.sh` bloqueado por permissão |
+| G3.3 | wterm lê 256 B e `show` por leitura | VERIFIED_DONE | `228d518`; `scripts/test-wterm-output.sh` PASS 8/8; A/B `seq 1 100000`: 4096 mediana 0,63 s vs 256 1,47 s | Nenhuma |
 | G3.4 | Scrollback repinta tela inteira | BLOCKED | `[CÓDIGO]`; `../Caustic/std/causticos/term.cst:320-360` | Autorização para repo externo |
 
 ### G4 — Shell fullscreen
@@ -97,7 +97,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G6.1 | Zeroing do PMM byte a byte | VERIFIED_DONE | `8bcd092` + `60dc7b8`; `memzero` → `rep stosb`; `pmm.pzero_smoke: PASS`; kernel build rc=0 | A/B de throughput de zeroing (não medido; ganho estático) |
-| G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | TODO | `[CÓDIGO]`; `userspace.cst:117-141`, `netbuf.cst:52-108`, `channel.cst:127-163` | Memops; testes de borda |
+| G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | IN_PROGRESS | `6680b91` (`copy_*_user` → `memcpy_asm`) + `34041ae` (rings); smoke 56 PASS; `verify.sh --live-only` 2/2 | Falta FAT (`vfs_read`/`file_read`), ELF loader, drivers de rede, netbuf |
 | G6.3 | Inicialização redundante (backbuffer) | TODO | `[HIPÓTESE]`; `surface.cst:89-99`; ELF zero é necessário para BSS (`elf.cst:157-180`) | Provar cobertura do primeiro frame antes de remover zero |
 
 ### G7 — Compositor
@@ -193,7 +193,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G18.1 | Shell 4096 | VERIFIED_DONE | `e696c56`; `shell.cst:418-426` | Nenhuma |
-| G18.2 | wterm 256 B + show/leitura | IN_PROGRESS | `71def97`; mesmo patch de G3.3 | Falta o teste de 1 MB no wterm |
+| G18.2 | wterm 256 B + show/leitura | VERIFIED_DONE | `228d518`; mesmo patch/A/B de G3.3 (~2,3× mais rápido) | Nenhuma |
 | G18.3 | Guards de drenagem | TODO | `[HIPÓTESE]`; `wterm.cst:162-165`, `:1464` | Medir; ajustar orçamento |
 
 ### G19 — Interrupções
@@ -377,3 +377,55 @@ cinco de código e três de docs.
 - Limite: o boot noturno tem night light ligado, então o fast path pode não ter
   sido exercitado; a equivalência é estática (`sp & 0xFFFFFF` é exatamente
   `(r<<16)|(g<<8)|b`). Falta A/B de tempo e um boot com `gam_on=0`.
+
+## Reaplicação no `agent/night-os` (2026-11-22 19:54)
+
+Às 19:27 outra sessão, com aprovação do usuário, voltou `agent/night-os` para
+`af1d7e0` e guardou estes commits em `agent/night-os-extra` (tip `f108e58`).
+Perguntado de novo às 19:5x, o usuário escolheu **trazer de volta**. Foram
+cherry-picked (sem rebase/force) por cima de `b10d7ff`, sem conflitos; os
+commits de docs da outra sessão (`f064b50`, `91acecc`) ficaram de fora porque
+`cb9069f`/`b10d7ff` já os substituem. Mapa de hashes (antigo → novo):
+
+| antigo | novo | assunto |
+|---|---|---|
+| `c71e477` | `b21f0f5` | plano + status |
+| `fe43152` | `632408b` | G25.1 wallpaper row |
+| `8bcd092` | `e8519e3` | G6.1 memzero |
+| `60dc7b8` | `fae6c9d` | asm `.byte` |
+| `7d23a6c` | `34041ae` | G17.1 rings |
+| `71def97` | `228d518` | G3.3 wterm 4096 |
+| `3abd71f` | `9e24797` | G7.5 desk_blit |
+| `f108e58` | `6680b91` | G6.2 `copy_*_user` |
+
+Os hashes antigos citados nas rodadas abaixo continuam válidos em
+`agent/night-os-extra`.
+
+Verificação do tree reaplicado (o cgroup da sessão está sem limite desde o
+reboot do host, então todo job pesado rodou em `systemd-run --user --scope -p
+MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
+
+- `caustic-mk build kernel -j 1` rc=0; o mapa `build/kernel.elf.map` contém
+  `memzero_asm`, `memcpy_asm`, `_ring_copy`, `_copy_block`.
+- `caustic-mk build all -j 1` rc=0, `all: 122 built`.
+- ISO `--cmdline smoke`, 70 s `smp 1`: 56 PASS, nenhum `FAIL|EXCEPTION|panic|#GP|#PF`
+  (`build/night-logs/reapply-smoke-boot.log`).
+- `JOBS=1 bash scripts/verify.sh --live-only --smp 1 --timeout 40 --keep-logs`
+  rc=0, **2/2** (live + shell-interaction) com todas as mudanças de kernel.
+
+## Rodada G3.3/G18.2 — teste e A/B do wterm (2026-11-22 20:00–20:20)
+
+- Teste novo `scripts/test-wterm-output.sh` (não altera os sancionados): abre
+  um wterm real (Super+Enter, teclado/ponteiro via QMP), digita
+  `seq 1 $N && clear && echo hunter2`, mede quando a linha 0 deixa de ser o
+  banner e fica estável 2 s (screendump), arrasta sobre `hunter2`, copia e
+  confere com `tests/cliprobe` que o foco recebe exatamente `7 bytes: hunter2`.
+  Guest `-smp 1` (cota de 1 CPU). Nunca apaga nada.
+- A/B com `N=100000` (~589 KB pelo `pump_job`), KVM, carga do host 4–8:
+  - **4096 (commitado):** 0,63 / 0,86 / 0,85 / 0,62 / 0,62 s — mediana **0,63 s**;
+  - **256 (antigo, edição temporária revertida, `git diff` limpo):**
+    1,47 / 1,47 / 1,47 s — mediana **1,47 s**;
+  - ~**2,3×** mais rápido; correção (oráculo do clipboard) PASS nas 8 execuções
+    + 1 com `N=30000`.
+- Logs: `build/night-logs/wterm-output-{4096,256}-*.log`.
+- Limite: a resolução do tempo é a cadência de screendump (~0,1–0,25 s).
