@@ -92,8 +92,21 @@ struct Fat32Volume {
 
     chain_gen          as i64;   // bumped per freed cluster; see "Chain cursors"
     fsinfo_dirty       as i64;   // allocation changed since FSInfo was written
+
+    // A run of clusters that sit next to each other on the disk is read with
+    // one request into this RUN_BYTES DMA buffer (see run_read). 0 until the
+    // first read wants it; a volume that cannot get one reads cluster by
+    // cluster as before.
+    run_virt           as i64;
     is_mounted         as i32;   // 1 if valid, 0 otherwise
 }
+
+// One request per run of contiguous clusters, up to this many bytes. On a
+// volume with 512-byte clusters a file read cluster by cluster was one disk
+// command (and one interrupt) per 512 bytes; 64 KiB is 128 of them at once and
+// fits a single AHCI PRDT entry (one physically contiguous order-4 block).
+let is i64 as RUN_BYTES = 65536;
+let is i32 as RUN_ORDER = 4;
 
 // The volume "/" is on: what SYS_STATFS, which takes no path, describes. Set by
 // mount_thread alone, so it never follows the last device mounted.
@@ -133,7 +146,30 @@ fn alloc_dma_page() as i64 {
 // mount. Reported in the kernel breakdown so the FAT cache's footprint is named,
 // not hidden.
 fn dma_cache_bytes() as i64 {
-    return volumes_mounted * 3 * pmm.PAGE_SIZE;
+    return volumes_mounted * 3 * pmm.PAGE_SIZE + runs_held * RUN_BYTES;
+}
+
+// Volumes holding a run buffer, for dma_cache_bytes.
+let is i64 as runs_held with mut = 0;
+
+// The volume's run buffer, allocated on first use: HHDM, below 4 GiB and
+// physically contiguous, as one AHCI PRDT entry needs. 0 when memory refuses.
+fn run_buffer(v as *Fat32Volume) as i64 {
+    if (v.run_virt != 0) { return v.run_virt; }
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_BELOW_4G, RUN_ORDER, pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { return 0; }
+    v.run_virt = pmm.pfn_to_phys(pfn) + pmm.hhdm;
+    runs_held = runs_held + 1;
+    return v.run_virt;
+}
+
+// Read `count` clusters that are consecutive on the disk, starting at
+// `cluster`, into buf (RUN_BYTES at most). 0 on success.
+fn run_read(v as *Fat32Volume, cluster as i64, count as i64, buf as *u8) as i32 {
+    if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
+    let is i64 as lba = cluster_to_lba(v, cluster);
+    if (lba < 0) { return cast(i32, 0 - 2); }
+    return storage.read_lba(v.dev, lba, count * v.sectors_per_clus, buf);
 }
 
 fn ensure_scratch(v as *Fat32Volume) as i32 {
@@ -227,6 +263,10 @@ fn discard(v as *Fat32Volume) as void {
     free_dma_page(v.scratch_virt);
     free_dma_page(v.clus_scratch_virt);
     free_dma_page(v.fat_cache_virt);
+    if (v.run_virt != 0) {
+        pmm.free_pages(pmm.phys_to_pfn(v.run_virt - pmm.hhdm), RUN_ORDER);
+        runs_held = runs_held - 1;
+    }
     heap.kfree(cast(i64, v));
 }
 
