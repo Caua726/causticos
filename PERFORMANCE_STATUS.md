@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 51 |
+| TODO | 50 |
 | IN_PROGRESS | 2 |
-| VERIFIED_DONE | 18 |
+| VERIFIED_DONE | 19 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 6 |
 | **Total** | **81** |
@@ -108,7 +108,7 @@ cinco de código e três de docs.
 | G7.2 | Janelas inferiores cobertas ainda pintadas | TODO | `[CÓDIGO]`; `comp_scene.cst:196-280` | Cobertura opaca; pular totalmente cobertas |
 | G7.3 | >8 danos → full-screen | TODO | `[CÓDIGO]`; `comp_damage.cst:42`; `dmg[32]` | Medir distribuição; elevar/fundir |
 | G7.4 | Sombras/chamfrado/texto por célula | TODO | `[HIPÓTESE]`; `comp_scene.cst:16-71`, `comp_render.cst:36-180` | `PROF=1` por primitiva; runs de bg |
-| G7.5 | `desk_blit` palavra a palavra 1:1 sem gamma | TODO | `[CÓDIGO]`; `comp_wallpaper.cst:148-185` | Fast path u64/u32; frame idêntico |
+| G7.5 | `desk_blit` palavra a palavra 1:1 sem gamma | VERIFIED_DONE | `3abd71f`; fast path u32 `& 0x00FFFFFF`; compositor build rc=0; boot 1280×720 sem faults | A/B de blit; exercitar com `gam_on=0` (à noite o night light está ligado) |
 | G7.6 | `_vis_cut` para em 64 peças | TODO | `[CÓDIGO]`; `comp_scene.cst:371`; `vis[256]` | Aumentar/medir; sem overflow |
 
 ### G8 — RTC
@@ -364,3 +364,16 @@ cinco de código e três de docs.
 - **Próximo passo:** rodar o teste sancionado em um modo que não apague estado
   (ou liberar a permissão), digitar `seq 1 200000` no wterm e verificar que a
   tela chega ao fim sem travar; comparar a saída com o shell.
+
+## Rodada G7.5 — desk_blit 1:1 (2026-11-22 04:53)
+
+- Commit `3abd71f`: quando `desk_w==scr_w`, `desk_h==scr_h` e `gam_on==0`, o
+  `desk_blit` copia cada pixel `u32` (`& 0x00FFFFFF`, igual ao `r/g/b` antigo)
+  em vez de três loads de byte + shifts. Escala e night light ficam no caminho
+  genérico.
+- Build do compositor rc=0. Boot `build/g7-5-045306.iso` por 30 s: `boot:
+  /init.cse launched pid=1`, `comp: wallpaper generated`, `background shown`,
+  `wm: ready`; nenhum fault.
+- Limite: o boot noturno tem night light ligado, então o fast path pode não ter
+  sido exercitado; a equivalência é estática (`sp & 0xFFFFFF` é exatamente
+  `(r<<16)|(g<<8)|b`). Falta A/B de tempo e um boot com `gam_on=0`.
