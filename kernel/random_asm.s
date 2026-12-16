@@ -98,6 +98,17 @@ memcpy_asm:
     .byte   0xF3, 0xA4                    # rep movsb
     ret
 
+# void hpet_cas_into(int64_t *p /*rdi*/, int64_t expect /*rsi*/,
+#                    int64_t new /*rdx*/, int64_t *out /*rcx*/)
+# *p = new if *p still holds expect; *out = what *p held. The extended HPET
+# count (hpet.read_counter) is published with it, lock-free.
+.globl hpet_cas_into
+hpet_cas_into:
+    .byte   0x48, 0x89, 0xF0              # mov rax, rsi
+    .byte   0xF0, 0x48, 0x0F, 0xB1, 0x17  # lock cmpxchg QWORD PTR [rdi], rdx
+    .byte   0x48, 0x89, 0x01              # mov QWORD PTR [rcx], rax
+    ret
+
 # void memset_asm(void *dst /*rdi*/, int v /*rsi*/, uint64_t n /*rdx*/)
 .globl memset_asm
 memset_asm:

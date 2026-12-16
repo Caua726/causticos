@@ -73,29 +73,64 @@ fn reg_write64(off as i64, val as i64) as void {
 }
 
 // ============================================================
-// Read the main counter safely. For 64-bit counters we just do the
-// usual split-read reconstruction. For 32-bit counters we return the
-// low half and the upper half stays zero (wraps every ~7 minutes at
-// 10 MHz — real hardware is always 64-bit; the 32-bit path exists
-// because the HPET spec allows it).
+// Read the main counter. A 32-bit counter (refused by init today) returns
+// its low half as is; a 64-bit one is read as described below.
 // ============================================================
+
+// The 64-bit count, extended in software from the LOW HALF of the main
+// counter: one MMIO read per call instead of three (hi, lo, hi). Each MMIO read
+// is a trip out of the guest under a hypervisor — measured 5 µs per call idle
+// and 31-45 µs per call under load with three of them, 18-20% of guest cpu
+// time in disk/terminal workloads — and ~1 µs of uncached access on hardware.
+//
+// ext_last is the last value handed out, published with a compare-and-swap so
+// readers on every cpu share one clock that never goes back. A low half below
+// the one published means either another cpu published a later read first (a
+// small difference: hand that out) or the low half wrapped (more than half the
+// range: carry into the high half). That holds while something reads the
+// counter at least once per 2^31 ticks (21 s at 100 MHz, 150 s at 14.3 MHz):
+// every cpu's scheduler tick reads it, every quantum, idle or not — the same
+// guarantee pmtimer's 24-bit, 4.7 s extension already rests on.
+let is i64 as ext_last with mut = 0;
+
+fn _cas_into(p as *i64, expect as i64, new_val as i64, out as *i64) as void {
+    asm("call hpet_cas_into\n");
+}
+
+// What the 64-bit count is, given the last value published and a fresh low
+// half: the same high half, one more if the low half wrapped, or `seen` itself
+// when the low half is a little BEHIND it (another cpu published a later read
+// first — a clock must not go back). Pure, so ext_smoke can test it.
+fn ext_candidate(seen as i64, lo as i64) as i64 {
+    let is i64 as seen_lo = seen & 0xFFFFFFFF;
+    let is i64 as cand with mut = (seen - seen_lo) + lo;
+    if (lo < seen_lo) {
+        if (seen_lo - lo < 0x80000000) { return seen; }
+        cand = cand + 0x100000000;
+    }
+    return cand;
+}
 
 fn read_counter() as i64 {
     if (ready == 0) { return 0; }
     if (counter_is_64 == 0) {
         return reg_read32(HPET_MAIN_COUNTER);
     }
-    // 64-bit safe read: low + high + low again; if low wrapped we
-    // retry.
-    let is i64 as hi1 with mut = reg_read32(HPET_MAIN_COUNTER + 4);
-    let is i64 as lo  with mut = reg_read32(HPET_MAIN_COUNTER);
-    let is i64 as hi2 with mut = reg_read32(HPET_MAIN_COUNTER + 4);
-    if (hi1 != hi2) {
-        // Wrap happened between reads; `lo` is now in the new hi
-        // epoch. Retry with the new hi.
-        lo = reg_read32(HPET_MAIN_COUNTER);
+    let is i64 as lo = reg_read32(HPET_MAIN_COUNTER);
+    let is i64 as seen with mut = ext_last;     // aligned 8-byte load: atomic on x86
+    let is i64 as result with mut = 0 - 1;
+    while (result < 0) {
+        let is i64 as cand = ext_candidate(seen, lo);
+        if (cand <= seen) { result = seen; }
+        else {
+            let is i64 as old with mut = 0;
+            _cas_into(&ext_last, seen, cand, &old);
+            if (old == seen) { result = cand; }
+            else if (old >= cand) { result = old; }             // someone published later
+            else { seen = old; }                                // look again from theirs
+        }
     }
-    return lo | (hi2 << 32);
+    return result;
 }
 
 // ============================================================
@@ -268,4 +303,23 @@ fn pit_wait_1ms() as void {
         if ((s & 0x20) != 0) { guard = 5000000; }
         else { guard = guard + 1; }
     }
+}
+
+// Smoke: the extension's arithmetic on fixed values (smoke cmdline).
+fn ext_smoke() as void {
+    let is i64 as bad with mut = 0;
+    if (ext_candidate(0, 5) != 5) { bad = 1; }                                   // plain advance
+    if (ext_candidate(0x00000003FFFFFFF0, 0x00000010) != 0x0000000400000010) { bad = 2; }  // wrap carries
+    if (ext_candidate(0x0000000200000100, 0x000000F0) != 0x0000000200000100) { bad = 3; }  // a later read is out
+    if (ext_candidate(0x0000000200000100, 0x00000100) != 0x0000000200000100) { bad = 4; }  // equal
+    if (ext_candidate(0x00000002FFFFFFFF, 0x00000000) != 0x0000000300000000) { bad = 5; }  // wrap by one
+    if (ext_candidate(0x0000000280000000, 0x00000000) != 0x0000000300000000) { bad = 6; }  // exactly 2^31 behind: wrap
+    if (ext_candidate(0x0000000280000000, 0x00000001) != 0x0000000280000000) { bad = 9; }  // 2^31-1 behind: stale read
+    if (ext_candidate(0x000000027FFFFFFF, 0x00000000) != 0x000000027FFFFFFF) { bad = 7; }  // just under half: stale read
+    let is i64 as a = read_counter();
+    let is i64 as b = read_counter();
+    if (b < a) { bad = 8; }
+    if (bad == 0) { serial.println("hpet.ext_smoke: PASS", 20); }
+    else { serial.print("hpet.ext_smoke: FAIL case ", 26); util.print_num(bad); serial.println("", 0); }
+    return;
 }
