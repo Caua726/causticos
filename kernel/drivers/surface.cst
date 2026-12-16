@@ -41,7 +41,9 @@ struct Surface {
     bb_pfn as i64;        // backbuffer physical-frame number (for free)
     bb_order as i64;      // backbuffer buddy order (for free_pages)
     bb_phys as i64;       // backbuffer physical base (for the user mapping)
-    backbuffer as i64;    // backbuffer kernel VA (HHDM) — for draw + blit
+    backbuffer as i64;    // backbuffer kernel VA — for draw + blit
+    bb_kv as i64;         // 1: page-list backbuffer from vmm.kvmap (bigger than a buddy block)
+    bb_pfns as i64;       // its pfn array (vmm.kvmap_pfns), for the user mapping
     scanout as i64;       // real scanout kernel VA (fb)
     user_va as i64;       // where it's mapped in the holder (0 = unmapped)
 }
@@ -87,36 +89,55 @@ fn acquire_fb(ctx as i64) as i64 {
     if (pitch <= 0) { return 0; }
 
     let is i64 as want_pages = (full_h * pitch + 4095) / 4096;
-    let is i64 as npages with mut = want_pages;
-    if (npages > BB_MAX_PAGES) { npages = BB_MAX_PAGES; }
-    let is i64 as h = (npages * 4096) / pitch;     // rows that fit
-    if (h <= 0) { return 0; }
-    let is i64 as size = h * pitch;
-
-    let is i32 as order = vmm.ceil_log2(npages);
-    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_ZERO,
-        order, pmm.USAGE_KERNEL, cast(i32, 0));
-    if (pfn == pmm.PFN_NONE) { return 0; }
-    let is i64 as phys = pmm.pfn_to_phys(pfn);
-
     let is i64 as addr = heap.kmalloc(sizeof(Surface), pmm.ALLOC_ZERO);
-    if (addr == 0) { pmm.free_pages(pfn, order); return 0; }
+    if (addr == 0) { return 0; }
     let is *Surface as s = cast(*Surface, addr);
+
+    // A screen up to 4 MiB (1280x720 at 32 bits is 3.6) is one contiguous
+    // buddy block. A bigger one — 1920x1080 is 8.3 MiB — used to get the
+    // first 4 MiB of rows and no more: the desktop drew 546 of 1080 lines.
+    // Now it is a page list behind one kernel VA (vmm.kvmap), and the holder
+    // maps the same frames (vma.mmap_pages). Only if memory refuses that does
+    // it fall back to the rows one block holds.
+    let is i64 as npages with mut = want_pages;
+    let is i64 as h with mut = full_h;
+    if (want_pages > BB_MAX_PAGES) {
+        let is i64 as kv = vmm.kvmap(want_pages * 4096, vmm.KV_DATA, 0, 0);
+        let is i64 as pf with mut = 0;
+        if (kv != 0) { pf = vmm.kvmap_pfns(kv); }
+        if (kv != 0 && pf != 0) {
+            s.bb_kv = 1;
+            s.bb_pfns = pf;
+            s.backbuffer = kv;
+        } else {
+            if (kv != 0) { vmm.kvunmap(kv); }
+            npages = BB_MAX_PAGES;
+            h = (npages * 4096) / pitch;     // rows that fit
+        }
+    }
+    if (h <= 0) { heap.kfree(addr); return 0; }
+    if (s.bb_kv == 0) {
+        let is i32 as order = vmm.ceil_log2(npages);
+        let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_ZERO,
+            order, pmm.USAGE_KERNEL, cast(i32, 0));
+        if (pfn == pmm.PFN_NONE) { heap.kfree(addr); return 0; }
+        let is i64 as phys = pmm.pfn_to_phys(pfn);
+        s.bb_pfn = cast(i64, pfn);
+        s.bb_order = cast(i64, order);
+        s.bb_phys = phys;
+        s.backbuffer = pmm.phys_to_virt(phys);     // kernel HHDM VA
+    }
     s.width = w;
     s.height = h;
     s.pitch = pitch;
     s.bpp_bytes = fb.bpp_bytes();
-    s.size = size;
+    s.size = h * pitch;
     s.npages = npages;
-    s.bb_pfn = cast(i64, pfn);
-    s.bb_order = cast(i64, order);
-    s.bb_phys = phys;
-    s.backbuffer = pmm.phys_to_virt(phys);     // kernel HHDM VA
     s.scanout = fb.scanout_virt();
     s.user_va = 0;
 
     let is i64 as ko = kobject.ko_alloc(kobject.KOBJ_SURFACE, &SURFACE_OPS, addr);
-    if (ko == 0) { pmm.free_pages(pfn, order); heap.kfree(addr); return 0; }
+    if (ko == 0) { bb_free(s); heap.kfree(addr); return 0; }
     if (grab.push(&surf_gs, addr) != 0) {
         // stack full: refuse the open entirely (ko_unref runs surf_close,
         // which frees the backbuffer + struct — remove() there is a no-op
@@ -125,6 +146,16 @@ fn acquire_fb(ctx as i64) as i64 {
         return 0;
     }
     return ko;
+}
+
+// The backbuffer's frames back where they came from: the kvmap region (frames
+// and pfn array together) or the buddy block.
+fn bb_free(s as *Surface) as void {
+    if (s.backbuffer == 0) { return; }
+    if (s.bb_kv == 1) { vmm.kvunmap(s.backbuffer); }
+    else { pmm.free_pages(cast(i32, s.bb_pfn), cast(i32, s.bb_order)); }
+    s.backbuffer = 0;
+    return;
 }
 
 // The CPU's string engine (memcpy_asm in random_asm.s) into the
@@ -171,10 +202,7 @@ fn surf_close(priv as i64) as i64 {
             blit_rect(ns, 0, 0, ns.width, ns.height);
         }
     }
-    if (s.backbuffer != 0) {
-        pmm.free_pages(cast(i32, s.bb_pfn), cast(i32, s.bb_order));
-        s.backbuffer = 0;
-    }
+    bb_free(s);
     heap.kfree(priv);
     return abi.E_OK;
 }
@@ -186,8 +214,12 @@ fn surf_mmap(priv as i64, aspace as i64, hint as i64, prot as i64) as i64 {
     if (priv == 0) { return abi.E_BADF; }
     if (aspace == 0) { return abi.E_INVAL; }
     let is *Surface as s = cast(*Surface, priv);
-    let is i64 as va = vma.mmap_phys(cast(*vma.Aspace, aspace),
-                                     s.bb_phys, s.npages, prot, priv);
+    let is i64 as va with mut = 0;
+    if (s.bb_kv == 1) {
+        va = vma.mmap_pages(cast(*vma.Aspace, aspace), s.bb_pfns, s.npages, prot, priv);
+    } else {
+        va = vma.mmap_phys(cast(*vma.Aspace, aspace), s.bb_phys, s.npages, prot, priv);
+    }
     if (va < 0) { return abi.E_NOMEM; }
     s.user_va = va;
     return va;
