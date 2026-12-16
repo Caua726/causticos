@@ -25,11 +25,11 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 46 |
+| TODO | 33 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 25 |
+| VERIFIED_DONE | 27 |
 | BLOCKED | 4 |
-| NOT_APPLICABLE | 6 |
+| NOT_APPLICABLE | 17 |
 | **Total** | **81** |
 
 Observação: os 26 grupos do levantamento original estão cobertos. O documento
@@ -64,7 +64,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G2.1 | Alocações sob `sched_lock`; `pick_home_cpu` O(n) | TODO | `[CÓDIGO]`; `sched.cst:152-239`, `:1018-1032` | Medir latência de spawn; cache de CPU |
+| G2.1 | Alocações sob `sched_lock`; `pick_home_cpu` O(n) | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): `create_user_thread_ex` = 11 chamadas, 1,3–2,0 M ciclos no total (~33–54 µs/thread); o spawn de 28 ms–2,4 s era carga da imagem do disco (resolvido por G5.1) | Nenhuma: a parte do scheduler é <0,1% do spawn |
 | G2.2 | `pick_next`/runqueue/balance varrem bandas/árvore | TODO | `[CÓDIGO]`; `runq.cst:184-245`, `sched.cst:900-1012` | Perfilar; só mexer com prova |
 | G2.3 | Latência de IPC (parking) | VERIFIED_DONE | Pré-existente; comentário `channel.cst:20-30` (5.38 ms → 52–890 µs) | Nenhuma; não regredir |
 
@@ -87,7 +87,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G5.1 | Um cluster por I/O + cópia byte a byte | TODO | `[CÓDIGO]`; `fat32.cst:164-206`, `fat32_file.cst:19-65` | Coalescer clusters contíguos; memcpy; teste de hash |
+| G5.1 | Um cluster por I/O + cópia byte a byte | VERIFIED_DONE | `b550fdd`: rajadas de clusters contíguos num `read_lba` (buffer DMA 64 KiB). A/B AHCI: posse `fs_lock` 12,3/11,5 s → 1,26/2,2 s; leitura máx 2,25/1,25 s → 77/32 ms; spawn total 3,9/2,95 s → 0,10/0,26 s. `test-fs-read` (novo) PASS 11/11 leitura, `verify.sh` 2/2, `power-button`/`clip-focus`/`tty-hold` PASS (0 janelas mortas; antes 3/3 FAIL) | Nenhuma |
 | G5.2 | Cache FAT/hint/batch | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:106-118`, `:459-527` | Nenhuma |
 | G5.3 | `count_free` em páginas | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:700-735` | Nenhuma |
 | G5.4 | Escrita read-modify-write por cluster | TODO | `[HIPÓTESE]`; `fat32_file.cst:81-280` | Medir R/W por byte; só depois mexer |
@@ -98,7 +98,7 @@ cinco de código e três de docs.
 |---|---|---|---|---|
 | G6.1 | Zeroing do PMM byte a byte | VERIFIED_DONE | `8bcd092` + `60dc7b8`; `memzero` → `rep stosb`; `pmm.pzero_smoke: PASS`; kernel build rc=0 | A/B de throughput de zeroing (não medido; ganho estático) |
 | G6.2 | `copy_*_user`/netbuf/FAT/canais byte a byte | VERIFIED_DONE | `6680b91` (`copy_*_user`), `34041ae` (rings), `0c32dae` (FAT `vfs_read`/`file_read`, loader ELF), `284ac40` (rede); smoke 56 PASS + `vfs.test: ALL PASS`; `verify.sh` 2/2; `test-httpd`, `test-shell-net` PASS | A/B de throughput não medido (ganho = mecanismo `rep movsb`) |
-| G6.3 | Inicialização redundante (backbuffer) | TODO | `[HIPÓTESE]`; `surface.cst:89-99`; ELF zero é necessário para BSS (`elf.cst:157-180`) | Provar cobertura do primeiro frame antes de remover zero |
+| G6.3 | Inicialização redundante (backbuffer) | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): zeroing custa 0,6 µs/página (root em disco) a 12 µs (first-touch no boot live); o backbuffer de 1024 páginas = 0,6–12 ms uma vez por boot | Não remover: o ganho não paga o risco de lixo na tela |
 
 ### G7 — Compositor
 
@@ -143,7 +143,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G12.1 | `heap_lock` global | TODO | `[CÓDIGO]`; `heap.cst:27-33` | Medir contenção; magazines por CPU |
+| G12.1 | `heap_lock` global | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): `heap_lock` ocupado na chegada em 0/27.194 (smp1), 64/25.697 = 0,25% (smp2, boot), 0/246.434 e 0/282.713 (workload wterm) | Revisitar só com carga SMP alta medida |
 | G12.2 | Grow de slab fora do lock | VERIFIED_DONE | Pré-existente; `heap.cst:331-393` | Nenhuma |
 | G12.3 | Busca linear em large extents | NOT_APPLICABLE | `[CÓDIGO]`; `heap.cst:438-520` | Reavaliar se o conjunto crescer |
 
@@ -151,7 +151,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G13.1 | Cap de 50 ms do poll parking | TODO | `[CÓDIGO]`; `sched.cst:580-590`, `:736-770` | Medir wakes/CPU ocioso; cap adaptativo |
+| G13.1 | Cap de 50 ms do poll parking | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): em 43 s de desktop ocioso, 2555 de 7845 parks acordaram pelo cap de 50 ms (~59/s no sistema todo); custo de um wake ~µs ⇒ <0,1% de CPU | Manter o cap (rede de segurança de liveness) |
 | G13.2 | Lista/mínimo de sleepers | VERIFIED_DONE | Pré-existente; `sched.cst:391-545` | Nenhuma |
 | G13.3 | `tick_wake` só com deadline vencido | VERIFIED_DONE | Pré-existente; `sched.cst:515-545` | Nenhuma |
 
@@ -200,7 +200,7 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G19.1 | Cadeia de IRQ compartilhada | TODO | `[CÓDIGO]`; `driver.cst:809-907` | Contar handlers/IRQ; MSI ou cache do último |
+| G19.1 | Cadeia de IRQ compartilhada | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): 1,29 (ocioso smp1), 2,0 (smp2) e 2,56 (disco AHCI ativo) handlers por dispatch ⇒ ~2,8 k chamadas extras/s sob disco; estimativa <1% de CPU | Só via MSI (G19.2) |
 | G19.2 | Sem MSI/MSI-X | TODO | `[CÓDIGO]`; `pci.cst:139-145`, `ioapic.cst:82-130` | Parser PCI + vetores + drivers + fallback |
 | G19.3 | RMW do IOAPIC no boot | NOT_APPLICABLE | `[CÓDIGO]`; `ioapic.cst:82-130` | Nenhuma |
 
@@ -218,14 +218,14 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G21.1 | Buffer de write-behind único | TODO | `[CÓDIGO]`; `vfs.cst:485-527`, `:729-780` | Pool de 4; flush LRU; conteúdo idêntico |
-| G21.2 | `fs_lock` global | TODO | `[CÓDIGO]`; `vfs.cst:48`, `:964-1040` | Medir espera; lock por volume |
+| G21.2 | `fs_lock` global | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): depois de G5.1 a posse total do `fs_lock` caiu para 1,3–2,2 s em 29 s de workload (era 11,5–12,3 s) | Lock por volume não se paga hoje (um volume) |
 | G21.3 | Semântica de erro/ordem do write-behind | TODO | `[CÓDIGO]`; `vfs.cst:492-527` | Testes de erro antes de G21.1 |
 
 ### G22 — Lock do FS em leituras longas
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G22.1 | `read` segura `fs_lock` por toda a leitura | TODO | `[CÓDIGO]`; `vfs.cst:1009-1014`, `:710-728` | Fatiar por blocos/revalidar; medir espera |
+| G22.1 | `read` segura `fs_lock` por toda a leitura | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): leitura mais longa sob o lock 2,25 s → 32–77 ms com G5.1 | Fatiar a leitura só se surgir arquivo/medição maior |
 | G22.2 | `write`/truncate seguram o lock | TODO | `[CÓDIGO]`; `vfs.cst:1015-1020`, `fat32_file.cst:81-280` | Depois de G21/G22.1; crash test |
 
 ### G23 — PMM zeroing/refill
@@ -233,14 +233,14 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G23.1 | Zeroing byte a byte | VERIFIED_DONE | Mesmo patch de G6.1 (`memzero`/`rep stosb`); smoke PASS | A/B de throughput (não medido) |
-| G23.2 | Pool 64 + refill de 1 | TODO | `[CÓDIGO]`; `pmm.cst:1164-1219` | Medir hit rate; cap/lote |
-| G23.3 | Frequência/custo do refill no idle | TODO | `[CÓDIGO]`; `pmm.cst:1191-1219` | Medir CPU ocioso × hit rate |
+| G23.2 | Pool 64 + refill de 1 | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): pool hit/miss = 88/36.483 (boot smp1), 762/35.815 (smp2), 798/40.341 (workload) — a rajada de ~37 k páginas do boot não cabe em nenhum pool razoável; zeroing sob workload = 26 ms/29 s | Nenhuma |
+| G23.3 | Frequência/custo do refill no idle | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): 152–826 refills em 43 s (um por página zerada no idle) — custo desprezível | Nenhuma |
 
 ### G24 — Stacks de thread
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G24.1 | `KSTACK_SIZE=32768` | TODO | `[CÓDIGO]`; `thread.cst:64-74`, `sched.cst:183-185` | Watermark antes de reduzir |
+| G24.1 | `KSTACK_SIZE=32768` | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): pico de pilha viva **20.104 B** de 32.768 (61%); 16 KiB transbordaria; 24 KiB deixaria 18% de margem (< 25% exigidos pelo plano) para ganhar 8 KiB/thread | Manter 32 KiB |
 | G24.2 | Threads de renderização transitórias | TODO | `[HIPÓTESE]`; não achadas no repo | Instrumentar `create_thread`; provável N/A |
 | G24.3 | `kvmap`/guarda por spawn | TODO | `[CÓDIGO]`; `sched.cst:183-185`, `vmm.cst:755-832` | Cache de stack; medir spawn |
 
@@ -259,8 +259,8 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G26.1 | `serial.print` byte a byte/lock por byte | TODO | `[CÓDIGO]`; `serial.cst:257-330`; 1704 B/38 linhas medidos | Medir tempo de boot; um lock/linha |
-| G26.2 | Metodologia para decidir gargalo | TODO | `[MEDIDO]` volume; `[HIPÓTESE]` tempo | A/B 3 boots com/sem log |
+| G26.1 | `serial.print` byte a byte/lock por byte | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): serial = 23,5 ms em 43 s de boot (0,05%); 202 ms em 29 s sob carga do host (0,7%) | Nenhuma |
+| G26.2 | Metodologia para decidir gargalo | VERIFIED_DONE | Metodologia executada: contadores de bytes/ciclos no `flush_locked`, TSC calibrado; conclusão em G26.1 | Nenhuma |
 | G26.3 | Buffer/parking/flush de panic | VERIFIED_DONE | Pré-existente; `serial.cst:64-240`, `:330-345` | Nenhuma |
 
 ## Itens que precisam de decisão do usuário antes de codar
@@ -484,3 +484,72 @@ MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
   prazo no baseline sem nenhuma mudança deste backlog. Conclusão: não é regressão;
   é o tempo de abertura do launcher (>5 s com 1 CPU) — anotado como achado de
   performance novo (G27 no relatório final), fora dos 26 grupos originais.
+
+## Rodada de medição do kernel (2026-11-22 21:25–22:00)
+
+Build temporário com contadores (`MEAS-TEMP`, módulo `kernel/lib/meas.cst`;
+patch guardado em `build/night-logs/meas-instrumentation.patch`; removido —
+`grep -r MEAS-TEMP kernel` vazio, `git diff` limpo). TSC calibrado contra o
+HPET: 3,693 GHz (5 pares de relatórios, ±0,001). Contadores não atômicos:
+em smp2 podem subcontar um pouco.
+
+| Medida | ocioso smp1 (43 s) | ocioso smp2 | workload wterm em AHCI (29 s) |
+|---|---|---|---|
+| pool pré-zerado hit/miss | 88/36.483 | 762/35.815 | 798/40.341 |
+| zeroing inline | 37,7 k pág, 455 ms | 37,0 k pág, 885 ms | 41,6 k pág, 26 ms |
+| heap_lock ocupado/aquisições | 0/27.194 | 64/25.697 | 0/246.434 |
+| fs_lock ops, posse total, posse máx | 1613, 137 ms, 31 ms | 1613, 154 ms, 103 ms | 3038, **12,3 s, 2,25 s** |
+| IRQ handlers/dispatch | 1,29 | 2,0 | 2,56 |
+| poll park chave/cap/deadline | 4679/2555/605 | 4691/2557/668 | 4261/1453/284 |
+| serial bytes, tempo | 14,7 KB, 23,5 ms | 15,4 KB, 37 ms | 11,5 KB, 202 ms |
+| pilha: pico morto/vivo | 3080/17.576 B | — | 6264/20.104 B |
+| spawn n, total, máx | 5, 140 ms, 74 ms | 5, 109 ms, 56 ms | 9, **3,9 s, 2,37 s** |
+| create_user_thread_ex | — | — | 11, 0,36 ms |
+
+O workload em disco AHCI apontou o gargalo real: cada cluster de 512 B era um
+comando AHCI. Isso virou o G5.1 (abaixo) e reclassificou G2.1, G21.2, G22.1.
+
+## Rodada G5.1 — rajadas de clusters contíguos (2026-11-22 21:40–22:30)
+
+- `b550fdd`: cada volume ganha um buffer DMA de 64 KiB (ordem 4, abaixo de
+  4 GiB, contíguo — um PRDT do AHCI), alocado no primeiro uso e contado em
+  `dma_cache_bytes`. `vfs_read` percorre a cadeia como antes mas junta clusters
+  com `fat_read(c) == c+1` (e dentro do volume) até 64 KiB e lê a rajada com um
+  `read_lba`; sem buffer ou com cluster > 64 KiB cai no caminho antigo.
+- A/B no workload `test-wterm-output` (root AHCI, clusters de 512 B), 2 amostras
+  cada, mesmo build de medição:
+
+  | | baseline | G5.1 |
+  |---|---|---|
+  | posse total `fs_lock` | 12,3 s / 11,5 s | **1,26 s / 2,2 s** |
+  | leitura mais longa | 2,25 s / 1,25 s | **77 ms / 32 ms** |
+  | spawn total | 3,9 s / 2,95 s | **0,10 s / 0,26 s** |
+  | spawn máx | 2,37 s / 1,37 s | **30 ms / 128 ms** |
+  | janelas mortas (HELLO 5 s) | 1 / 1 | **0 / 0** |
+
+- Correção:
+  - `scripts/test-fs-read.sh` (novo): 13 arquivos de 1 B a 1 MiB+7 nas bordas de
+    cluster e de rajada, 2 arquivos fragmentados (3 fragmentos cada, conferido
+    na imagem), leitura de offset não alinhado (`tail -c +1001`); md5 no guest
+    × host. PASS em 10 de 11 execuções; a falha não foi leitura (o md5 do guest
+    era o do disco) — ver G28.
+  - self-test FAT32 (`--profile verify --cmdline 'smoke selftest'`):
+    `fat32.test: ALL PHASE-6 TESTS PASS`;
+  - `test-httpd`, `test-shell-net`, `test-fat-two`, `test-ahci-two` PASS;
+  - `verify.sh --live-only --smp 1` 2/2;
+  - `test-power-button` **PASS** (falhava 3/3), `test-clip-focus` PASS,
+    `test-tty-hold` PASS — com 0 janelas mortas, carga do host 6–8.
+
+## Achados novos fora dos 26 grupos
+
+- **G27 — launcher perdia o prazo de HELLO (5 s).** Causa medida: o spawn
+  bloqueava no `fs_lock` atrás de leituras de segundos em disco AHCI. Resolvido
+  por G5.1 (0 janelas mortas em todas as execuções seguintes). VERIFIED_DONE
+  via `b550fdd`.
+- **G28 — linha digitada perdida durante troca rápida de jobs.** Em 1 de 9
+  execuções do `test-fs-read` original (comandos digitados via QMP enquanto o
+  job anterior começava/terminava), um comando nunca virou processo (11 em vez
+  de 12) e outro não chegou ao arquivo. Não é FS (leitura e disco coerentes).
+  Suspeita: type-ahead do shell ou fila PS/2. Não reproduziu em 8 execuções
+  seguintes. TODO de correção (fora do escopo de performance): reproduzir com
+  digitação sobreposta deliberada e capturar a tela.
