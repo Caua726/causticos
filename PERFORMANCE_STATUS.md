@@ -25,9 +25,9 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 33 |
+| TODO | 32 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 27 |
+| VERIFIED_DONE | 28 |
 | BLOCKED | 4 |
 | NOT_APPLICABLE | 17 |
 | **Total** | **81** |
@@ -90,7 +90,7 @@ cinco de código e três de docs.
 | G5.1 | Um cluster por I/O + cópia byte a byte | VERIFIED_DONE | `b550fdd`: rajadas de clusters contíguos num `read_lba` (buffer DMA 64 KiB). A/B AHCI: posse `fs_lock` 12,3/11,5 s → 1,26/2,2 s; leitura máx 2,25/1,25 s → 77/32 ms; spawn total 3,9/2,95 s → 0,10/0,26 s. `test-fs-read` (novo) PASS 11/11 leitura, `verify.sh` 2/2, `power-button`/`clip-focus`/`tty-hold` PASS (0 janelas mortas; antes 3/3 FAIL) | Nenhuma |
 | G5.2 | Cache FAT/hint/batch | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:106-118`, `:459-527` | Nenhuma |
 | G5.3 | `count_free` em páginas | VERIFIED_DONE | Pré-existente; `fat32_vol.cst:700-735` | Nenhuma |
-| G5.4 | Escrita read-modify-write por cluster | TODO | `[HIPÓTESE]`; `fat32_file.cst:81-280` | Medir R/W por byte; só depois mexer |
+| G5.4 | Escrita read-modify-write por cluster | VERIFIED_DONE | `3e236c3`: clusters inteiros contíguos num `write_lba` (buffer de rajada; respeita o gancho `fail_write_in`); `cp` 1 MiB no guest 2,13/2,42 s → 1,44/1,35 s; cópias idênticas byte a byte (contígua e de origem fragmentada); gauntlet FAT32 + `vfs.test` ALL PASS; `shell-net`, `fat-two`, `verify` PASS | Custo restante: writeback do setor FAT por syscall |
 
 ### G6 — Operações de memória do kernel
 
@@ -553,3 +553,20 @@ comando AHCI. Isso virou o G5.1 (abaixo) e reclassificou G2.1, G21.2, G22.1.
   Suspeita: type-ahead do shell ou fila PS/2. Não reproduziu em 8 execuções
   seguintes. TODO de correção (fora do escopo de performance): reproduzir com
   digitação sobreposta deliberada e capturar a tela.
+
+## Rodada G5.4 — escrita em rajada (2026-11-22 22:30–22:55)
+
+- `fatvol.run_write` + laço de `file_write_chain`: clusters inteiros que já são,
+  ou ao serem ligados ficam, consecutivos no disco vão num `write_lba` a partir
+  do buffer de rajada. Liga o próximo cluster só enquanto ainda há cluster
+  inteiro a escrever (todo cluster ligado é escrito); fragmentos parciais seguem
+  no read-modify-write antigo; os loops de byte do staging viraram `_bcopy`.
+  Com o gancho de teste `fail_write_in` armado, `run_write` escreve cluster a
+  cluster pelo `cluster_write`, mantendo a semântica da injeção de falha.
+- A/B (`test-fs-read`, `cp` de 1 MiB no guest, do Enter ao marcador no disco,
+  inclui ~0,5 s de digitação via QMP): HEAD 2,13 / 2,42 s → G5.4 **1,44 / 1,35 s**.
+- Correção: `/c12.bin` (1 MiB) e `/ca.txt` (origem com 3 fragmentos) idênticos
+  byte a byte; self-test `--profile verify --cmdline 'smoke selftest'`:
+  `fat32.test: ALL PHASE-6 TESTS PASS` e `vfs.test: ALL PASS`;
+  `test-shell-net` (64 KiB HTTP/HTTPS gravados no FAT) PASS; `test-fat-two` PASS;
+  `verify.sh --live-only --smp 1` 2/2.
