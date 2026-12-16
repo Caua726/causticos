@@ -126,6 +126,19 @@ type_line "tail -c +1001 /f12.bin | md5sum > /tail.txt && touch /tailed"
 wait_for_file tailed || { echo "FAIL: tail | md5sum never finished"; exit 1; }
 "$PY" scripts/fat32.py "$DISK" get tail.txt "$WORK/tail.txt" >/dev/null
 
+# The write side: copies made by the guest, lifted off the image and compared
+# byte for byte — a contiguous 1 MiB file and a fragmented one. The copy of the
+# big file is timed (from Enter to its marker on the disk, 0.2 s polling).
+T0=$(date +%s.%N)
+type_line "cp /f12.bin /c12.bin && touch /copied"
+wait_for_file copied || { echo "FAIL: cp of the 1 MiB file never finished"; exit 1; }
+T1=$(date +%s.%N)
+echo "FS_COPY_1MIB_S=$(echo "$T1 - $T0" | bc -l | cut -c1-5)"
+type_line "cp /fa.txt /ca.txt && touch /copied2"
+wait_for_file copied2 || { echo "FAIL: cp of the fragmented file never finished"; exit 1; }
+"$PY" scripts/fat32.py "$DISK" get c12.bin "$WORK/c12.bin" >/dev/null
+"$PY" scripts/fat32.py "$DISK" get ca.txt "$WORK/ca.txt" >/dev/null
+
 "$PY" - "$WORK" $SIZES <<'PY'
 import hashlib, sys
 work = sys.argv[1]
@@ -152,6 +165,15 @@ if t != tail:
     print(f'FAIL: tail -c +1001 /f12.bin: guest md5 {t} != host {tail}'); bad = 1
 else:
     print('  ok   tail -c +1001 /f12.bin (read from a non-cluster offset)')
+if open(f'{work}/c12.bin', 'rb').read() != open(f'{work}/f12.bin', 'rb').read():
+    print('FAIL: /c12.bin (guest cp of the 1 MiB file) differs from the original'); bad = 1
+else:
+    print('  ok   /c12.bin written by the guest, byte for byte')
+seq = lambda a, b: ''.join(f'{i}\n' for i in range(a, b + 1)).encode()
+if open(f'{work}/ca.txt', 'rb').read() != seq(1, 3000) * 3:
+    print('FAIL: /ca.txt (guest cp of the fragmented file) differs'); bad = 1
+else:
+    print('  ok   /ca.txt written by the guest from a fragmented source, byte for byte')
 sys.exit(bad)
 PY
 echo "=== fs-read: PASS (every byte read back is the byte written) ==="
