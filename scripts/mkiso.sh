@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
         --no-live) LIVE=0; shift ;;
         --out) OUT="$2"; shift 2 ;;
         --cmdline) CMDLINE="$2"; shift 2 ;;
+        --resolution) RESOLUTION="$2"; shift 2 ;;
         # Passed straight to mkroot: "this profile, but /init is that, and these
         # files are on it". A test harness wants a whole system with itself as
         # init, which is one ISO rather than a disk to attach — and since the
@@ -117,7 +118,7 @@ fi
     fi
     # The resolution is a preference — fb.cst reads width/height/pitch/bpp back
     # from whatever Limine actually got.
-    echo "    resolution: 1280x720x32"
+    echo "    resolution: ${RESOLUTION:-1280x720x32}"
 } > "$STAGE/boot/limine/limine.conf"
 
 # Both tools talk on stderr on every run, so it is kept aside and shown only
