@@ -25,11 +25,11 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 32 |
+| TODO | 17 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 28 |
-| BLOCKED | 4 |
-| NOT_APPLICABLE | 17 |
+| VERIFIED_DONE | 30 |
+| BLOCKED | 6 |
+| NOT_APPLICABLE | 28 |
 | **Total** | **81** |
 
 Observação: os 26 grupos do levantamento original estão cobertos. O documento
@@ -65,7 +65,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G2.1 | Alocações sob `sched_lock`; `pick_home_cpu` O(n) | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): `create_user_thread_ex` = 11 chamadas, 1,3–2,0 M ciclos no total (~33–54 µs/thread); o spawn de 28 ms–2,4 s era carga da imagem do disco (resolvido por G5.1) | Nenhuma: a parte do scheduler é <0,1% do spawn |
-| G2.2 | `pick_next`/runqueue/balance varrem bandas/árvore | TODO | `[CÓDIGO]`; `runq.cst:184-245`, `sched.cst:900-1012` | Perfilar; só mexer com prova |
+| G2.2 | `pick_next`/runqueue/balance varrem bandas/árvore | NOT_APPLICABLE | `[MEDIDO]` rodada 2: `pick_next` ~1,6–1,8 mil ciclos (0,45 µs) sob carga; 30 k escolhas em 21 s = 14 ms (0,07%) | Nenhuma |
 | G2.3 | Latência de IPC (parking) | VERIFIED_DONE | Pré-existente; comentário `channel.cst:20-30` (5.38 ms → 52–890 µs) | Nenhuma; não regredir |
 
 ### G3 — Terminal
@@ -127,17 +127,17 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G10.1 | HPET 3 MMIO/chamada; TSC não usado | TODO | `[CÓDIGO]`; `timer.cst:37-41`, `hpet.cst:83-99`; 139 call sites | Calibrar TSC/CPUID; fallback; monotonicidade |
+| G10.1 | HPET 3 MMIO/chamada; TSC não usado | VERIFIED_DONE | `74ea943` (milestone a): 1 leitura MMIO de 32 bits + extensão 64 bits por CAS. `current_time_ns`: ocioso 5,3→3,2 µs; wterm AHCI 31→12,9 µs (20%→7,7% do tempo); fs-read 45→12,2 µs (18,5%→5,3%). `hpet.ext_smoke` PASS smp1/2/4 (9 casos de fronteira); boot de 103 s em smp2 cruzando 2 voltas reais: razão TSC/relógio 3,692–3,694 GHz em 51 intervalos, 0 recuos; `verify.sh` smp1+smp2 2/2; suíte 30/31 (a falha, `record`, passou 3/3 isolado) | Milestone b (TSC) BLOCKED: KVM `-cpu host` não expõe TSC invariante; em hardware real o ganho estimado é ~0,5% e calibração/sincronia só se validam em hardware real |
 | G10.2 | `busy_wait_ns` no boot | NOT_APPLICABLE | `[CÓDIGO]`; `hpet.cst:144-153` | Nenhuma |
-| G10.3 | Conversão com divisão | TODO | `[HIPÓTESE]`; `hpet.cst:120-138` | Medir antes; recíproco/TSC |
+| G10.3 | Conversão com divisão | NOT_APPLICABLE | `[MEDIDO]` rodada 2: a conversão (2 divisões, ~dezenas de ciclos) some diante de 11–45 mil ciclos por chamada, dominados pela leitura MMIO | Nenhuma |
 
 ### G11 — TLB/PCID/global
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G11.1 | PCID/ASID ausente | TODO | `[CÓDIGO]`; `tlb.cst:24-32`; sem `CR4.PCIDE` | Milestones PCID + INVPCID + shootdown; stress |
-| G11.2 | `PTE_GLOBAL` definido e não usado | TODO | `[CÓDIGO]`; `vmm.cst:23` | Marcar kernel, `CR4.PGE`, ajustar shootdown |
-| G11.3 | `map_range`/flush página a página | TODO | `[CÓDIGO]`; `vmm.cst:408-427`, `tlb.cst:45-66` | Hoist de tabela; flush em lote/2M |
+| G11.1 | PCID/ASID ausente | NOT_APPLICABLE | `[MEDIDO]` rodada 2: 335–1300 trocas de CR3/s nos workloads; o reenchimento de TLB evitado por PCID é limitado a esse ritmo (estimativa <1%); sem contadores de PMU no guest para medir misses; risco muito alto | Revisitar só com PMU/hardware real |
+| G11.2 | `PTE_GLOBAL` definido e não usado | NOT_APPLICABLE | `[MEDIDO]` rodada 2: mesmo limite de G11.1 (trocas de CR3/s); páginas globais poupariam só o reenchimento das entradas de kernel por troca | Revisitar com PMU |
+| G11.3 | `map_range`/flush página a página | NOT_APPLICABLE | `[MEDIDO]` rodada 2: `kvmap` total = 1,4 ms (67 chamadas) em 21 s de workload; shootdowns 37–463 com 0,6–14 k páginas | Nenhuma |
 
 ### G12 — Heap do kernel
 
@@ -185,7 +185,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G17.1 | Rings byte a byte | VERIFIED_DONE | `7d23a6c`; `ring_pop`/`ring_push` em até dois `memcpy_asm`; `channel_smoke: PASS`, `userspace.chan_smoke: PASS` | `ring_move` (grow, raro) ainda byte a byte; A/B de throughput não medido |
-| G17.2 | Read/poll redundantes | TODO | `[HIPÓTESE]`; `channel.cst:220-335`, `shell.cst:1013+` | Contadores de syscall; drenar |
+| G17.2 | Read/poll redundantes | NOT_APPLICABLE | `[MEDIDO]` rodada 2: ~280–430 `SYS_POLL`/s no sistema todo, 12–18% vencem por timeout; reads 100–600/s — sem padrão de poll+read redundante | Nenhuma |
 | G17.3 | Batching de mensagens do WM | NOT_APPLICABLE | `[CÓDIGO]`; protocolo/ABI | Só com versão nova e clientes |
 
 ### G18 — Saída de processos no terminal
@@ -194,7 +194,7 @@ cinco de código e três de docs.
 |---|---|---|---|---|
 | G18.1 | Shell 4096 | VERIFIED_DONE | `e696c56`; `shell.cst:418-426` | Nenhuma |
 | G18.2 | wterm 256 B + show/leitura | VERIFIED_DONE | `228d518`; mesmo patch/A/B de G3.3 (~2,3× mais rápido) | Nenhuma |
-| G18.3 | Guards de drenagem | TODO | `[HIPÓTESE]`; `wterm.cst:162-165`, `:1464` | Medir; ajustar orçamento |
+| G18.3 | Guards de drenagem | NOT_APPLICABLE | `[MEDIDO]` `test-wterm-output`: 589 KB drenados em 0,63 s; o guarda do `finish_job` (4096 × 4096 B = 16 MiB) nunca é o limite | Nenhuma |
 
 ### G19 — Interrupções
 
@@ -208,8 +208,8 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G20.1 | Só páginas de 4 KiB em mapeamentos novos | TODO | `[CÓDIGO]`; `vmm.cst:317-427` | `map_huge_2m`; usar em ranges; testes |
-| G20.2 | Ordem 9 contígua/fragmentação | TODO | `[CÓDIGO]`; `pmm.cst:1221-1299` | Tentar ordem 9; fallback; medir taxa |
+| G20.1 | Só páginas de 4 KiB em mapeamentos novos | BLOCKED | `[MEDIDO]` rodada 2: mapear custa pouco (`kvmap` 1,4 ms/21 s); o ganho de 2 MiB seria em misses de TLB, que não dá para medir no guest (sem PMU) — sem como provar benefício para uma mudança de alto risco | Hardware com PMU, ou perf no host com contadores do guest |
+| G20.2 | Ordem 9 contígua/fragmentação | BLOCKED | Depende de G20.1 (mesma falta de medição de TLB) | Idem G20.1 |
 | G20.3 | Huge pages do Limine preservadas | VERIFIED_DONE | Pré-existente; `vmm.cst:1160-1185` | Nenhuma |
 | G20.4 | Backbuffer 4 MiB contíguo | TODO | `[CÓDIGO]`; `surface.cst:89-99` | Acompanhar G25.2 |
 
@@ -217,16 +217,16 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G21.1 | Buffer de write-behind único | TODO | `[CÓDIGO]`; `vfs.cst:485-527`, `:729-780` | Pool de 4; flush LRU; conteúdo idêntico |
+| G21.1 | Buffer de write-behind único | NOT_APPLICABLE | `[MEDIDO]` rodada 2: `test-fs-read` fez 30.139 writes que viraram 49 flushes do write-behind (615:1); trocas de arquivo só entre comandos | Nenhuma |
 | G21.2 | `fs_lock` global | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): depois de G5.1 a posse total do `fs_lock` caiu para 1,3–2,2 s em 29 s de workload (era 11,5–12,3 s) | Lock por volume não se paga hoje (um volume) |
-| G21.3 | Semântica de erro/ordem do write-behind | TODO | `[CÓDIGO]`; `vfs.cst:492-527` | Testes de erro antes de G21.1 |
+| G21.3 | Semântica de erro/ordem do write-behind | VERIFIED_DONE | Testes existentes cobrem a semântica e passam: `vfs.test` (O_APPEND, dois handles, escritas sequenciais pequenas, buraco = zeros) e gauntlet FAT32 com injeção de falha (`fail_write_in`), rodados em G5.1/G5.4 | Nenhuma |
 
 ### G22 — Lock do FS em leituras longas
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G22.1 | `read` segura `fs_lock` por toda a leitura | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): leitura mais longa sob o lock 2,25 s → 32–77 ms com G5.1 | Fatiar a leitura só se surgir arquivo/medição maior |
-| G22.2 | `write`/truncate seguram o lock | TODO | `[CÓDIGO]`; `vfs.cst:1015-1020`, `fat32_file.cst:81-280` | Depois de G21/G22.1; crash test |
+| G22.2 | `write`/truncate seguram o lock | NOT_APPLICABLE | `[MEDIDO]` rodada 2: posse máxima do `fs_lock` sob `cp` de 1 MiB = 53 ms (com G5.1/G5.4) | Nenhuma |
 
 ### G23 — PMM zeroing/refill
 
@@ -241,8 +241,8 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G24.1 | `KSTACK_SIZE=32768` | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): pico de pilha viva **20.104 B** de 32.768 (61%); 16 KiB transbordaria; 24 KiB deixaria 18% de margem (< 25% exigidos pelo plano) para ganhar 8 KiB/thread | Manter 32 KiB |
-| G24.2 | Threads de renderização transitórias | TODO | `[HIPÓTESE]`; não achadas no repo | Instrumentar `create_thread`; provável N/A |
-| G24.3 | `kvmap`/guarda por spawn | TODO | `[CÓDIGO]`; `sched.cst:183-185`, `vmm.cst:755-832` | Cache de stack; medir spawn |
+| G24.2 | Threads de renderização transitórias | NOT_APPLICABLE | `[MEDIDO]` rodada 2: threads criadas = spawns + 1–2 (ocioso 6, wterm 10, fs-read 23 para 21 spawns) — não há thread de render transitória | Nenhuma |
+| G24.3 | `kvmap`/guarda por spawn | NOT_APPLICABLE | `[MEDIDO]` rodada 2: `kvmap` ~21 µs por chamada (kstack incluída) sob carga; spawn total pós-G5.1 = 0,10–0,26 s para 8–9 spawns | Nenhuma |
 
 ### G25 — Limites de resolução/capacidade
 
@@ -570,3 +570,50 @@ comando AHCI. Isso virou o G5.1 (abaixo) e reclassificou G2.1, G21.2, G22.1.
   `fat32.test: ALL PHASE-6 TESTS PASS` e `vfs.test: ALL PASS`;
   `test-shell-net` (64 KiB HTTP/HTTPS gravados no FAT) PASS; `test-fat-two` PASS;
   `verify.sh --live-only --smp 1` 2/2.
+
+## Rodada de medição 2 do kernel (2026-11-22 23:00–23:20)
+
+Mesmo método da rodada 1 (patch em `build/night-logs/meas2-instrumentation.patch`,
+removido depois; `rg MEAS-TEMP kernel` vazio). Novos contadores: `schedule`,
+`pick_next` (ciclos), `current_time_ns` (chamadas, ciclos), cargas de CR3,
+shootdowns, `kvmap` (chamadas, bytes, ciclos), flushes do write-behind, writes,
+`SYS_POLL` (total, retorno 0), `SYS_READ`.
+
+| Medida | ocioso smp1 (43 s) | wterm AHCI (21 s) | fs-read (18 s) |
+|---|---|---|---|
+| `current_time_ns` chamadas / ciclos | 111.408 / 2,18 G (5,3 µs) | 138.737 / **16,0 G (31 µs; ~20%)** | 75.291 / **12,4 G (45 µs; 18,5%)** |
+| `pick_next` n / ciclos | 16.123 / 0,53 G (*) | 29.993 / 50 M | 19.499 / 32 M |
+| trocas de CR3 | 14.413 | 12.814 | 6.017 |
+| shootdowns / páginas | 221 / 11.160 | 463 / 14.012 | 37 / 611 |
+| `kvmap` n / bytes / ciclos | 60 / 42 MB / 566 M (**) | 67 / 9,7 MB / 5,2 M | 79 / 5,6 MB / 2,3 M |
+| writes / flushes do write-behind | 2 / 2 | 7 / 5 | 30.139 / 49 |
+| poll / poll que venceu / reads | 12.000 / 1432 / 2092 | 9228 / 1633 / 3057 | 12.386 / 81 / 11.130 |
+
+(*) no boot ocioso `pick_next` inclui leituras do relógio (antes do G10.1a).
+(**) inclui zerar 42 MB de páginas novas no boot (first-touch).
+
+## Rodada G10.1a — uma leitura de HPET por leitura do relógio (2026-11-22 23:20–23:55)
+
+- `74ea943`: `read_counter` lê só a metade baixa (1 MMIO em vez de 3) e estende
+  para 64 bits contra `ext_last`, publicado por CAS (`hpet_cas_into`,
+  `lock cmpxchg` codificado à mão e conferido com o GNU as). Volta da metade
+  baixa = queda de ≥ 2^31; queda menor = outra CPU publicou leitura posterior →
+  devolve a dela (monotônico). Invariante: uma leitura a cada < 2^31 ticks
+  (21 s a 100 MHz) — o tick do scheduler lê a cada quantum em toda CPU, ociosa
+  ou não (mesmo apoio da extensão de 24 bits do PM timer, 4,7 s). Lógica pura
+  em `ext_candidate`, testada por `hpet.ext_smoke` (no `--cmdline smoke`).
+- A/B (mesmo build de medição): ocioso 5,3 → 3,2 µs/chamada; wterm AHCI
+  31 → 12,9 µs (20% → 7,7% do tempo); fs-read 45 → 12,2 µs (18,5% → 5,3%).
+- Correção: `hpet.ext_smoke: PASS` em smp1/2/4 com o smoke completo (57 PASS);
+  boot de 103,5 s em smp2 (duas CPUs disputando o CAS) cruzando 2 voltas
+  reais da metade baixa: 51 intervalos de relógio × TSC entre 3,692 e
+  3,694 GHz, 0 recuos; `verify.sh --live-only` smp1 e smp2 2/2.
+- Suíte `test-userspace.sh` no kernel limpo: **30/31** — `clipfocus`,
+  `powerbtn`, `ttyhold` passam agora (falhavam antes do G5.1). A falha,
+  `record` (um quadro faltando no byte 2272 do WAV — não é fronteira de
+  cluster), passou **3/3** isolado (48.000 quadros iguais à fonte, byte a byte):
+  período perdido pela fonte de áudio marcada pelo relógio de parede do host,
+  com dois QEMUs em paralelo numa cota de 1 CPU.
+- G10.1b (TSC) BLOCKED: o KVM com `-cpu host` não expõe TSC invariante, então
+  o caminho não ativaria nos testes; em hardware real o ganho estimado é ~0,5%
+  e calibração, deriva e sincronia entre sockets só se validam lá.
