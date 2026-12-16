@@ -25,11 +25,11 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 17 |
+| TODO | 8 |
 | IN_PROGRESS | 0 |
 | VERIFIED_DONE | 30 |
-| BLOCKED | 6 |
-| NOT_APPLICABLE | 28 |
+| BLOCKED | 7 |
+| NOT_APPLICABLE | 36 |
 | **Total** | **81** |
 
 Observação: os 26 grupos do levantamento original estão cobertos. O documento
@@ -56,9 +56,9 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G1.1 | Re-bake do wallpaper + `damage_all` 1×/s | TODO | `[CÓDIGO]`; comentário de 12.4 ms não reproduzido | Medir pixels/s e testar dano por coluna/faixa |
-| G1.2 | Backdrop desenha coberto; `_covered` só maximizada | TODO | `[CÓDIGO]`; `desk.cst:113-122`, `backdrop.cst:197` | Medir custo coberto; propor clip/limiar |
-| G1.3 | Parallax full-damage + fundo por retângulo | TODO | `[CÓDIGO]`; `comp_fx.cst:108`, `comp_wallpaper.cst:199-209` | Medir travessias/s; danificar faixas |
+| G1.1 | Re-bake do wallpaper + `damage_all` 1×/s | NOT_APPLICABLE | Só existe com `wallpaper image` sem imagem no disco (gradiente gerado): `wp_anim_tick` retorna 0 com o fundo vivo (`desk_on=1`, padrão `wallpaper horizon`). Estimativa: 1 repaint de 922 kpx/s × 9,7 µs/kpx ≈ 9 ms/s (~0,9%) | Nenhuma |
+| G1.2 | Backdrop desenha coberto; `_covered` só maximizada | BLOCKED | `[MEDIDO]` `scripts/bench-desktop.sh` (PROF=1): o backdrop custa ~26 ms por quadro (passe da imagem/chão 13,3 ms, luz 11,7 ms, estrelas 0,6 ms) a ~13 quadros/s ≈ 35% de CPU, coberto ou não (exceto maximizado). Cópia de linhas por palavra: idêntica byte a byte (golden 12 casos) mas −5%, dentro do ruído — não commitada | Decisão de produto: (a) desenhar só retângulos visíveis (protocolo WM→backdrop + clip; faixa revelada fica 1 quadro atrasada ao mover janela), (b) luz em meia resolução (perda visual), (c) fps menor quando quase coberto |
+| G1.3 | Parallax full-damage + fundo por retângulo | NOT_APPLICABLE | Idem G1.1: `wp_parallax` retorna 0 com `desk_on=1`; o fundo vivo segue o ponteiro dentro do backdrop | Nenhuma |
 
 ### G2 — Scheduler/context switch
 
@@ -104,12 +104,12 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G7.1 | Fundo sob janelas opacas em dano normal | TODO | `[CÓDIGO]`; `comp_scene.cst:190-206` | Recorte por união opaca; oráculo de frame |
-| G7.2 | Janelas inferiores cobertas ainda pintadas | TODO | `[CÓDIGO]`; `comp_scene.cst:196-280` | Cobertura opaca; pular totalmente cobertas |
-| G7.3 | >8 danos → full-screen | TODO | `[CÓDIGO]`; `comp_damage.cst:42`; `dmg[32]` | Medir distribuição; elevar/fundir |
-| G7.4 | Sombras/chamfrado/texto por célula | TODO | `[HIPÓTESE]`; `comp_scene.cst:16-71`, `comp_render.cst:36-180` | `PROF=1` por primitiva; runs de bg |
-| G7.5 | `desk_blit` palavra a palavra 1:1 sem gamma | VERIFIED_DONE | `3abd71f`; fast path u32 `& 0x00FFFFFF`; compositor build rc=0; boot 1280×720 sem faults | A/B de blit; exercitar com `gam_on=0` (à noite o night light está ligado) |
-| G7.6 | `_vis_cut` para em 64 peças | TODO | `[CÓDIGO]`; `comp_scene.cst:371`; `vis[256]` | Aumentar/medir; sem overflow |
+| G7.1 | Fundo sob janelas opacas em dano normal | NOT_APPLICABLE | `[MEDIDO]` `scripts/bench-desktop.sh` (PROF=1): fundo pintado sob janelas opacas = 47–650 kpx/s (cota superior) × 9,7 µs/kpx ≤ 6,3 ms/s (≤0,6% de CPU) | Nenhuma |
+| G7.2 | Janelas inferiores cobertas ainda pintadas | NOT_APPLICABLE | `[MEDIDO]` `scripts/bench-desktop.sh` (PROF=1): com terminal maximizado / saída de texto o compose inteiro custa 2,5–4,5 ms/s | Revisitar só com muitas janelas sobrepostas medidas |
+| G7.3 | >8 danos → full-screen | NOT_APPLICABLE | `[MEDIDO]` `scripts/bench-desktop.sh` (PROF=1): `full=0` (nenhuma recomposição de tela inteira por estouro dos 8 retângulos) em todas as fases de 6 execuções | Nenhuma |
+| G7.4 | Sombras/chamfrado/texto por célula | NOT_APPLICABLE | `[MEDIDO]` `scripts/bench-desktop.sh` (PROF=1): fase "output" (seq no terminal maximizado) = 3,1–4,5 ms/s de compose para 146–217 kpx/s | Nenhuma |
+| G7.5 | `desk_blit` palavra a palavra 1:1 sem gamma | VERIFIED_DONE | `4d07e2a` corrige e substitui `9e24797`: o fast path de `9e24797` TROCAVA vermelho e azul (a fonte é R,G,B,A na memória; ler como u32 dá B<<16) — a "equivalência estática" registrada antes estava errada; quase não rodava porque o night light liga a gama em toda hora. Agora: 1 load de 32 bits por pixel com canais na ordem certa e a LUT por ponteiro local. Oráculo novo `userspace/tests/blitt.cst` (16 casos, pixel a pixel): código antigo FAIL nos 4 casos 1:1 sem gama (407/407 pixels errados), novo ALL PASS. Compose: 10,9–12,9 → 9,7–9,8 µs/kpx (−15 a −25%) | Nenhuma |
+| G7.6 | `_vis_cut` para em 64 peças | NOT_APPLICABLE | Com ≤2 janelas o recorte gera ≤9 peças; o limite de 64 exige ~15 janelas opacas sobre o fundo e, quando ocorre, só compõe um retângulo a mais (correto) | Nenhuma |
 
 ### G8 — RTC
 
@@ -250,7 +250,7 @@ cinco de código e três de docs.
 |---|---|---|---|---|
 | G25.1 | `wp_row[2048]` OOB >2048 px | VERIFIED_DONE | `fe43152`; `wp_row[8192]` + `wp_row_get` (mmap >8192, fallback direto); compositor build rc=0; boot 1280×720 sem faults | Testar 2560/4K quando houver ISO com essa resolução |
 | G25.2 | Backbuffer 4 MiB/altura truncada | TODO | `[CÓDIGO]`; `surface.cst:15-18`, `:89-99` | Backbuffer não contíguo; 1080p/1440p |
-| G25.3 | Danos fixos 8/16/32 | TODO | `[CÓDIGO]`; ver G7.3/G15.1 | Consolidar com G7.3/G15.1 |
+| G25.3 | Danos fixos 8/16/32 | NOT_APPLICABLE | Idem G7.3 (`full=0`); o toolkit (16) é G15.1, externo | Nenhuma |
 | G25.4 | `IMG_CAP=4 MiB` | TODO | `[CÓDIGO]`; `comp_state.cst:55` | Documentar/tratar erro; testar 4 MiB+ |
 | G25.5 | `MAX_WIN=64`, `Ptr[4]`, `vis`, `dmg` | TODO | `[CÓDIGO]`; `comp_state.cst:57,115,160,273` | Tratar estouro sem corrupção |
 | G25.6 | `Pbuf` 2048/jumbo | NOT_APPLICABLE | `[CÓDIGO]`; `netbuf.cst:133-170` | Nenhuma na MTU 1500 |
@@ -617,3 +617,58 @@ shootdowns, `kvmap` (chamadas, bytes, ciclos), flushes do write-behind, writes,
 - G10.1b (TSC) BLOCKED: o KVM com `-cpu host` não expõe TSC invariante, então
   o caminho não ativaria nos testes; em hardware real o ganho estimado é ~0,5%
   e calibração, deriva e sincronia entre sockets só se validam lá.
+
+## Rodada do desktop/compositor (2026-11-23 00:00–01:10)
+
+Ferramenta: `scripts/bench-desktop.sh` (`492db0b`) — disco AHCI, `smp 1`, fases
+de 12 s pelo teclado via QMP: launcher de boot aberto, desktop vazio, terminal
+no tamanho padrão (80%×85%), terminal maximizado, `seq` no terminal. Lê o
+perfil do compositor (`PROF=1`, build temporário) e um relatório temporário do
+backdrop (`bd:`). Instrumentação removida (`rg MEAS-TEMP` vazio).
+
+Baseline (médias por segundo):
+
+| fase | kpx | compose | present | backdrop |
+|---|---|---|---|---|
+| launcher | 9345 | 100 ms | 181 ms | 14,3 quadros / 391 ms |
+| vazio | 12.084 | 131 ms | **250 ms** | 12,5 / **347 ms** |
+| terminal 80%×85% | 3831 | 51 ms | 88 ms | 12,2 / 361 ms |
+| maximizado | 109 | 2,5 ms | 2,4 ms | 0 / 0 |
+| saída de texto | 146 | 3,1 ms | 2,7 ms | 0 / 0 |
+
+### G7.7 (novo) — present do kernel (`468e04d`)
+
+`surface.blit_rect` copiava o retângulo backbuffer→scanout (write-combining)
+com um laço de palavras gerado pelo compilador, linha a linha. Agora usa o
+`memcpy_asm` (`rep movsb`) e, quando o retângulo tem a largura da tela, faz uma
+única cópia das linhas inteiras (mesmo pitch nos dois buffers, padding incluso).
+- A/B: present no desktop vazio **250 → 5,3 ms/s** (~47×, mesmos ~12 Mpx/s);
+  launcher 181 → 6,1 ms/s; terminal 88 → 2,7 ms/s — ~24% de CPU devolvidos com
+  o desktop parado.
+- Correção: `surface_smoke: PASS` (confere o pixel no scanout); `verify.sh` 2/2
+  com as checagens de cor do `test-shell-interaction` (lidas por screendump do
+  scanout); `test-clip-focus` PASS.
+
+### G7.5 corrigido (`4d07e2a`, oráculo `e1c51c4`)
+
+O fast path commitado em `9e24797` trocava vermelho e azul (ver linha G7.5).
+O oráculo `blitt` (agora na suíte `test-userspace.sh`) prova a correção e
+pega o bug antigo. Compose −15 a −25% por pixel no caminho com gama, que é o
+caminho que roda em qualquer hora.
+
+### Backdrop (G1.2) — onde vai o quadro
+
+25,6 ms por quadro: imagem + deriva do chão (bilinear em f64) 13,3 ms; luz
+(`exp` por pixel) 11,7 ms; estrelas 0,6 ms. O ritmo é `gap = max(50 ms, 2,5 ×
+custo)`, então o backdrop usa até ~40% de uma CPU por desenho, e com uma janela
+grande não maximizada continua desenhando o quadro inteiro. As reduções reais
+mudam o que se vê ou como se vê (ver linha G1.2) — ficam para decisão.
+
+### Custo do desktop parado, antes × depois desta rodada
+
+| | antes | depois |
+|---|---|---|
+| present | 250 ms/s | 5 ms/s |
+| compose | 131–147 ms/s | 124–126 ms/s |
+| backdrop | 347–385 ms/s | 343–385 ms/s (G1.2 pendente) |
+| total | ~73% de CPU | ~48% de CPU |
