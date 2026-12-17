@@ -136,6 +136,13 @@ T1=$(date +%s.%N)
 echo "FS_COPY_1MIB_S=$(echo "$T1 - $T0" | bc -l | cut -c1-5)"
 type_line "cp /fa.txt /ca.txt && touch /copied2"
 wait_for_file copied2 || { echo "FAIL: cp of the fragmented file never finished"; exit 1; }
+# A listing, a new entry in the same directory, a listing again: the second has
+# to see the new name (the directory cluster a listing holds is dropped by any
+# write to it), the first must not.
+type_line "ls / > /ls1.txt && touch /x1 && ls / > /ls2.txt && touch /listed"
+wait_for_file listed || { echo "FAIL: the listings never finished"; exit 1; }
+"$PY" scripts/fat32.py "$DISK" get ls1.txt "$WORK/ls1.txt" >/dev/null
+"$PY" scripts/fat32.py "$DISK" get ls2.txt "$WORK/ls2.txt" >/dev/null
 "$PY" scripts/fat32.py "$DISK" get c12.bin "$WORK/c12.bin" >/dev/null
 "$PY" scripts/fat32.py "$DISK" get ca.txt "$WORK/ca.txt" >/dev/null
 
@@ -174,6 +181,11 @@ if open(f'{work}/ca.txt', 'rb').read() != seq(1, 3000) * 3:
     print('FAIL: /ca.txt (guest cp of the fragmented file) differs'); bad = 1
 else:
     print('  ok   /ca.txt written by the guest from a fragmented source, byte for byte')
+l1 = open(f'{work}/ls1.txt').read().split(); l2 = open(f'{work}/ls2.txt').read().split()
+if 'x1' in l1 or 'x1' not in l2 or 'ls1.txt' not in l2:
+    print('FAIL: listing before/after a new entry:', 'x1' in l1, 'x1' in l2, 'ls1.txt' in l2); bad = 1
+else:
+    print('  ok   a listing after a new entry in the same directory shows it; the one before does not')
 sys.exit(bad)
 PY
 echo "=== fs-read: PASS (every byte read back is the byte written) ==="
