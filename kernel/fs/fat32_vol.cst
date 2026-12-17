@@ -98,6 +98,13 @@ struct Fat32Volume {
     // first read wants it; a volume that cannot get one reads cluster by
     // cluster as before.
     run_virt           as i64;
+
+    // The directory cluster last read for a readdir (dir_cluster_read), in its
+    // own DMA page; 0 = none (no valid cluster is below 2). A listing returns
+    // one entry per call and resumes inside the same cluster, which was read
+    // from the disk again for every entry. Any write to that cluster drops it.
+    dir_virt           as i64;
+    dir_cluster        as i64;
     is_mounted         as i32;   // 1 if valid, 0 otherwise
 }
 
@@ -146,7 +153,30 @@ fn alloc_dma_page() as i64 {
 // mount. Reported in the kernel breakdown so the FAT cache's footprint is named,
 // not hidden.
 fn dma_cache_bytes() as i64 {
-    return volumes_mounted * 3 * pmm.PAGE_SIZE + runs_held * RUN_BYTES;
+    return volumes_mounted * 3 * pmm.PAGE_SIZE + runs_held * RUN_BYTES + dirs_held * pmm.PAGE_SIZE;
+}
+
+// Volumes holding a directory-cluster page, for dma_cache_bytes.
+let is i64 as dirs_held with mut = 0;
+
+// Directory cluster `cluster`, from the disk only when it is not the one held
+// already: a pointer to its bytes, or 0 on an I/O error. Clusters bigger than a
+// page are read into the shared scratch every time, as before.
+fn dir_cluster_read(v as *Fat32Volume, cluster as i64) as *u8 {
+    if (v.cluster_size_bytes > pmm.PAGE_SIZE) {
+        if (cluster_read(v, cluster, cast(*u8, v.clus_scratch_virt)) != 0) { return cast(*u8, 0); }
+        return cast(*u8, v.clus_scratch_virt);
+    }
+    if (v.dir_virt == 0) {
+        v.dir_virt = alloc_dma_page();
+        if (v.dir_virt == 0) { return cast(*u8, 0); }
+        dirs_held = dirs_held + 1;
+    }
+    if (v.dir_cluster == cluster && cluster >= 2) { return cast(*u8, v.dir_virt); }
+    v.dir_cluster = 0;
+    if (cluster_read(v, cluster, cast(*u8, v.dir_virt)) != 0) { return cast(*u8, 0); }
+    v.dir_cluster = cluster;
+    return cast(*u8, v.dir_virt);
 }
 
 // Volumes holding a run buffer, for dma_cache_bytes.
@@ -263,6 +293,7 @@ fn discard(v as *Fat32Volume) as void {
     free_dma_page(v.scratch_virt);
     free_dma_page(v.clus_scratch_virt);
     free_dma_page(v.fat_cache_virt);
+    if (v.dir_virt != 0) { free_dma_page(v.dir_virt); dirs_held = dirs_held - 1; }
     if (v.run_virt != 0) {
         pmm.free_pages(pmm.phys_to_pfn(v.run_virt - pmm.hhdm), RUN_ORDER);
         runs_held = runs_held - 1;
@@ -815,6 +846,7 @@ let is i64 as fail_write_in with mut = 0 - 1;
 
 fn cluster_write(v as *Fat32Volume, cluster as i64, buf as *u8) as i32 {
     if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
+    if (cluster == v.dir_cluster) { v.dir_cluster = 0; }   // the held directory copy is stale now
     let is i64 as lba = cluster_to_lba(v, cluster);
     if (lba < 0) { return cast(i32, 0 - 2); }
     if (fail_write_in >= 0) {
@@ -831,6 +863,7 @@ fn cluster_write(v as *Fat32Volume, cluster as i64, buf as *u8) as i32 {
 // exactly that.
 fn run_write(v as *Fat32Volume, cluster as i64, count as i64, buf as *u8) as i32 {
     if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
+    if (v.dir_cluster >= cluster && v.dir_cluster < cluster + count) { v.dir_cluster = 0; }
     if (fail_write_in >= 0) {
         let is i64 as k with mut = 0;
         while (k < count) {
