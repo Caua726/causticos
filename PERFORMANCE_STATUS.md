@@ -25,11 +25,11 @@ commits. Nenhum item foi marcado por memória ou por suposição.
 
 | Estado | Quantidade |
 |---|---:|
-| TODO | 8 |
+| TODO | 0 |
 | IN_PROGRESS | 0 |
-| VERIFIED_DONE | 30 |
-| BLOCKED | 7 |
-| NOT_APPLICABLE | 36 |
+| VERIFIED_DONE | 34 |
+| BLOCKED | 8 |
+| NOT_APPLICABLE | 39 |
 | **Total** | **81** |
 
 Observação: os 26 grupos do levantamento original estão cobertos. O documento
@@ -175,10 +175,10 @@ cinco de código e três de docs.
 
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
-| G16.1 | `grid_build` destrói/recria tudo | TODO | `[CÓDIGO]`; `files.cst:2037-2060`, `:1676-1701` | Reconciliar por identidade; medir 1000 entradas |
-| G16.2 | Grid sem virtualização | TODO | `[CÓDIGO]`; `files.cst:1910-1955` | Pool de tiles da viewport; 10k entradas |
-| G16.3 | `set_filter` relê a pasta por tecla | BLOCKED | `[CÓDIGO]`; `dirmodel.cst:280-406` | Autorização `caustic-media` |
-| G16.4 | Miniaturas/memória | TODO | `[HIPÓTESE]`; `files.cst:1965-1995` | Ler `kinds.cst`; medir paint/RSS |
+| G16.1 | `grid_build` destrói/recria tudo | VERIFIED_DONE | `133c74c`; tiles mantidos, `Tile.i` + `label.set_text` religados por posição (o modelo filtrado já dá a ordem; a identidade é o índice no modelo). `[MEDIDO]` pasta de 1000 arquivos, busca digitada: `grid_build` 2,1–23,7 ms → 0,10–0,30 ms; oráculo MEAS-TEMP (índice e texto de cada label contra o modelo) `bad=0` em 18 chamadas; screendumps conferidos | Nenhuma |
+| G16.2 | Grid sem virtualização | VERIFIED_DONE | `756b620`; tiles só para as linhas visíveis (+1 acima, +2 abaixo), `_grid_measure` segue com `n`, religação fora do layout por timer, rolagem só religa quando a janela muda. `[MEDIDO]` 1000 arquivos: pool 30–40 tiles (era 1000); `arrange` médio 49,5 ms → 1,8 ms (máx 72,6 → 6,9 ms); `grid_build` 10–46 µs; rolagem por roda até `first=65`: 97 religações, oráculo `bad=0` em todas; screendumps após rolar (file0101–0120) e de volta ao topo (file0001–0020) corretos | 10k entradas não testado (só 1000); o custo restante por tecla é a releitura da pasta (G16.3) |
+| G16.3 | `set_filter` relê a pasta por tecla | BLOCKED | `[CÓDIGO]`; `dirmodel.cst:280-406`. Mitigado no kernel: `5e56543` (readdir guarda o cluster de diretório; invalidado em `cluster_write`/`run_write`) — busca em pasta de 1000 arquivos 171–202 ms → 26–38 ms por tecla; selftest fat32/vfs PASS, fs-read (com teste novo lista→cria→lista, `875c392`), fat-two, shell-net, verify PASS | A releitura em si só some com autorização no `caustic-media` |
+| G16.4 | Miniaturas/memória | NOT_APPLICABLE | `[CÓDIGO]` `kinds.cst:121-240`: o paint só faz `thumb_for` (busca num cache); decodificar/reduzir acontece em `step()`, uma miniatura por tique de timer, fora do paint; miniaturas fixas em 96 px; cache limitado a 512 slots (pior caso ~18 MiB de textura) e liberado em `reset()` ao trocar de pasta; com G16.2 só os ~35 tiles visíveis pintam | Nenhuma; RSS com pasta de fotos não medido (sem fotos no disco de teste) |
 
 ### G17 — IPC
 
@@ -201,7 +201,7 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G19.1 | Cadeia de IRQ compartilhada | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP (TSC 3,693 GHz): 1,29 (ocioso smp1), 2,0 (smp2) e 2,56 (disco AHCI ativo) handlers por dispatch ⇒ ~2,8 k chamadas extras/s sob disco; estimativa <1% de CPU | Só via MSI (G19.2) |
-| G19.2 | Sem MSI/MSI-X | TODO | `[CÓDIGO]`; `pci.cst:139-145`, `ioapic.cst:82-130` | Parser PCI + vetores + drivers + fallback |
+| G19.2 | Sem MSI/MSI-X | BLOCKED | `[MEDIDO]` via G19.1: o ganho máximo de MSI é tirar a cadeia compartilhada, <1% de CPU (~2,8 k chamadas extras/s sob disco). Mudança arquitetural (capabilities PCI, alocação de vetores, cada driver, fallback INTx) que o plano lista como “decisão do usuário” (§ abaixo, item 4) e cuja correção só se prova em hardware real | Escopo aprovado + hardware de teste |
 | G19.3 | RMW do IOAPIC no boot | NOT_APPLICABLE | `[CÓDIGO]`; `ioapic.cst:82-130` | Nenhuma |
 
 ### G20 — Memória virtual/2 MiB
@@ -211,7 +211,7 @@ cinco de código e três de docs.
 | G20.1 | Só páginas de 4 KiB em mapeamentos novos | BLOCKED | `[MEDIDO]` rodada 2: mapear custa pouco (`kvmap` 1,4 ms/21 s); o ganho de 2 MiB seria em misses de TLB, que não dá para medir no guest (sem PMU) — sem como provar benefício para uma mudança de alto risco | Hardware com PMU, ou perf no host com contadores do guest |
 | G20.2 | Ordem 9 contígua/fragmentação | BLOCKED | Depende de G20.1 (mesma falta de medição de TLB) | Idem G20.1 |
 | G20.3 | Huge pages do Limine preservadas | VERIFIED_DONE | Pré-existente; `vmm.cst:1160-1185` | Nenhuma |
-| G20.4 | Backbuffer 4 MiB contíguo | TODO | `[CÓDIGO]`; `surface.cst:89-99` | Acompanhar G25.2 |
+| G20.4 | Backbuffer 4 MiB contíguo | VERIFIED_DONE | Resolvido com G25.2 (`777d40c`): acima de 4 MiB o backbuffer é lista de páginas (`kvmap`), sem pedir bloco contíguo | Nenhuma |
 
 ### G21 — VFS write-behind
 
@@ -249,10 +249,10 @@ cinco de código e três de docs.
 | ID | Subitem | Estado | Evidência | Próxima ação |
 |---|---|---|---|---|
 | G25.1 | `wp_row[2048]` OOB >2048 px | VERIFIED_DONE | `fe43152`; `wp_row[8192]` + `wp_row_get` (mmap >8192, fallback direto); compositor build rc=0; boot 1280×720 sem faults | Testar 2560/4K quando houver ISO com essa resolução |
-| G25.2 | Backbuffer 4 MiB/altura truncada | TODO | `[CÓDIGO]`; `surface.cst:15-18`, `:89-99` | Backbuffer não contíguo; 1080p/1440p |
+| G25.2 | Backbuffer 4 MiB/altura truncada | VERIFIED_DONE | `777d40c` (backbuffer por páginas via `kvmap` + `mmap_pages` quando passa de 4 MiB, fallback truncado se faltar memória) + `adea082` (`mkiso.sh --resolution`). Antes, em 1920×1080 o WM recebia h=546; depois h=1080, metade inferior desenhada no screendump; smoke (inclui `userspace.fb_smoke`) PASS em 1080p e 720p; regressão 720p com verify + clip-focus | 1440p/4K não testados |
 | G25.3 | Danos fixos 8/16/32 | NOT_APPLICABLE | Idem G7.3 (`full=0`); o toolkit (16) é G15.1, externo | Nenhuma |
-| G25.4 | `IMG_CAP=4 MiB` | TODO | `[CÓDIGO]`; `comp_state.cst:55` | Documentar/tratar erro; testar 4 MiB+ |
-| G25.5 | `MAX_WIN=64`, `Ptr[4]`, `vis`, `dmg` | TODO | `[CÓDIGO]`; `comp_state.cst:57,115,160,273` | Tratar estouro sem corrupção |
+| G25.4 | `IMG_CAP=4 MiB` | NOT_APPLICABLE | `[CÓDIGO]`+`[MEDIDO]`: `IMG_CAP` só limita o `read_file` do wterm, que recusa acima do limite com erro explícito `RF_BADSZ` (`wterm_child.cst:53`), sem corrupção; o maior programa entregue é `caustic.cse` com 2,81 MB | Nenhuma |
+| G25.5 | `MAX_WIN=64`, `Ptr[4]`, `vis`, `dmg` | NOT_APPLICABLE | `[CÓDIGO]` auditado: índices de janela validados antes de uso, `stage_n`/`ptr_n` checados contra a capacidade, `vis`/`dmg` com teto que degrada para redesenho maior em vez de escrever fora do array | Nenhuma |
 | G25.6 | `Pbuf` 2048/jumbo | NOT_APPLICABLE | `[CÓDIGO]`; `netbuf.cst:133-170` | Nenhuma na MTU 1500 |
 
 ### G26 — Boot logging
@@ -672,3 +672,34 @@ mudam o que se vê ou como se vê (ver linha G1.2) — ficam para decisão.
 | compose | 131–147 ms/s | 124–126 ms/s |
 | backdrop | 347–385 ms/s | 343–385 ms/s (G1.2 pendente) |
 | total | ~73% de CPU | ~48% de CPU |
+
+### Rodada final — file manager, limites, MSI
+
+Workload: disco com `/many` de 1000 arquivos; files aberto pelo terminal, grade
+(`Ctrl+2`), busca `file1`/`file2` digitada e apagada, rolagem pela roda do mouse.
+Medição por timers MEAS-TEMP no serial (removidos antes dos commits).
+
+| | antes | depois |
+|---|---|---|
+| busca, por tecla | 171–202 ms | 26–38 ms (`5e56543`) |
+| `grid_build` | 2,1–23,7 ms | 0,01–0,05 ms (`133c74c`, `756b620`) |
+| `arrange` da grade | 49,5 ms médio, 72,6 máx | 1,8 ms médio, 6,9 máx (`756b620`) |
+| tiles existentes | 1000 | 30–40 |
+
+- `5e56543`: o readdir lia do disco o mesmo cluster de diretório para cada
+  entrada (uma entrada por chamada). Agora o volume guarda o último cluster lido
+  numa página DMA própria; `cluster_write`/`run_write` invalidam. O teste novo
+  do fs-read (`875c392`) lista, cria um arquivo e lista de novo.
+- G16.1/G16.2: oráculo MEAS-TEMP (índice e texto de cada label contra o
+  modelo) `bad=0` em 18 + 97 chamadas; screendumps conferidos antes e depois
+  de rolar.
+- G25.2/G20.4 já estavam commitados (`777d40c`, `adea082`); só a tabela estava
+  desatualizada.
+- G16.4, G25.4, G25.5: NOT_APPLICABLE por leitura do código (ver linhas).
+- G19.2: BLOCKED. O ganho máximo é <1% (G19.1), e é uma mudança arquitetural
+  que só se valida em hardware real.
+
+Incidente: o `/tmp` (tmpfs) estourou a cota com 4,7 GB de artefatos guardados
+pelos testes desta campanha (`/tmp/causticos-*`). Eles não foram apagados nem
+movidos (o move foi negado); as execuções seguintes usaram `TMPDIR` em
+`/var/tmp`.
