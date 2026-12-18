@@ -669,25 +669,56 @@ fn reserve_locked(a as *Aspace, va_hint as i64, len as i64,
     return start;
 }
 
+// The end of the 2 MiB span (one leaf page table) holding va, capped at end.
+fn _span_end(va as i64, end as i64) as i64 {
+    let is i64 as s = (va | 0x1FFFFF) + 1;
+    if (s > end) { return end; }
+    return s;
+}
+
 // commit_locked: back every not-yet-present page in [vaddr, vaddr+len) with a
 // fresh zero frame. Every page must fall inside a reserved VMA (else E_INVAL).
 // Already-present pages are skipped (idempotent; avoids the double-map panic).
-// Returns 0 / E_INVAL / E_NOMEM. On allocator failure the pages this call
-// backed are rolled back (the range is reserved-and-absent by construction:
-// reserve backs nothing, commit is the only backer).
+// Returns 0 / E_INVAL / E_NOMEM.
+//
+// The coverage is checked a VMA at a time and the page tables are read a leaf
+// table (2 MiB) at a time — it used to be a VMA lookup and two full four-level
+// walks per page. When the allocator fails part way (the free-count check
+// below races other allocators), the pages this call already backed stay
+// backed and are counted in committed_bytes; the call reports E_NOMEM. It used
+// to unmap and free every page from the start of the range, including pages
+// committed — and written — before this call, without taking them out of
+// committed_bytes: the process lost data and the count drifted. A caller that
+// wants all-or-nothing releases the range (mmap does), which frees what is
+// there and subtracts exactly that.
 fn commit_locked(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
     if (len <= 0) { return cast(i32, abi.E_INVAL); }
     let is i64 as start = page_align_down(vaddr);
     let is i64 as end = page_align_up(vaddr + len);
 
-    // Coverage check + count the absent pages this call would back. Every page
-    // must be inside a reserved VMA (else E_INVAL).
-    let is i64 as absent with mut = 0;
+    // Every page must be inside a reserved VMA (else E_INVAL): walk the areas.
     let is i64 as c with mut = start;
     while (c < end) {
-        if (cast(i64, vma_find(a, c)) == 0) { return cast(i32, abi.E_INVAL); }
-        if (vmm.pte_lookup(a.pml4_phys, c) == 0) { absent = absent + 1; }
-        c = c + pmm.PAGE_SIZE;
+        let is *Vma as v = vma_find(a, c);
+        if (cast(i64, v) == 0) { return cast(i32, abi.E_INVAL); }
+        c = v.end;
+    }
+    // Count the absent pages this call would back.
+    let is i64 as absent with mut = 0;
+    c = start;
+    while (c < end) {
+        let is i64 as se = _span_end(c, end);
+        let is i64 as pt = vmm.leaf_table(a.pml4_phys, c);
+        if (pt == 0) {
+            absent = absent + (se - c) / pmm.PAGE_SIZE;
+        } else if (pt != 1) {
+            let is i64 as q with mut = c;
+            while (q < se) {
+                if (vmm.leaf_mapped(pt, q) == 0) { absent = absent + 1; }
+                q = q + pmm.PAGE_SIZE;
+            }
+        }
+        c = se;
     }
     if (absent == 0) { return 0; }   // fully committed already (idempotent)
     let is i64 as need_bytes = absent * pmm.PAGE_SIZE;
@@ -703,23 +734,30 @@ fn commit_locked(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
     }
     if (cast(i64, pmm.free_total) < absent) { return cast(i32, abi.E_NOMEM); }
 
-    let is i64 as p with mut = start;
-    while (p < end) {
-        if (vmm.pte_lookup(a.pml4_phys, p) == 0) {
-            if (back_anon_page(a.pml4_phys, p, prot) != 0) {
-                // Roll back the pages backed so far in this call.
-                let is i64 as q with mut = start;
-                while (q < p) {
-                    let is i64 as old = vmm.vmm_unmap_page(a.pml4_phys, q);
-                    if (old != 0) { pmm.free_pages(pmm.phys_to_pfn(old), cast(i32, 0)); }
-                    q = q + pmm.PAGE_SIZE;
+    // The leaf table is read once per span, before this call maps anything
+    // in it: what was absent then is exactly what this call backs (a table
+    // back_anon_page creates for the span holds only this call's pages).
+    let is i64 as backed with mut = 0;
+    c = start;
+    while (c < end) {
+        let is i64 as se = _span_end(c, end);
+        let is i64 as pt = vmm.leaf_table(a.pml4_phys, c);
+        if (pt != 1) {
+            let is i64 as q with mut = c;
+            while (q < se) {
+                if (vmm.leaf_mapped(pt, q) == 0) {
+                    if (back_anon_page(a.pml4_phys, q, prot) != 0) {
+                        a.committed_bytes = a.committed_bytes + backed * pmm.PAGE_SIZE;
+                        return cast(i32, abi.E_NOMEM);
+                    }
+                    backed = backed + 1;
                 }
-                return cast(i32, abi.E_NOMEM);
+                q = q + pmm.PAGE_SIZE;
             }
         }
-        p = p + pmm.PAGE_SIZE;
+        c = se;
     }
-    a.committed_bytes = a.committed_bytes + need_bytes;
+    a.committed_bytes = a.committed_bytes + backed * pmm.PAGE_SIZE;
     return 0;
 }
 
