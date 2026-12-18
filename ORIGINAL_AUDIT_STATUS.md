@@ -1,0 +1,214 @@
+# Status pela auditoria ORIGINAL (26 achados)
+
+Fonte da verdade: a auditoria da sessão `dff1a2ff` (2026-11-21 23:25),
+extraída para `build/night-logs/original-audit.md`. Cada subitem que ela
+propõe tem um ID estável `A<achado>.<n>`; a coluna "Plano" liga ao ID do
+`PERFORMANCE_STATUS.md` (inventário de 81 itens derivado do código) quando os
+dois tratam da mesma coisa. Os dois inventários foram fundidos aqui, sem
+duplicar: um subitem que aparece nos dois conta uma vez.
+
+Estados:
+
+- `FIXED`: código no branch, com teste/medição.
+- `PARTIAL`: parte do que a auditoria propõe está feita; o resto está descrito.
+- `UNRESOLVED`: viável neste repositório e não feito.
+- `BLOCKED`: depende do Caustic ou do caustic-media, que têm agentes próprios
+  (requisitos em §Dependências).
+- `NOT_APPLICABLE`: só com medição de que o custo não existe ou de que a
+  mudança não teria efeito, nunca por prioridade baixa.
+
+Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
+
+## Resumo
+
+| Estado | Qtde | % |
+|---|---:|---:|
+| FIXED | 35 | 51,5% |
+| PARTIAL | 4 | 5,9% |
+| UNRESOLVED | 16 | 23,5% |
+| BLOCKED | 9 | 13,2% |
+| NOT_APPLICABLE | 4 | 5,9% |
+| **Total** | **68** | |
+
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 43 de 68 (63,2%). Resolvidos
+(FIXED + NOT_APPLICABLE): 39 de 68 (57,4%). Contagem feita por script sobre
+as linhas `A*` abaixo.
+
+Na reconciliação anterior eram 64 subitens: 24 FIXED, 2 PARTIAL, 9 UNRESOLVED,
+9 BLOCKED e 20 NOT_APPLICABLE. A lista cresceu para 68 porque alguns itens
+foram separados (68 agora). Exemplos: 5 virou leitura, escrita, readahead e
+`BlockRequest`; 10 virou leituras, divisões, TSC e página de relógio. Vários
+NOT_APPLICABLE antigos foram reabertos porque não tinham medição de que o
+custo não existe (G2.2, G11.1, G11.2, G12.1, G22.1, G19.2). Desses, G2.2,
+G11.2 e G22.1 foram corrigidos nesta rodada.
+
+## Inventário
+
+### 1. Desktop animado
+
+| ID | Subitem | Estado | Plano | Evidência / próximo passo |
+|---|---|---|---|---|
+| A1.1 | Backdrop em meia resolução + mapa `x→sx` | UNRESOLVED | G1.2 | Muda o visual (nitidez). Precisa de decisão de produto; o objetivo proíbe mudança visual inaceitável |
+| A1.2 | Base estática + só a luz por quadro; parallax como offset no blit | UNRESOLVED | G1.2 | `horizon_ref_frame` não tem `only_lit`. Viável, mas exige oráculo de pixels do backdrop (golden por cena e tamanho) antes de mexer |
+| A1.3 | Região exposta do WM para o backdrop | PARTIAL | G1.2 | `c61a21b`: `_covered` mede a cobertura real (uma janela cobrindo a área de trabalho). Uma janela grande que não cobre tudo ainda paga 100% do backdrop. Falta o protocolo de retângulos expostos WM→backdrop |
+| A1.4 | Troca R/B por palavra no `desk_blit` 1:1 | FIXED | G7.5 | `9e24797`, `4d07e2a`; `blitt` confere pixel a pixel (`e1c51c4`) |
+| A1.5 | Present direto do backdrop sem janelas | UNRESOLVED | — | Exige definir o dono do buffer e o tearing do scanout |
+| A1.6 | `_covered` congela o fundo com a janela em snap | FIXED | — | `c61a21b`; `test-snap-desk` falhou na base e passou 2/2 com a correção (`0beb425`, na suíte) |
+
+### 2. Troca de contexto e IPC
+
+Base de medição: `ipct` (`fc1c584`, `ebb0b52`, na suíte), com 10.000 round
+trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
+
+| ID | Subitem | Estado | Plano | Evidência / próximo passo |
+|---|---|---|---|---|
+| A2.1 | `band_avg_vruntime`/`update_band_min_vruntime` O(n) com `thr_get` por nó | PARTIAL | G2.2 | `3adf5e9`: a varredura lê a Thread pelo nó, sem hash nem preempt por nó. `pick` caiu de 822 para ~500 ciclos por switch (3 execuções, smp2). Continua O(n); a árvore aumentada (`sum_w`/`sum_wv`) não foi feita |
+| A2.2 | `rb_find_by_val` O(n) na remoção | FIXED | G2.2 | `7d30a1a`: nó embutido na Thread, remoção sem busca. `rlrem` caiu de 755 para ~450 ciclos. `rb_smoke` (200 nós, invariantes a cada passo) passa e falha com um mutante (fixup removido) |
+| A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
+| A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | UNRESOLVED | — | Resta fora das varreduras. Medido: acct+pick+remove ≈ 1,0k ciclos de ~4–10k por switch |
+| A2.5 | Wake path (`place_vruntime` → média da banda) | PARTIAL | — | Ganha o mesmo corte de A2.1; continua O(n) |
+| A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". O piso de ~20 µs por round trip está no caminho de syscall/wake (ver A11.2), não no escalonador |
+
+### 3. Terminal
+
+| ID | Subitem | Estado | Plano | Evidência / próximo passo |
+|---|---|---|---|---|
+| A3.1 | `_glyph_c`/`_cursor` chamam `_putpix` 144×/caractere em modo TEXT | BLOCKED | G3.1 | `../Caustic/std/causticos/term.cst` (`_glyph_c` ainda faz o laço). `318b22f` tirou só o flush de pixels do wterm, que é outra coisa |
+| A3.2 | Divisão por acesso ao grid (`_grid_get`/`_grid_set`/`_live_phys`) | BLOCKED | — | Caustic `term.cst`. `wterm_grid.cst:flatten_rows` é deste repo e repete a divisão por linha, não por caractere |
+| A3.3 | `cp_width` sem caminho rápido ASCII | PARTIAL | G3.2 | `4b0358e`: o repl (deste repo) trata ASCII sem a tabela. `cpwidth.cst` (Caustic) não tem o fast path |
+| A3.4 | Cache ASCII de `font.glyph_index` | BLOCKED | — | Caustic `font.cst` |
+| A3.5 | Primitivo de scroll | BLOCKED | G3.4 | Protocolo + Caustic `term.cst` + toolkit (caustic-media) |
+
+### 4. Shell fullscreen
+
+| ID | Subitem | Estado | Plano | Evidência / próximo passo |
+|---|---|---|---|---|
+| A4.1 | `term.flush` apresenta a tela inteira, ignora `take_dirty` | BLOCKED | — | Caustic `term.cst:1212`. Present cheio ≈ 0,4 ms (G7.7) |
+| A4.2 | `pump_job` apresenta a cada leitura | FIXED | G4.1 | `e696c56` |
+| A4.3 | Ler 4 KiB em vez de 256 B | FIXED | G4.1, G18.1 | `e696c56`, `228d518` (wterm: 2,3× no A/B) |
+| A4.4 | `_scroll` em modo pixel faz memmove de quase a tela | BLOCKED | — | Caustic `term.cst` |
+
+### 5. FAT32 / disco
+
+| ID | Subitem | Estado | Plano | Evidência / próximo passo |
+|---|---|---|---|---|
+| A5.1 | Leitura: clusters contíguos numa requisição | FIXED | G5.1 | `b550fdd`; `test-fs-read` byte a byte (PASS de novo nesta rodada) |
+| A5.2 | Escrita: run contíguo num comando | FIXED | G5.4 | `3e236c3` |
+| A5.3 | Readahead assíncrono com os vários slots do AHCI | UNRESOLVED | — | `run_sync` usa um slot. Viável; precisa de fila de requisições por arquivo e invalidação |
+| A5.4 | `BlockRequest` alocado por requisição em `io.run_sync` | UNRESOLVED | — | Com A5.1 há ~1 requisição por 64 KiB em vez de 128; o `kmalloc` restante é pequeno, mas não foi medido |
+
+### 6. Cópias e zeros byte a byte
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A6.1 | `copy_from_user`/`copy_to_user` | FIXED | G6.1 | `6680b91` |
+| A6.2 | `fat32.cst` cluster→destino | FIXED | G6.2 | `0c32dae` |
+| A6.3 | `fat32_file.cst` | FIXED | G6.2 | `0c32dae` |
+| A6.4 | Zero de página no pmm/pzero | FIXED | G6.1, G23.1 | `e8519e3` (`memzero_asm`) |
+| A6.5 | Anéis de canal | FIXED | G17.1 | `34041ae` |
+| A6.6 | `netbuf.copy`/`sum16` | FIXED | G14.1 | `cad5451`, `nett` 127 checks |
+| A6.7 | `netdev` `rx_push`/`rx_pop` | FIXED | G14.3 | `284ac40` |
+| A6.8 | `imgcache` cópia por página | FIXED | — | `fea9f43`: `_lay_pages` 76–180 M → 2,2–2,6 M ciclos |
+| A6.9 | Zero seguido de overwrite (`_lay_pages` `ALLOC_ZERO`, `acquire_fb` 4 MiB) | UNRESOLVED | — | Zerar só a cauda exige auditar cada site (não vazar memória) |
+
+### 7. Compositor
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A7.1 | Overdraw (wallpaper e janelas sob opacas) | NOT_APPLICABLE | G7.1, G7.2 | `[MEDIDO]` `bench-desktop.sh`: fundo sob opacas ≤ 6,3 ms/s (≤ 0,6% de CPU); compose inteiro com terminal maximizado 2,5–4,5 ms/s |
+| A7.2 | Swap R/B por palavra | FIXED | G7.5 | = A1.4 |
+
+### 8–10. Relógio
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A8.1 | RTC lido a cada quadro | FIXED | G8.1 | `eb2001a` |
+| A9.1 | `_prof_rect` com `PROF = 0` | FIXED | G9.1 | `f6d5bdd` |
+| A10.1 | HPET: 3 leituras MMIO por chamada | FIXED | G10.1 | `74ea943` (1 leitura) |
+| A10.2 | Divisões em `ticks_to_ns` | FIXED | G10.3 | `51d34b7`: o caminho TSC é `mul`+`shrd`. No HPET (fallback) a conversão continua |
+| A10.3 | TSC invariante como clocksource | FIXED | — | `51d34b7`, `9800233`. invtsc (calibrado 50 ms contra o HPET), kvmclock com o bit estável, HPET como fallback ou com `clock=hpet`. Leitura: 79–137 ciclos contra ~36.000 do HPET sob KVM; `tscclock_smoke` (monotônico em 100k leituras, ±0,2% do HPET em 20 ms) PASS em TCG, KVM, KVM+invtsc, smp 1/2. IPC: 160 → 22 µs (smp1) e 240 → 35–56 µs (smp2) |
+| A10.4 | Página de relógio em userspace | UNRESOLVED | — | `sys.time_ns` continua syscall (agora barato). Página só-leitura com os parâmetros do kvmclock/TSC para o vDSO |
+
+### 11–12. TLB e heap
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A11.1 | `CR4.PGE` + `PTE_GLOBAL` nos mapeamentos estáticos do kernel | FIXED | G11.2 | `e8d914a`: HHDM e imagem do kernel (1.729 folhas); a janela kvmap fica de fora (shootdown por reload de CR3). `nopge` desliga. A/B smp1, 8+8 execuções: melhor 20,3–22,4 µs contra 21,1–28,6 µs, mediana −4% |
+| A11.2 | PCID | UNRESOLVED | G11.1 | Teto medido: round trip entre processos 22,0 µs, entre threads do mesmo processo 19,9 µs (smp1) — CR3+TLB valem ≤ ~2 µs (~10%). Viável; não feito |
+| A12.1 | `heap_lock` global → magazines por CPU | UNRESOLVED | G12.1 | O caminho de switch não aloca mais (A2.3); falta medir contenção em SMP |
+| A12.2 | Alocação no caminho de switch | FIXED | G2.1 | = A2.3 (`7d30a1a`) |
+
+### 13–18
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A13.1 | Timeout arredondado ao quantum | FIXED | G13.x | `f8ae5a8`; `sleept` (na suíte): overshoot de 1 ms caiu de 4,2 para 0,28 ms (smp1) e de 8,5 para 0,38 ms (smp2) |
+| A14.1 | Cópias de rede | FIXED | G14.2, G14.3 | `284ac40` |
+| A14.2 | Checksum | FIXED | G14.1 | `cad5451` |
+| A14.3 | Anel RX mapeado (zero-copy) | UNRESOLVED | G14.4 | A auditoria marca "no futuro". Não feito |
+| A15.1 | Damage do toolkit num bbox | BLOCKED | G15.1, G15.2 | caustic-media `backend.cst` |
+| A16.1 | Grade do files: 2 widgets/entrada, recriados por tecla | FIXED | G16.1, G16.2 | `133c74c`, `756b620` |
+| A16.2 | Truncamento silencioso em 4096 widgets | FIXED | G16.2 | `756b620`: tiles só das linhas visíveis |
+| A16.3 | `set_filter` relê a pasta por tecla | BLOCKED | G16.3 | caustic-media `dirmodel` |
+| A17.1 | `read` + `poll` por mensagem | NOT_APPLICABLE | G17.2 | `[MEDIDO]` 280–430 `SYS_POLL`/s no sistema todo; sem padrão redundante |
+| A18.1 | `pump_job` de 256 B | FIXED | G3.3, G4.1 | = A4.3 |
+
+### 19–26
+
+| ID | Subitem | Estado | Plano | Evidência |
+|---|---|---|---|---|
+| A19.1 | MSI/MSI-X por dispositivo | UNRESOLVED | G19.2 | O status antigo dizia BLOCKED, mas o QEMU expõe MSI no e1000e/AHCI/HDA; é viável. Falta medir IRQ compartilhada sob carga mista |
+| A20.1 | Páginas de 2 MiB para blocos grandes | UNRESOLVED | G20.1 | Backbuffer/surfaces. Exige alinhamento e unmap/free de PDE |
+| A20.2 | `vmm_map_page` desce a árvore por página | UNRESOLVED | G11.3 | Os chamadores quentes mapeiam uma página por vez (`back_anon_page`, `mmap_pages`, `kvmap`), então o ganho real exige uma API de mapeamento em lote por tabela-folha. Custo: 3 leituras de tabela por página, contra 4 KiB zerados por página |
+| A20.3 | `commit_locked`: duas caminhadas por página | FIXED | — | `bb891b4`: cobertura por VMA, uma descida por 2 MiB. Veja N1 |
+| A21.1 | Buffer de escrita único no VFS | NOT_APPLICABLE | G21.1 | `[MEDIDO]` 30.139 writes → 49 flushes (615:1); a troca de arquivo só acontece entre comandos |
+| A22.1 | `fs_lock` durante a leitura inteira | FIXED | G22.1 | `1d10ff7`: o lock é tomado a cada 64 KiB; `test-fs-read` PASS, `vfs.test` PASS |
+| A23.1 | `pzero_refill_one` zerando byte a byte | FIXED | G23.1 | `e8519e3` |
+| A24.1 | 2 MiB de stack commitados por thread (`std/thread.cst`) | BLOCKED | G24.2 | Caustic. Veja N2: no CausticOS o `thread.spawn` nem funciona |
+| A25.1 | Backbuffer limitado a 4 MiB (1080p cortado em 546 linhas) | FIXED | G20.4 | `777d40c` |
+| A25.2 | `wp_row[2048]` | FIXED | G25.1 | `632408b` |
+| A25.3 | Arrays fixos de 80 no WM / `MAX_WIN = 64` | UNRESOLVED | — | Latente. Não é bug com os limites de hoje |
+| A26.1 | Log serial no boot | NOT_APPLICABLE | G26.1 | `[MEDIDO]` 23,5 ms em 43 s de boot (0,05%) |
+
+## Achados novos (fora dos 26)
+
+| ID | Achado | Estado | Evidência |
+|---|---|---|---|
+| N1 | `commit_locked` desfazia uma falha liberando **todas** as páginas desde o início do range, incluindo as commitadas (e escritas) antes da chamada, sem descontá-las de `committed_bytes` | FIXED | `bb891b4`: o que esta chamada já mapeou fica commitado e contado; quem quer tudo-ou-nada libera o range (o `mmap` já faz isso). Achado na leitura de código; disparar a falha exige uma corrida no alocador |
+| N2 | `std/thread.cst` `spawn` falha no CausticOS | BLOCKED | O `ipct` com `thread.spawn` imprimiu "FAIL thread" em smp1/2; com `sys.thread_start` funciona. Caustic (agente próprio) |
+| N3 | `lapic.icr_wait_idle` lia o HPET antes de olhar o bit (2 exits por IPI) | FIXED | `9800233` |
+| N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
+| G28 | Linha digitada perdida em troca rápida de jobs (1/9) | UNRESOLVED | Não reproduzido; precisa de digitação sobreposta deliberada |
+| G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
+
+G28 e G29 vêm do plano de 81 itens e não estão na tabela de 68.
+
+## Dependências entre repositórios
+
+Este agente não edita o Caustic nem o caustic-media.
+
+- **Caustic `std/causticos/term.cst`** (A3.1, A3.2, A4.1, A4.4, parte de A3.5):
+  - `_glyph_c` e `_cursor` com `present_mode == 2` só chamam `_mark` e retornam;
+  - `_grid_get`/`_grid_set`/`_live_phys` trocam a divisão por `if (p >= rows) p -= rows`;
+  - `flush` apresenta o retângulo de `take_dirty()`, não a tela;
+  - scroll em modo pixel sem memmove da tela.
+  
+  Teste: `cat` de 1 MB no shell e no wterm, contar `SYS_PRESENT` e o tempo. O `test-wterm-output` (G3.3) é o oráculo de correção.
+- **Caustic `std/unicode/cpwidth.cst`** (A3.3): `if (cp < 0x20 || cp == 0x7F) return 0; if (cp < 0x7F) return 1;` no topo. Oráculo: a tabela atual para todo cp < 0x80.
+- **Caustic `std/causticos/font.cst`** (A3.4): cache de 128 entradas de `glyph_index`.
+- **Caustic `std/thread.cst`** (A24.1, N2): `spawn` funcionando no CausticOS e com stack configurável. Teste: o `ipct` com `thread.spawn` no lugar de `sys.thread_start`.
+- **caustic-media** (A15.1, A16.3, G29, parte de A3.5): lista de 4–8 rects no `backend.cst`; `dirmodel` filtrando em memória; decoder PNG fora do laço da UI.
+
+## Medições-base desta rodada
+
+- `ipct`, KVM. Round trip entre processos: 160 µs (HPET) → 19–22 µs (smp1), 240 µs → 35–56 µs (smp2). Entre threads do mesmo processo: ~19,9 µs (smp1).
+- Leitura de relógio: HPET ~36.000 ciclos; kvmclock 107–137; invtsc 79–82.
+- Switch (smp2, MEAS-TEMP, não commitado): pick 822 → ~500 ciclos, remoção 755 → ~450, CR3 ~230–280.
+- `sleep(1 ms)`: overshoot de 4,2 para 0,28 ms (smp1) e de 8,5 para 0,38 ms (smp2).
+
+## Gates desta rodada
+
+- Selftest `smoke selftest`: 60 PASS / 0 FAIL em TCG smp1, KVM smp1, KVM smp2 e KVM smp2 com `clock=hpet nopge`. Mais 22 PASS em KVM+invtsc, smp1/2, no build do relógio.
+- `verify.sh`: 6/6 em TCG smp1 e em KVM smp2, depois de cada commit de kernel.
+- `test-fs-read`: PASS (`e8d914a`, `1d10ff7`).
+- Suíte do userspace (com `bb891b4` e `1d10ff7`): **35 passed, 0 failed** (299 s), incluindo os novos `sleept`, `ipct` e `snapdesk`.
