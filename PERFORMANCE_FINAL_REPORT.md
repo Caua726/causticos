@@ -70,21 +70,39 @@ o novo.
 - `scripts/bench-desktop.sh`: custo do desktop por fase (precisa de `PROF=1`).
 - `nett`: `test_netbuf_bulk`.
 
-## Verificação final (HEAD `c218524`, build limpo)
+## Verificação final (build limpo)
 
 - Kernel, todos os alvos do userspace e ISO: build rc=0.
-- `test-userspace.sh`: 30/32 na rodada da suíte. As duas falhas foram causadas
-  pela cota do `/tmp` cheia (ver abaixo); as duas passaram ao rodar isoladas:
-  - `ttyhold`: o log dele em `/tmp` saiu vazio porque a escrita falhou;
-    isolado, PASS.
-  - `record`: falhava com `EDQUOT` porque tinha `/tmp` fixo no código.
-    `c218524` faz o teste respeitar o `TMPDIR`, como os outros; depois disso,
-    PASS 2/2.
+- `test-userspace.sh`, numa passada só: **32 passed, 0 failed** (249 s). Uma
+  rodada anterior deu 30/32 porque a cota do `/tmp` estava cheia: `ttyhold` e
+  `record` não conseguiam gravar seus arquivos lá. Os testes da suíte que
+  tinham `/tmp` fixo no código agora respeitam o `TMPDIR` (`c218524`,
+  `5b84fee`), como os outros já faziam.
 - `verify.sh`: 6/6 com smp 1 e 6/6 com smp 2.
 - `test-fs-read` PASS (`FS_COPY_1MIB_S=0,99`), `test-wterm-output` PASS
   (`WTERM_OUTPUT_SETTLE_S=0,31`), `test-clip-focus` PASS, `test-fat-two` PASS.
 - Mais cedo, com o cache de diretório: selftest fat32/vfs (58 PASS, 0 falhas),
   `test-shell-net` PASS.
+- Plano × status cruzados por script: 81 IDs de item no plano, 81 linhas no
+  status, nenhum faltando.
+- Revisão independente (Reviewer só leitura) dos commits do cache de diretório
+  e da grade do files: nenhum bug encontrado (detalhes no fim do status).
+
+## G16.4 medido
+
+Pasta de 60 PNGs 800×600 na grade, rolada até o fim e de volta (build com
+timers MEAS-TEMP):
+- paint por tile ~20 µs;
+- decodificação fora do paint, uma vez por imagem;
+- RSS do files 35,6 → 41,5 MB com 60 miniaturas (~0,1 MB cada), limitado a 512
+  por pasta e liberado ao trocar de pasta.
+
+A hipótese do plano (decodificar no paint) não se confirmou: NOT_APPLICABLE.
+Achado novo, **G29**: cada miniatura leva ~204 ms (máx. 265 ms) para ser
+decodificada no laço principal do app, então a UI pode demorar até ~0,25 s para
+responder enquanto uma pasta de fotos gera miniaturas. Corrigir pede uma thread
+ou decodificação incremental, e o decodificador PNG fica no `caustic-media`
+(externo): BLOCKED, registrado para decisão.
 
 ## Bloqueios (8)
 
@@ -111,8 +129,10 @@ não expõe invtsc, então só dá para validar em hardware real.
 
 ## Limitações
 
-- A grade do files foi medida com 1000 entradas, não com 10 000. O RSS com
-  miniaturas de fotos não foi medido (não havia fotos no disco de teste).
+- A grade do files foi medida com 1000 entradas, não com 10 000; as miniaturas,
+  com 60 fotos sintéticas.
+- A grade não rola até o cursor quando ele anda pelo teclado (não existia
+  antes; o Reviewer apontou, mas não é regressão).
 - 1440p/4K não foram testados (1080p e 720p sim).
 - Vários ganhos de cópia por string engine não têm A/B de throughput isolado; a
   correção está coberta pelos testes.

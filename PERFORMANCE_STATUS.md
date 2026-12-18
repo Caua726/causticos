@@ -178,7 +178,7 @@ cinco de código e três de docs.
 | G16.1 | `grid_build` destrói/recria tudo | VERIFIED_DONE | `133c74c`; tiles mantidos, `Tile.i` + `label.set_text` religados por posição (o modelo filtrado já dá a ordem; a identidade é o índice no modelo). `[MEDIDO]` pasta de 1000 arquivos, busca digitada: `grid_build` 2,1–23,7 ms → 0,10–0,30 ms; oráculo MEAS-TEMP (índice e texto de cada label contra o modelo) `bad=0` em 18 chamadas; screendumps conferidos | Nenhuma |
 | G16.2 | Grid sem virtualização | VERIFIED_DONE | `756b620`; tiles só para as linhas visíveis (+1 acima, +2 abaixo), `_grid_measure` segue com `n`, religação fora do layout por timer, rolagem só religa quando a janela muda. `[MEDIDO]` 1000 arquivos: pool 30–40 tiles (era 1000); `arrange` médio 49,5 ms → 1,8 ms (máx 72,6 → 6,9 ms); `grid_build` 10–46 µs; rolagem por roda até `first=65`: 97 religações, oráculo `bad=0` em todas; screendumps após rolar (file0101–0120) e de volta ao topo (file0001–0020) corretos | 10k entradas não testado (só 1000); o custo restante por tecla é a releitura da pasta (G16.3) |
 | G16.3 | `set_filter` relê a pasta por tecla | BLOCKED | `[CÓDIGO]`; `dirmodel.cst:280-406`. Mitigado no kernel: `5e56543` (readdir guarda o cluster de diretório; invalidado em `cluster_write`/`run_write`) — busca em pasta de 1000 arquivos 171–202 ms → 26–38 ms por tecla; selftest fat32/vfs PASS, fs-read (com teste novo lista→cria→lista, `875c392`), fat-two, shell-net, verify PASS | A releitura em si só some com autorização no `caustic-media` |
-| G16.4 | Miniaturas/memória | NOT_APPLICABLE | `[CÓDIGO]` `kinds.cst:121-240`: o paint só faz `thumb_for` (busca num cache); decodificar/reduzir acontece em `step()`, uma miniatura por tique de timer, fora do paint; miniaturas fixas em 96 px; cache limitado a 512 slots (pior caso ~18 MiB de textura) e liberado em `reset()` ao trocar de pasta; com G16.2 só os ~35 tiles visíveis pintam | Nenhuma; RSS com pasta de fotos não medido (sem fotos no disco de teste) |
+| G16.4 | Miniaturas/memória | NOT_APPLICABLE | `[MEDIDO]` build MEAS-TEMP, pasta de 60 PNGs 800×600 na grade, rolada até o fim e de volta: paint por tile ~20 µs (200 tiles = 2,5–4,3 ms, com miniaturas); decodificação fora do paint (`kinds.step`, uma por tique, 60 no total — rolar de volta não decodifica de novo); RSS do files 35,6 → 41,5 MB com 60 miniaturas (~0,1 MB cada), limitado a 512 por pasta e liberado ao trocar de pasta. Screendump com as miniaturas certas na grade virtualizada | Ver G29 (latência do `step`) |
 
 ### G17 — IPC
 
@@ -703,3 +703,28 @@ Incidente: o `/tmp` (tmpfs) estourou a cota com 4,7 GB de artefatos guardados
 pelos testes desta campanha (`/tmp/causticos-*`). Eles não foram apagados nem
 movidos (o move foi negado); as execuções seguintes usaram `TMPDIR` em
 `/var/tmp`.
+
+### G29 (novo, achado da medição de G16.4) — miniatura decodificada no laço da UI
+
+Cada `kinds.step` (decodificar o PNG, reduzir a 96 px, subir a textura) leva
+~204 ms em média (máx. 265 ms) para uma imagem 800×600, e roda no laço
+principal do files: enquanto uma pasta de fotos gera miniaturas, cada tecla ou
+clique pode esperar até ~0,25 s. Não está no paint (o que o G16.4 suspeitava),
+mas é latência real. Corrigir pede decodificar numa thread à parte, ou de forma
+incremental, e o decodificador PNG fica no `caustic-media` (externo).
+**BLOCKED** pelo mesmo motivo do G16.3; registrado para decisão. Não conta nos 81
+itens do plano.
+
+### Fechamento
+
+- Plano × status cruzados por script: 81 IDs de item no plano, 81 linhas no
+  status, nenhum faltando em nenhum dos lados.
+- Suíte do userspace numa passada só, depois que os logs dos testes passaram a
+  respeitar o `TMPDIR` (`c218524`, `5b84fee`): **32 passed, 0 failed**.
+- Revisão independente (Reviewer só leitura) de `5e56543`, `133c74c` e
+  `756b620`: nenhum bug. Conferiu todos os caminhos que escrevem cluster de
+  diretório, os dois volumes, o `fs_lock`, o scratch e o discard; na grade,
+  hit-test/clique/menu por `Tile.i`, a conta da janela (n=0, offset além do
+  fim), a troca de colunas e o timer. Uma observação: a grade não rola até o
+  cursor quando ele anda pelo teclado, mas isso não existia antes, então não é
+  regressão.
