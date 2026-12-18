@@ -135,7 +135,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | ID | Subitem | Estado | Plano | Evidência |
 |---|---|---|---|---|
 | A11.1 | `CR4.PGE` + `PTE_GLOBAL` nos mapeamentos estáticos do kernel | FIXED | G11.2 | `e8d914a`: HHDM e imagem do kernel (1.729 folhas); a janela kvmap fica de fora (shootdown por reload de CR3). `nopge` desliga. A/B smp1, 8+8 execuções: melhor 20,3–22,4 µs contra 21,1–28,6 µs, mediana −4% |
-| A11.2 | PCID | UNRESOLVED | G11.1 | Teto medido: round trip entre processos 22,0 µs, entre threads do mesmo processo 19,9 µs (smp1) — CR3+TLB valem ≤ ~2 µs (~10%). Viável; não feito |
+| A11.2 | PCID | UNRESOLVED | G11.1 | Teto medido, smp1 em 4 boots: entre processos 9,68–9,77 µs, entre threads do mesmo processo 9,38–9,63 µs. Com páginas globais (A11.1), CR3+TLB valem ≤ 0,3 µs (~3%) por round trip. Antes de N6 eram ~2 µs de 22. Viável, mas o ganho máximo é esse |
 | A12.1 | `heap_lock` global → magazines por CPU | UNRESOLVED | G12.1 | O caminho de switch não aloca mais (A2.3); falta medir contenção em SMP |
 | A12.2 | Alocação no caminho de switch | FIXED | G2.1 | = A2.3 (`7d30a1a`) |
 
