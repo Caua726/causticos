@@ -124,7 +124,7 @@ kill -9 $QPID 2>/dev/null || true
 wait $QPID 2>/dev/null || true
 
 RAW=$(tr -d '\000' < "$LOG")
-cp "$LOG" /tmp/ut-selftests.log
+cp "$LOG" ${TMPDIR:-/tmp}/ut-selftests.log
 
 PASS=0; FAIL=0; FAILED=""; NOVERDICT=0; NOVERDICTS=""; NOTRUN=0; NOTRAN=""
 
@@ -172,7 +172,7 @@ for t in u64t kabi nett tcpt cryptot x509t appt pingt netdt httpt tlst kmapt tzt
 done
 
 if ! echo "$RAW" | grep -q "runall: DONE"; then
-    echo "=== selftests: the runner never finished${HUNG:+ — the guest was silent for ${STALL}s}: $PASS passed, $NOVERDICT with no verdict${FAILED:+, $FAIL failed —$FAILED} (log: /tmp/ut-selftests.log) ==="
+    echo "=== selftests: the runner never finished${HUNG:+ — the guest was silent for ${STALL}s}: $PASS passed, $NOVERDICT with no verdict${FAILED:+, $FAIL failed —$FAILED} (log: ${TMPDIR:-/tmp}/ut-selftests.log) ==="
     exit 1
 fi
 
@@ -247,7 +247,7 @@ done
 RES="$RES" xargs -P "$NJOBS" -L 1 bash -c '
     t0=$SECONDS
     rc=0
-    QEMU_HTTPD_PORT=$0 bash "$2" >/tmp/ut-$1.log 2>&1 || rc=$?
+    QEMU_HTTPD_PORT=$0 bash "$2" >${TMPDIR:-/tmp}/ut-$1.log 2>&1 || rc=$?
     printf "%s|%s\n" "$rc" "$((SECONDS-t0))" > "$RES/$1"
 ' < "$PLAN"
 rm -f "$PLAN"
@@ -258,7 +258,7 @@ for entry in "${TIMED[@]}"; do
     PORT=$((PORT+1))
     t0=$SECONDS
     rc=0
-    QEMU_HTTPD_PORT=$PORT bash "$script" >/tmp/ut-$name.log 2>&1 || rc=1
+    QEMU_HTTPD_PORT=$PORT bash "$script" >${TMPDIR:-/tmp}/ut-$name.log 2>&1 || rc=1
     printf "%s|%s\n" "$rc" "$((SECONDS-t0))" > "$RES/$name"
 done
 DRIVEN+=("${TIMED[@]}")
@@ -280,18 +280,18 @@ for entry in "${DRIVEN[@]}"; do
         # reports what it MEASURED rather than a fixed sentence that stays true
         # after the measuring stops happening.
         case "$note" in
-            @*) label=$(eval "${note#@}" < /tmp/ut-$name.log | head -1 || true) ;;
+            @*) label=$(eval "${note#@}" < ${TMPDIR:-/tmp}/ut-$name.log | head -1 || true) ;;
         esac
         echo "PASS ($label, ${secs}s)"
         PASS=$((PASS+1))
     elif [ "$rc" = 2 ]; then
         # Exit 2 is a test saying it could not run here — the host offline,
         # say. Neither a pass nor a failure of the system, and said as such.
-        echo "NOT RUN ($(grep -m1 '^not run: ' /tmp/ut-$name.log | sed 's/^not run: //'))"
+        echo "NOT RUN ($(grep -m1 '^not run: ' ${TMPDIR:-/tmp}/ut-$name.log | sed 's/^not run: //'))"
         NOTRUN=$((NOTRUN+1)); NOTRAN="$NOTRAN $name"
     else
-        echo "FAIL  (see /tmp/ut-$name.log)"
-        grep -E "FAIL|panic:" /tmp/ut-$name.log | head -4 || true
+        echo "FAIL  (see ${TMPDIR:-/tmp}/ut-$name.log)"
+        grep -E "FAIL|panic:" ${TMPDIR:-/tmp}/ut-$name.log | head -4 || true
         FAIL=$((FAIL+1)); FAILED="$FAILED $name"
     fi
 done

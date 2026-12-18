@@ -48,8 +48,8 @@ source "$(dirname "$0")/portable.sh"
 FREQ=1000
 SECS=3
 PORT=17790
-WAV=/tmp/causticos-stream.wav
-LOG=/tmp/causticos-stream.log
+WAV=${TMPDIR:-/tmp}/causticos-stream.wav
+LOG=${TMPDIR:-/tmp}/causticos-stream.log
 SERVED=build/streamed.wav
 
 [ -f build/causticos.iso ] || { echo "build/causticos.iso missing"; exit 1; }
@@ -68,11 +68,11 @@ DISK=build/disk-stream.img
 # The server is on THIS machine. SLIRP presents the host as 10.0.2.2, which is
 # the only address the guest can reach without a forward — and the point of the
 # test is that the audio crosses a real socket, not a pipe.
-"$PY" scripts/http-server.py "$PORT" 120 >/tmp/stream-server.log 2>&1 &
+"$PY" scripts/http-server.py "$PORT" 120 >${TMPDIR:-/tmp}/stream-server.log 2>&1 &
 SRV=$!
 sleep 0.4
 
-MON=/tmp/causticos-stream-mon.$$
+MON=${TMPDIR:-/tmp}/causticos-stream-mon.$$
 rm -f "$WAV"
 QEMU_DISK="$DISK"
 QEMU_KVM=1

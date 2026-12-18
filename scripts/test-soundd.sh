@@ -34,8 +34,8 @@ cd "$(cd "$(dirname "$0")/.." && pwd)"
 
 source "$(dirname "$0")/portable.sh"
 
-WAV=/tmp/causticos-soundd.wav
-LOG=/tmp/causticos-soundd.log
+WAV=${TMPDIR:-/tmp}/causticos-soundd.wav
+LOG=${TMPDIR:-/tmp}/causticos-soundd.log
 MIXHZ=1000
 MIXHZ2=1500
 PREEMPTHZ=400
@@ -64,7 +64,7 @@ DISK=build/disk-soundd.img
 "$PY" scripts/mkroot.py --profile shell --img "$DISK" -q \
     --add build/mix.wav --add build/mix2.wav --add build/low.wav
 
-MON=/tmp/causticos-soundd-mon.$$
+MON=${TMPDIR:-/tmp}/causticos-soundd-mon.$$
 rm -f "$WAV"
 QEMU_DISK="$DISK"
 QEMU_KVM=1

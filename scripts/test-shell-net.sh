@@ -28,7 +28,7 @@ source "$(dirname "$0")/portable.sh"
 
 PORT=17781
 TLS_PORT=17784
-GOT=/tmp/shellnet-got.bin
+GOT=${TMPDIR:-/tmp}/shellnet-got.bin
 
 [ -f build/causticos.iso ] || { echo "build/causticos.iso missing — NOBOOT=1 scripts/run.sh"; exit 1; }
 [ -f userspace/build/wget.cse ] || { echo "userspace not built"; exit 1; }
@@ -49,13 +49,13 @@ DISK=build/disk-shell-net.img
 "$PY" scripts/mkroot.py --profile shell --img "$DISK" -q \
     --add "build/certs/ca.pem:/etc/ca.pem"
 
-"$PY" scripts/http-server.py "$PORT" 200 >/tmp/shellnet-srv.log 2>&1 &
+"$PY" scripts/http-server.py "$PORT" 200 >${TMPDIR:-/tmp}/shellnet-srv.log 2>&1 &
 SRV=$!
 "$PY" scripts/http-server.py "$TLS_PORT" 200 \
-    build/certs/srvchain.pem build/certs/srv.key >/tmp/shellnet-tls.log 2>&1 &
+    build/certs/srvchain.pem build/certs/srv.key >${TMPDIR:-/tmp}/shellnet-tls.log 2>&1 &
 SRV_TLS=$!
 
-MON=/tmp/causticos-shellnet-mon.$$
+MON=${TMPDIR:-/tmp}/causticos-shellnet-mon.$$
 LOG=$(mktemp)
 QEMU_DISK="$DISK"
 QEMU_KVM=1
@@ -191,7 +191,7 @@ type_line "wget -q -O /s.bin https://10.0.2.2:$TLS_PORT/f.bin"
 if ! wait_for_file s.bin 65536; then
     echo "FAIL: /s.bin never reached 65536 bytes on the disk"
     tr -d '\000' < "$LOG" | grep -E "shell:|netd:|panic|EXCEPTION" | tail -20
-    tail -5 /tmp/shellnet-tls.log
+    tail -5 ${TMPDIR:-/tmp}/shellnet-tls.log
     exit 1
 fi
 check_blob "https, same binary, 65536 bytes, every one correct"

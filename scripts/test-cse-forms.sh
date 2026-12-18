@@ -60,9 +60,9 @@ build_form() {
     local name="$1"; shift
     rm -f "$WORK/$name.cse" "$WORK/$name.cse.exe"
     if ! "$CAUSTIC_PATH" --target=caustic-x86_64 "$@" "$WORK/form.cst" \
-            -o "$WORK/$name.cse" >/tmp/cse-form-$name.log 2>&1; then
+            -o "$WORK/$name.cse" >${TMPDIR:-/tmp}/cse-form-$name.log 2>&1; then
         echo "FAIL: building $name" >&2
-        tail -5 /tmp/cse-form-$name.log >&2
+        tail -5 ${TMPDIR:-/tmp}/cse-form-$name.log >&2
         exit 1
     fi
     # A polyglot is named .cse.exe on purpose (Windows will not run it without
@@ -86,8 +86,8 @@ DISK=build/disk-cse-forms.img
 "$PY" scripts/mkroot.py --profile shell --img "$DISK" -q \
     --add "$PURE:/fpure.cse" --add "$COMPAT:/fcompat.cse" --add "$BUNDLE:/fbundle.cse"
 
-MON=/tmp/causticos-cseforms-mon.$$
-LOG=/tmp/causticos-cseforms.log
+MON=${TMPDIR:-/tmp}/causticos-cseforms-mon.$$
+LOG=${TMPDIR:-/tmp}/causticos-cseforms.log
 QEMU_DISK="$DISK"
 QEMU_KVM=1
 QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18086}"

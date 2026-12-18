@@ -28,7 +28,7 @@ CSE=userspace/build/linkt.cse
 IMG=build/test-link.img
 "$PY" scripts/mkroot.py --profile base --init linkt --img "$IMG" -q
 
-MON=/tmp/causticos-link-mon.$$
+MON=${TMPDIR:-/tmp}/causticos-link-mon.$$
 LOG=$(mktemp)
 QEMU_DISK="$IMG"
 QEMU_KVM=1

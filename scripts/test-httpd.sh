@@ -22,7 +22,7 @@ cd "$(cd "$(dirname "$0")/.." && pwd)"
 source "$(dirname "$0")/portable.sh"
 
 FWD=18081
-GOT=/tmp/httpd-got.bin
+GOT=${TMPDIR:-/tmp}/httpd-got.bin
 
 [ -f build/causticos.iso ] || { echo "build/causticos.iso missing"; exit 1; }
 [ -f userspace/build/httpd.cse ] || { echo "userspace not built"; exit 1; }
@@ -40,7 +40,7 @@ DISK=build/disk-httpd.img
 "$PY" scripts/mkroot.py --profile shell --img "$DISK" -q \
     --add "build/httpd-payload.bin:/served.bin"
 
-MON=/tmp/causticos-httpd-mon.$$
+MON=${TMPDIR:-/tmp}/causticos-httpd-mon.$$
 LOG=$(mktemp)
 QEMU_DISK="$DISK"
 QEMU_KVM=1

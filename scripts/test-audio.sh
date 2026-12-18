@@ -26,7 +26,7 @@ source "$(dirname "$0")/portable.sh"
 
 FREQ=1000
 SECONDS_OF_TONE=2
-WAV=/tmp/causticos-audio.wav
+WAV=${TMPDIR:-/tmp}/causticos-audio.wav
 TONE=build/tone.wav
 
 [ -f build/causticos.iso ] || { echo "build/causticos.iso missing"; exit 1; }
@@ -40,8 +40,8 @@ TONE=build/tone.wav
 DISK=build/disk-audio.img
 "$PY" scripts/mkroot.py --profile shell --add "$TONE:/tone.wav" --img "$DISK" -q
 
-MON=/tmp/causticos-audio-mon.$$
-LOG=/tmp/causticos-audio.log
+MON=${TMPDIR:-/tmp}/causticos-audio-mon.$$
+LOG=${TMPDIR:-/tmp}/causticos-audio.log
 rm -f "$WAV"
 QEMU_DISK="$DISK"
 QEMU_KVM=1
