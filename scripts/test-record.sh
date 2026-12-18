@@ -26,8 +26,8 @@ cd "$(cd "$(dirname "$0")/.." && pwd)"
 source "$(dirname "$0")/portable.sh"
 
 SECS=1
-GOT=/tmp/causticos-recorded.wav
-W=$(mktemp -d /tmp/causticos-rec.XXXXXX)
+GOT=${TMPDIR:-/tmp}/causticos-recorded.wav
+W=$(mktemp -d "${TMPDIR:-/tmp}"/causticos-rec.XXXXXX)
 SRC=$W/source.raw
 
 # The source: ten seconds, more than the guest will ask for, so it never runs
@@ -52,8 +52,8 @@ QEMU_SND_SOURCE="$SRC"
 DISK=build/disk-record.img
 "$PY" scripts/mkroot.py --profile shell --img "$DISK" -q
 
-MON=/tmp/causticos-rec-mon.$$
-LOG=/tmp/causticos-rec.log
+MON=${TMPDIR:-/tmp}/causticos-rec-mon.$$
+LOG=${TMPDIR:-/tmp}/causticos-rec.log
 QEMU_DISK="$DISK"
 QEMU_KVM=1
 QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18087}"
