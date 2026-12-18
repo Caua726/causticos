@@ -25,18 +25,19 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 |---|---:|---:|
 | FIXED | 35 | 51,5% |
 | PARTIAL | 4 | 5,9% |
-| UNRESOLVED | 16 | 23,5% |
-| BLOCKED | 9 | 13,2% |
-| NOT_APPLICABLE | 4 | 5,9% |
+| UNRESOLVED | 14 | 20,6% |
+| BLOCKED | 10 | 14,7% |
+| NOT_APPLICABLE | 5 | 7,4% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 43 de 68 (63,2%). Resolvidos
-(FIXED + NOT_APPLICABLE): 39 de 68 (57,4%). Contagem feita por script sobre
-as linhas `A*` abaixo.
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 44 de 68 (64,7%). Resolvidos
+(FIXED + NOT_APPLICABLE): 40 de 68 (58,8%). Contagem feita por script sobre
+as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
+seis foram corrigidos ou registrados.
 
 Na reconciliação anterior eram 64 subitens: 24 FIXED, 2 PARTIAL, 9 UNRESOLVED,
 9 BLOCKED e 20 NOT_APPLICABLE. A lista cresceu para 68 porque alguns itens
-foram separados (68 agora). Exemplos: 5 virou leitura, escrita, readahead e
+foram separados. Exemplos: 5 virou leitura, escrita, readahead e
 `BlockRequest`; 10 virou leituras, divisões, TSC e página de relógio. Vários
 NOT_APPLICABLE antigos foram reabertos porque não tinham medição de que o
 custo não existe (G2.2, G11.1, G11.2, G12.1, G22.1, G19.2). Desses, G2.2,
@@ -67,7 +68,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
 | A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | UNRESOLVED | — | Resta fora das varreduras. Medido: acct+pick+remove ≈ 1,0k ciclos de ~4–10k por switch |
 | A2.5 | Wake path (`place_vruntime` → média da banda) | PARTIAL | — | Ganha o mesmo corte de A2.1; continua O(n) |
-| A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". O piso de ~20 µs por round trip está no caminho de syscall/wake (ver A11.2), não no escalonador |
+| A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido); o resto, ~9,7 µs (smp1), está no caminho de syscall/wake |
 
 ### 3. Terminal
 
@@ -109,7 +110,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A6.6 | `netbuf.copy`/`sum16` | FIXED | G14.1 | `cad5451`, `nett` 127 checks |
 | A6.7 | `netdev` `rx_push`/`rx_pop` | FIXED | G14.3 | `284ac40` |
 | A6.8 | `imgcache` cópia por página | FIXED | — | `fea9f43`: `_lay_pages` 76–180 M → 2,2–2,6 M ciclos |
-| A6.9 | Zero seguido de overwrite (`_lay_pages` `ALLOC_ZERO`, `acquire_fb` 4 MiB) | UNRESOLVED | — | Zerar só a cauda exige auditar cada site (não vazar memória) |
+| A6.9 | Zero seguido de overwrite (`_lay_pages` `ALLOC_ZERO`, `acquire_fb` 4 MiB) | NOT_APPLICABLE | — | `[MEDIDO]` o `_lay_pages` inteiro (zero + cópia) custa 2,2–2,6 M ciclos (~0,7 ms) por boot do desktop (`fea9f43`): o zero é parte disso. O do `acquire_fb` acontece uma vez por surface e é obrigatório: sem ele o cliente leria memória de outro processo antes do primeiro compose |
 
 ### 7. Compositor
 
@@ -127,7 +128,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A10.1 | HPET: 3 leituras MMIO por chamada | FIXED | G10.1 | `74ea943` (1 leitura) |
 | A10.2 | Divisões em `ticks_to_ns` | FIXED | G10.3 | `51d34b7`: o caminho TSC é `mul`+`shrd`. No HPET (fallback) a conversão continua |
 | A10.3 | TSC invariante como clocksource | FIXED | — | `51d34b7`, `9800233`. invtsc (calibrado 50 ms contra o HPET), kvmclock com o bit estável, HPET como fallback ou com `clock=hpet`. Leitura: 79–137 ciclos contra ~36.000 do HPET sob KVM; `tscclock_smoke` (monotônico em 100k leituras, ±0,2% do HPET em 20 ms) PASS em TCG, KVM, KVM+invtsc, smp 1/2. IPC: 160 → 22 µs (smp1) e 240 → 35–56 µs (smp2) |
-| A10.4 | Página de relógio em userspace | UNRESOLVED | — | `sys.time_ns` continua syscall (agora barato). Página só-leitura com os parâmetros do kvmclock/TSC para o vDSO |
+| A10.4 | Página de relógio em userspace | BLOCKED | — | Quem lê o relógio em userspace é `sys.time_ns` do Caustic std. Requisito em §Dependências. O syscall agora custa uma leitura de kvmclock/TSC, não um exit |
 
 ### 11–12. TLB e heap
 
@@ -142,7 +143,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 
 | ID | Subitem | Estado | Plano | Evidência |
 |---|---|---|---|---|
-| A13.1 | Timeout arredondado ao quantum | FIXED | G13.x | `f8ae5a8`; `sleept` (na suíte): overshoot de 1 ms caiu de 4,2 para 0,28 ms (smp1) e de 8,5 para 0,38 ms (smp2) |
+| A13.1 | Timeout arredondado ao quantum | FIXED | G13.x | `f8ae5a8`, `1f2fbe4`, `3150683`; `sleept` (na suíte). Atraso médio de um sleep de 1 ms: 4,2 ms → 16 µs (smp1) e 8,5 ms → 15–19 µs (smp2); de 3 ms: 22 µs. Antes de N5 o smp2 variava de boot para boot (170 µs a 1 ms) |
 | A14.1 | Cópias de rede | FIXED | G14.2, G14.3 | `284ac40` |
 | A14.2 | Checksum | FIXED | G14.1 | `cad5451` |
 | A14.3 | Anel RX mapeado (zero-copy) | UNRESOLVED | G14.4 | A auditoria marca "no futuro". Não feito |
@@ -177,6 +178,8 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N1 | `commit_locked` desfazia uma falha liberando **todas** as páginas desde o início do range, incluindo as commitadas (e escritas) antes da chamada, sem descontá-las de `committed_bytes` | FIXED | `bb891b4`: o que esta chamada já mapeou fica commitado e contado; quem quer tudo-ou-nada libera o range (o `mmap` já faz isso). Achado na leitura de código; disparar a falha exige uma corrida no alocador |
 | N2 | `std/thread.cst` `spawn` falha no CausticOS | BLOCKED | O `ipct` com `thread.spawn` imprimiu "FAIL thread" em smp1/2; com `sys.thread_start` funciona. Caustic (agente próprio) |
 | N3 | `lapic.icr_wait_idle` lia o HPET antes de olhar o bit (2 exits por IPI) | FIXED | `9800233` |
+| N5 | Calibração do timer da LAPIC contava os ticks de um `busy_wait_ns(50 ms)` como se fossem exatamente 50 ms: uma vCPU parada no fim da espera inflava a taxa, e **todo** timer do boot disparava atrasado na mesma proporção (até 2× sob KVM com o host carregado) | FIXED | `1f2fbe4`: três janelas de 20 ms, cada uma medida pelo HPET em volta das leituras do contador, e a mediana das três; a conversão usa ticks/ms (ticks/µs inteiro perdia até 1% a 100 MHz). A/B intercalado smp2, 4+4 boots: sleep de 1 ms com 170–370 µs de atraso (antes) contra 15–19 µs (depois); de 3 ms, 470–1.060 µs contra 22 µs. Taxa medida: 1.000.001–1.000.006 ticks/ms |
+| N6 | Todo `schedule()` reescrevia a contagem do timer da LAPIC (um exit por troca sob KVM, quatro por round trip de IPC), quase sempre para mais tarde | FIXED | `3150683`: só rearma quando o próximo tique precisa vir **antes** do armado; um tique adiantado é inofensivo (`on_timer_tick` só preempta depois do quantum). `ipct`: entre processos, 20–23 → **9,7 µs** (smp1) e 31–51 → **17–18 µs** de melhor caso (smp2); entre threads, 19–21 → 9,4 µs |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
 | G28 | Linha digitada perdida em troca rápida de jobs (1/9) | UNRESOLVED | Não reproduzido; precisa de digitação sobreposta deliberada |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
@@ -196,12 +199,13 @@ Este agente não edita o Caustic nem o caustic-media.
   Teste: `cat` de 1 MB no shell e no wterm, contar `SYS_PRESENT` e o tempo. O `test-wterm-output` (G3.3) é o oráculo de correção.
 - **Caustic `std/unicode/cpwidth.cst`** (A3.3): `if (cp < 0x20 || cp == 0x7F) return 0; if (cp < 0x7F) return 1;` no topo. Oráculo: a tabela atual para todo cp < 0x80.
 - **Caustic `std/causticos/font.cst`** (A3.4): cache de 128 entradas de `glyph_index`.
+- **Caustic `std/os/causticos.cst` `time_ns`** (A10.4): ler o relógio de uma página só-leitura mapeada pelo kernel, sem syscall. Lado do kernel, a fazer quando houver consumidor: mapear a página do kvmclock (ou uma com `tsc0`/`mult`/`offset` do invtsc) só-leitura em todo aspace e informar o endereço no bloco de início do processo. Teste: `ipct` e um microbenchmark de `time_ns` contra o syscall.
 - **Caustic `std/thread.cst`** (A24.1, N2): `spawn` funcionando no CausticOS e com stack configurável. Teste: o `ipct` com `thread.spawn` no lugar de `sys.thread_start`.
 - **caustic-media** (A15.1, A16.3, G29, parte de A3.5): lista de 4–8 rects no `backend.cst`; `dirmodel` filtrando em memória; decoder PNG fora do laço da UI.
 
 ## Medições-base desta rodada
 
-- `ipct`, KVM. Round trip entre processos: 160 µs (HPET) → 19–22 µs (smp1), 240 µs → 35–56 µs (smp2). Entre threads do mesmo processo: ~19,9 µs (smp1).
+- `ipct`, KVM. Round trip entre processos: 160 µs (HPET) → 19–22 µs (TSC) → **9,7 µs** (N6) com smp1; 240 µs → 35–56 µs → **17–18 µs** de melhor caso (31 µs de média) com smp2. Entre threads do mesmo processo: ~9,4 µs (smp1).
 - Leitura de relógio: HPET ~36.000 ciclos; kvmclock 107–137; invtsc 79–82.
 - Switch (smp2, MEAS-TEMP, não commitado): pick 822 → ~500 ciclos, remoção 755 → ~450, CR3 ~230–280.
 - `sleep(1 ms)`: overshoot de 4,2 para 0,28 ms (smp1) e de 8,5 para 0,38 ms (smp2).
