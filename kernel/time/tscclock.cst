@@ -1,0 +1,242 @@
+// tscclock.cst — the monotonic clock off the TSC, when the TSC can be trusted.
+//
+// The HPET was the clock: every timer.current_time_ns() read its main counter
+// over MMIO. Under a hypervisor that read is an exit to the emulator, measured
+// at ~36 000 cycles (~10 µs) a read under KVM, and the scheduler and the
+// channel paths read the clock about seven times per IPC round trip — a third
+// of the 160–240 µs a message took between two processes. rdtsc is ~30 cycles
+// and never exits. Three sources, the first that holds:
+//
+//   invariant TSC   CPUID 8000_0007h EDX[8]: the counter runs at one rate in
+//                   every P/C-state. Its rate is measured against the HPET at
+//                   boot (50 ms) and kept as a 32.32 fixed-point multiplier.
+//                   This is the path on real hardware.
+//   kvmclock        under KVM, which hides invtsc from a guest that may move
+//                   (QEMU's `-cpu host`): the hypervisor publishes, in a page
+//                   the guest names with MSR_KVM_SYSTEM_TIME_NEW, a TSC stamp,
+//                   the system time at it and the TSC→ns scale. Used only with
+//                   PVCLOCK_TSC_STABLE_BIT, which says the one page is right on
+//                   every vcpu (the TSCs are synchronised) — so the boot cpu's
+//                   page serves them all, as Linux's vDSO does.
+//   HPET            otherwise, or with `clock=hpet` on the command line (for
+//                   an A/B, or a machine whose TSC misbehaves).
+//
+// Whichever is chosen is joined to the HPET's count at the moment of the
+// switch (an offset), so the clock does not jump. This module imports nothing
+// that imports the timer: it reaches wrmsr through smp_asm.s directly.
+use "hpet.cst" as hpet;
+use "pmm.cst" as pmm;
+use "random.cst" as random;
+use "serial.cst" as serial;
+use "util.cst" as util;
+
+let is i64 as MODE_HPET    with imut = 0;
+let is i64 as MODE_INVTSC  with imut = 1;
+let is i64 as MODE_KVMCLOCK with imut = 2;
+
+let is i64 as MSR_KVM_SYSTEM_TIME_NEW with imut = 0x4b564d01;
+let is i64 as KVM_FEATURE_CLOCKSOURCE2 with imut = 8;          // CPUID 4000_0001h EAX bit 3
+let is i64 as KVM_FEATURE_STABLE_BIT   with imut = 0x1000000;  // bit 24
+let is i64 as PVCLOCK_TSC_STABLE_BIT   with imut = 1;
+
+let is i64 as mode with mut = 0;
+let is i64 as offset with mut = 0;   // added to the raw reading
+let is i64 as tsc0 with mut = 0;     // invtsc: the reading the raw count starts from
+let is i64 as mult with mut = 0;     // invtsc: ns per tick, 32.32 fixed point
+let is i64 as pv with mut = 0;       // kvmclock: the page (HHDM)
+
+fn _rdtsc_into(out as *i64) as void {
+    asm("call clock_rdtsc_into\n");
+}
+fn _mulshr32_into(a as i64, b as i64, out as *i64) as void {
+    asm("call clock_mulshr32_into\n");
+}
+fn _wrmsr(msr as i64, value as i64) as void {
+    asm("call smp_wrmsr\n");
+}
+
+fn rdtsc() as i64 {
+    let is i64 as t with mut = 0;
+    _rdtsc_into(&t);
+    return t;
+}
+
+fn mulshr32(a as i64, b as i64) as i64 {
+    let is i64 as r with mut = 0;
+    _mulshr32_into(a, b, &r);
+    return r;
+}
+
+fn _u32(p as i64) as i64 { return cast(i64, *cast(*u32, p)) & 0xFFFFFFFF; }
+fn _u8(p as i64) as i64 { return cast(i64, *cast(*u8, p)) & 0xFF; }
+
+// kvmclock: pvclock_vcpu_time_info = { u32 version; u32 pad; u64 tsc_timestamp;
+// u64 system_time; u32 tsc_to_system_mul; s8 tsc_shift; u8 flags; u8 pad[2] }.
+// The hypervisor makes version odd while it writes; read until it is even and
+// unchanged around the fields.
+fn _kvm_raw() as i64 {
+    while (1 == 1) {
+        let is i64 as v = _u32(pv);
+        let is i64 as ts = *cast(*i64, pv + 8);
+        let is i64 as st = *cast(*i64, pv + 16);
+        let is i64 as mul = _u32(pv + 24);
+        let is i64 as sh with mut = _u8(pv + 28);
+        let is i64 as t = rdtsc();
+        let is i64 as v2 = _u32(pv);
+        if ((v & 1) == 0 && v == v2) {
+            if (sh >= 128) { sh = sh - 256; }
+            let is i64 as d with mut = t - ts;
+            if (d < 0) { d = 0; }
+            if (sh >= 0) { d = d << sh; } else { d = d >> (0 - sh); }
+            return st + mulshr32(d, mul);
+        }
+    }
+    return 0;
+}
+
+fn _tsc_raw() as i64 {
+    let is i64 as d with mut = rdtsc() - tsc0;
+    if (d < 0) { d = 0; }
+    return mulshr32(d, mult);
+}
+
+fn active() as i64 {
+    if (mode != MODE_HPET) { return 1; }
+    return 0;
+}
+
+fn now_ns() as i64 {
+    if (mode == MODE_KVMCLOCK) { return _kvm_raw() + offset; }
+    return _tsc_raw() + offset;
+}
+
+fn _cpuid(leaf as i64, regs as *i64) as void {
+    random.random_cpuid_into(leaf, 0, regs);
+}
+
+fn _has_invtsc() as i64 {
+    let is [4]i64 as r;
+    _cpuid(0x80000000, cast(*i64, &r[0]));
+    if ((r[0] & 0xFFFFFFFF) < 0x80000007) { return 0; }
+    _cpuid(0x80000007, cast(*i64, &r[0]));
+    if ((r[3] & 0x100) != 0) { return 1; }
+    return 0;
+}
+
+// CPUID 4000_0001h EAX when the hypervisor is KVM ("KVMKVMKVM\0\0\0"), else 0.
+fn _kvm_features() as i64 {
+    let is [4]i64 as r;
+    _cpuid(0x40000000, cast(*i64, &r[0]));
+    if ((r[1] & 0xFFFFFFFF) != 0x4b4d564b) { return 0; }   // "KVMK"
+    if ((r[2] & 0xFFFFFFFF) != 0x564b4d56) { return 0; }   // "VMKV"
+    if ((r[3] & 0xFFFFFFFF) != 0x0000004d) { return 0; }   // "M\0\0\0"
+    if ((r[0] & 0xFFFFFFFF) < 0x40000001) { return 0; }
+    _cpuid(0x40000001, cast(*i64, &r[0]));
+    return r[0] & 0xFFFFFFFF;
+}
+
+fn _say_mode() as void {
+    serial.print("tscclock: the clock is ", 23);
+    if (mode == MODE_INVTSC) {
+        serial.print("the invariant TSC, ", 19);
+        util.print_num(mulshr32(1000000000, mult));
+        serial.println(" ns per 1e9 ticks", 17);
+    } else if (mode == MODE_KVMCLOCK) {
+        serial.println("kvmclock (stable TSC)", 21);
+    } else {
+        serial.println("the HPET", 8);
+    }
+}
+
+// After hpet.init (the reference) and pmm (the kvmclock page), before the
+// LAPIC is calibrated and the other cpus start. force_hpet: `clock=hpet`.
+fn init(force_hpet as i64) as void {
+    mode = MODE_HPET;
+    if (hpet.available() == 0) { return; }
+    if (force_hpet != 0) {
+        serial.println("tscclock: clock=hpet on the command line", 40);
+        _say_mode();
+        return;
+    }
+    if (_has_invtsc() == 1) {
+        let is i64 as h0 = hpet.current_ns();
+        let is i64 as t0 = rdtsc();
+        while (hpet.current_ns() - h0 < 50000000) { asm(".byte 0xF3, 0x90\n"); }
+        let is i64 as h1 = hpet.current_ns();
+        let is i64 as t1 = rdtsc();
+        if (t1 > t0 && h1 > h0) {
+            mult = ((h1 - h0) << 32) / (t1 - t0);
+            tsc0 = rdtsc();
+            offset = hpet.current_ns() - _tsc_raw();
+            mode = MODE_INVTSC;
+            _say_mode();
+            return;
+        }
+    }
+    let is i64 as kf = _kvm_features();
+    if ((kf & KVM_FEATURE_CLOCKSOURCE2) != 0 && (kf & KVM_FEATURE_STABLE_BIT) != 0) {
+        let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_ZERO, cast(i32, 0), pmm.USAGE_KERNEL, cast(i32, 0));
+        if (pfn != pmm.PFN_NONE) {
+            let is i64 as phys = pmm.pfn_to_phys(pfn);
+            pv = pmm.phys_to_virt(phys);
+            _wrmsr(MSR_KVM_SYSTEM_TIME_NEW, phys | 1);
+            // The hypervisor fills the page before this vcpu runs again; a
+            // version still 0 or a page without the stable bit is not one to
+            // read from every cpu.
+            let is i64 as tries with mut = 0;
+            while (_u32(pv) == 0 && tries < 1000) { hpet.busy_wait_ns(10000); tries = tries + 1; }
+            if (_u32(pv) != 0 && (_u8(pv + 29) & PVCLOCK_TSC_STABLE_BIT) != 0) {
+                // The offset first: a reader that sees the new mode must
+                // already see the offset that joins it to the HPET.
+                offset = hpet.current_ns() - _kvm_raw();
+                mode = MODE_KVMCLOCK;
+                _say_mode();
+                return;
+            }
+            _wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
+            mode = MODE_HPET;
+            serial.println("tscclock: kvmclock without the stable bit; staying on the HPET", 62);
+        }
+    }
+    _say_mode();
+}
+
+// smoke: monotonic over a run of reads, and in step with the HPET over 20 ms.
+fn smoke() as void {
+    if (mode == MODE_HPET) {
+        serial.println("tscclock_smoke: PASS (the HPET is the clock; nothing to check)", 62);
+        return;
+    }
+    let is i64 as bad with mut = 0;
+    let is i64 as last with mut = now_ns();
+    let is i64 as c0 = rdtsc();
+    let is i64 as k with mut = 0;
+    while (k < 100000) {
+        let is i64 as v = now_ns();
+        if (v < last) { bad = bad + 1; }
+        last = v;
+        k = k + 1;
+    }
+    let is i64 as per_read = (rdtsc() - c0) / 100000;
+    let is i64 as h0 = hpet.current_ns();
+    let is i64 as n0 = now_ns();
+    hpet.busy_wait_ns(20000000);
+    let is i64 as h1 = hpet.current_ns();
+    let is i64 as n1 = now_ns();
+    let is i64 as dh = h1 - h0;
+    let is i64 as dn = n1 - n0;
+    let is i64 as diff with mut = dn - dh;
+    if (diff < 0) { diff = 0 - diff; }
+    // 0.2% of the interval, plus the HPET's own read time on each end.
+    let is i64 as tol = dh / 500 + 100000;
+    serial.print("tscclock_smoke: backwards=", 26); util.print_num(bad);
+    serial.print(" cycles/read=", 13); util.print_num(per_read);
+    serial.print(" hpet_ns=", 9); util.print_num(dh);
+    serial.print(" clock_ns=", 10); util.print_num(dn);
+    serial.println("", 0);
+    if (bad == 0 && diff <= tol) {
+        serial.println("tscclock_smoke: PASS", 20);
+    } else {
+        serial.println("tscclock_smoke: FAIL", 20);
+    }
+}

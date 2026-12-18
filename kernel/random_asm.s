@@ -117,3 +117,30 @@ memset_asm:
     .byte   0xFC                          # cld
     .byte   0xF3, 0xAA                    # rep stosb
     ret
+
+# The TSC clock (tscclock.cst).
+#
+# void clock_rdtsc_into(uint64_t *out /*rdi*/)
+# rdtsc after an lfence, so the reading is not hoisted above the loads that
+# precede it (the pvclock fields, read under their version number).
+.globl clock_rdtsc_into
+clock_rdtsc_into:
+    .byte   0x0F, 0xAE, 0xE8              # lfence
+    .byte   0x0F, 0x31                    # rdtsc            (edx:eax)
+    .byte   0x48, 0xC1, 0xE2, 0x20        # shl rdx, 32
+    .byte   0x48, 0x09, 0xD0              # or rax, rdx
+    .byte   0x48, 0x89, 0x07              # mov [rdi], rax
+    ret
+
+# void clock_mulshr32_into(uint64_t a /*rdi*/, uint64_t b /*rsi*/, uint64_t *out /*rdx*/)
+# *out = (a * b) >> 32 over the full 128-bit product: a tick count scaled by a
+# 32.32 fixed-point rate, which overflows 64 bits after a few milliseconds of
+# ticks if multiplied in 64.
+.globl clock_mulshr32_into
+clock_mulshr32_into:
+    .byte   0x49, 0x89, 0xD0              # mov r8, rdx      (mul clobbers rdx)
+    .byte   0x48, 0x89, 0xF8              # mov rax, rdi
+    .byte   0x48, 0xF7, 0xE6              # mul rsi          (rdx:rax = rax * rsi)
+    .byte   0x48, 0x0F, 0xAC, 0xD0, 0x20  # shrd rax, rdx, 32
+    .byte   0x49, 0x89, 0x00              # mov [r8], rax
+    ret
