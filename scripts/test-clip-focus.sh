@@ -72,7 +72,15 @@ def wait_for(prefix, count, seconds, why):
 
 wait_for('wm: ready', 1, tout, 'the desktop did not come up')
 # The launcher the desktop opens at start is the first process after it.
-wait_for('proc: created', len(lines('proc: created')) + 1, 30, 'the launcher did not start')
+# The launcher is the first process the WM starts once it is ready. Count the
+# processes created BEFORE the "wm: ready" line in the log, not the ones seen
+# when this loop noticed it: the WM may already have started the launcher and
+# the backdrop within the same poll, and waiting for one more then waited for
+# a process that never comes (test-tty-hold.sh had the same race).
+_log = serial().splitlines()
+_ready = next(i for i, l in enumerate(_log) if l.startswith('wm: ready'))
+_before = len([l for l in _log[:_ready] if l.startswith('proc: created')])
+wait_for('proc: created', _before + 1, 30, 'the launcher did not start')
 time.sleep(2)
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
