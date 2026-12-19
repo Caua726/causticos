@@ -23,15 +23,15 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 | Estado | Qtde | % |
 |---|---:|---:|
-| FIXED | 35 | 51,5% |
-| PARTIAL | 4 | 5,9% |
+| FIXED | 36 | 52,9% |
+| PARTIAL | 3 | 4,4% |
 | UNRESOLVED | 14 | 20,6% |
 | BLOCKED | 10 | 14,7% |
 | NOT_APPLICABLE | 5 | 7,4% |
 | **Total** | **68** | |
 
 Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 44 de 68 (64,7%). Resolvidos
-(FIXED + NOT_APPLICABLE): 40 de 68 (58,8%). Contagem feita por script sobre
+(FIXED + NOT_APPLICABLE): 41 de 68 (60,3%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
 
@@ -51,7 +51,7 @@ G11.2 e G22.1 foram corrigidos nesta rodada.
 |---|---|---|---|---|
 | A1.1 | Backdrop em meia resolução + mapa `x→sx` | UNRESOLVED | G1.2 | Muda o visual (nitidez). Precisa de decisão de produto; o objetivo proíbe mudança visual inaceitável |
 | A1.2 | Base estática + só a luz por quadro; parallax como offset no blit | UNRESOLVED | G1.2 | `horizon_ref_frame` não tem `only_lit`. Viável, mas exige oráculo de pixels do backdrop (golden por cena e tamanho) antes de mexer |
-| A1.3 | Região exposta do WM para o backdrop | PARTIAL | G1.2 | `c61a21b`: `_covered` mede a cobertura real (uma janela cobrindo a área de trabalho). Uma janela grande que não cobre tudo ainda paga 100% do backdrop. Falta o protocolo de retângulos expostos WM→backdrop |
+| A1.3 | Região exposta do WM para o backdrop | FIXED | G1.2 | `c61a21b` (`_covered` real), `bc90d82`, `b58e24b`. O compositor manda, a cada quadro do fundo, o retângulo envolvente do desktop exposto e o retângulo da maior janela opaca (as duas coisas que `desk_vis` já calculava). O horizonte não é desenhado sob a janela, e é desenhado inteiro a cada 0,5 s e quando o ponteiro move a cena: o escondido nunca fica mais velho que isso (a deriva sozinha é < 0,5 px). `scenet` (57 casos, na suíte) confere byte a byte que o recortado é igual ao inteiro e que fora do recorte nada muda; dois mutantes falham. `[MEDIDO]` `bench-desktop.sh` A/B na fase `window` (terminal no tamanho padrão): CPU do backdrop 374 → 225 ms/s (−40%), custo por quadro ~25 → ~12,7 ms, com mais quadros (14,9 → 17,7/s). Inspeção visual ao fechar a janela: o fade já desenha o fundo inteiro sob ela; sem emenda |
 | A1.4 | Troca R/B por palavra no `desk_blit` 1:1 | FIXED | G7.5 | `9e24797`, `4d07e2a`; `blitt` confere pixel a pixel (`e1c51c4`) |
 | A1.5 | Present direto do backdrop sem janelas | UNRESOLVED | — | Exige definir o dono do buffer e o tearing do scanout |
 | A1.6 | `_covered` congela o fundo com a janela em snap | FIXED | — | `c61a21b`; `test-snap-desk` falhou na base e passou 2/2 com a correção (`0beb425`, na suíte) |
@@ -181,7 +181,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N5 | Calibração do timer da LAPIC contava os ticks de um `busy_wait_ns(50 ms)` como se fossem exatamente 50 ms: uma vCPU parada no fim da espera inflava a taxa, e **todo** timer do boot disparava atrasado na mesma proporção (até 2× sob KVM com o host carregado) | FIXED | `1f2fbe4`: três janelas de 20 ms, cada uma medida pelo HPET em volta das leituras do contador, e a mediana das três; a conversão usa ticks/ms (ticks/µs inteiro perdia até 1% a 100 MHz). A/B intercalado smp2, 4+4 boots: sleep de 1 ms com 170–370 µs de atraso (antes) contra 15–19 µs (depois); de 3 ms, 470–1.060 µs contra 22 µs. Taxa medida: 1.000.001–1.000.006 ticks/ms |
 | N6 | Todo `schedule()` reescrevia a contagem do timer da LAPIC (um exit por troca sob KVM, quatro por round trip de IPC), quase sempre para mais tarde | FIXED | `3150683`: só rearma quando o próximo tique precisa vir **antes** do armado; um tique adiantado é inofensivo (`on_timer_tick` só preempta depois do quantum). `ipct`: entre processos, 20–23 → **9,7 µs** (smp1) e 31–51 → **17–18 µs** de melhor caso (smp2); entre threads, 19–21 → 9,4 µs |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
-| G28 | Linha digitada perdida em troca rápida de jobs (1/9) | UNRESOLVED | Não reproduzido; precisa de digitação sobreposta deliberada |
+| G28 | Linha digitada perdida em troca rápida de jobs (1/9) | NOT_APPLICABLE | `[MEDIDO]` Reproduzido 6 de 6: 12 linhas `seq … && touch /gN` digitadas em sequência pelo `sendkey` do monitor; da 6ª em diante saem embaralhadas (Shift preso). A causa é o harness. (1) Sem Enter, sem job nenhum, a linha também para em ~16 caracteres, e o anel do kernel não registra perda: os eventos não chegam ao guest. (2) Com 40 ms entre teclas, 12/12 linhas. (3) A mesma rajada por QMP `input-send-event` (4 ms por evento, ~60 caracteres/s, sem a fila com atraso do `sendkey`), com os jobs começando e terminando no meio: 12/12 linhas e 3.600/3.600 linhas no arquivo, 2 de 2. O shell e o kernel entregam rajadas inteiras; quem perde é a fila do `sendkey` do QEMU. Script em `build/night-tmp/g28.sh` |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
 
 G28 e G29 vêm do plano de 81 itens e não estão na tabela de 68.
