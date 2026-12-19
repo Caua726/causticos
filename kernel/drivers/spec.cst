@@ -21,6 +21,7 @@ use "util.cst" as util;
 use "driver.cst" as driver;
 use "ioapic.cst" as ioapic;
 use "platform.cst" as platform;
+use "cmdline.cst" as cmdline;
 
 // ============================================================
 // Match predicate kinds
@@ -68,6 +69,7 @@ struct Capabilities {
     portio_size as i64;
     mem_pool as *u8;
     mem_size as i64;
+    irq_msi as i64;      // 2 = the vector is the device's MSI-X, 1 = MSI, 0 = a line
 }
 
 // Phase 4 slice 2: each Implementation links a name (e.g. "NetworkController")
@@ -358,6 +360,40 @@ fn match_all() as void {
 // MMIO maps a bus BAR; IRQ routes a vector; DMA allocates device-addressable
 // pages; PORTIO records a validated x86 port range; MEMORY allocates a zeroed
 // kernel-heap buffer with no physical-contiguity guarantee.
+// A device that asks the bus for its line (req.p1 < 0) gets a vector of its
+// own through MSI-X or MSI when the bus and the device have them: no other
+// handler runs on its interrupts, and it runs on no one else's. 1 when done;
+// 0 leaves it to the line (no MSI, no free vector, `nomsi` on the command line).
+fn try_msi(b as *Binding, line_req as i64) as i64 {
+    if (line_req >= 0) { return 0; }
+    if (cmdline.nomsi() != 0) { return 0; }
+    let is *driver.Hardware as hw = b.hardware;
+    if (cast(i64, hw.bus) == 0) { return 0; }
+    if (cast(i64, hw.bus.setup_msi) == 0) { return 0; }
+    let is i64 as vector = ioapic.alloc_vector(48, 64);
+    if (vector < 0) { return 0; }
+    let is *Spec as s = b.spec;
+    // The handler is in place before the device can send anything.
+    if (cast(i64, s.on_irq) != 0) {
+        let is i32 as irc = driver.irq_register(hw, cast(u32, vector), cast(i32, 0),
+                                                s.on_irq, cast(*u8, b));
+        if (irc != driver.OK) { ioapic.release_vector(vector); return 0; }
+    }
+    let is i64 as kind = call(hw.bus.setup_msi, hw, vector, 0);
+    if (kind <= 0) {
+        if (cast(i64, s.on_irq) != 0) { driver.irq_unregister(hw, cast(u32, vector)); }
+        ioapic.release_vector(vector);
+        return 0;
+    }
+    b.caps.irq_vector = vector;
+    b.caps.irq_msi = kind;
+    if (kind == 2) { serial.print("spec: msi-x -> vector=", 22); }
+    else           { serial.print("spec: msi -> vector=", 20); }
+    util.print_num(vector);
+    serial.println("", 0);
+    return 1;
+}
+
 fn populate_caps(b as *Binding) as i32 {
     let is *Spec as s = b.spec;
     let is *driver.Hardware as hw = b.hardware;
@@ -377,6 +413,8 @@ fn populate_caps(b as *Binding) as i32 {
             if (mrc != driver.OK) { rollback_caps(b); return mrc; }
             b.caps.mmio = virt;
             b.caps.mmio_size = req.p2;
+        } else if (req.kind == CAP_IRQ && try_msi(b, req.p1) == 1) {
+            // A vector of its own, written by the device (try_msi).
         } else if (req.kind == CAP_IRQ) {
             // req.p1 = hardware IRQ line, or -1 for "ask the bus".
             // PCI stores the line in config register 0x3C; platform
@@ -499,6 +537,14 @@ fn rollback_caps(b as *Binding) as void {
     }
     if (b.caps.irq_vector != 0) {
         let is i64 as vector = b.caps.irq_vector;
+        // The device stops writing the vector before its handler goes.
+        if (b.caps.irq_msi != 0) {
+            let is *driver.Hardware as mh = b.hardware;
+            if (cast(i64, mh.bus) != 0 && cast(i64, mh.bus.disable_msi) != 0) {
+                call(mh.bus.disable_msi, mh);
+            }
+            b.caps.irq_msi = 0;
+        }
         driver.irq_unregister(b.hardware, cast(u32, vector));
         let is i32 as in_use with mut = 0;
         let is *Binding as other with mut = cast(*Binding, bindings);

@@ -11,6 +11,7 @@ use "heap.cst" as heap;
 use "spec.cst" as spec;
 use "serial.cst" as serial;
 use "util.cst" as util;
+use "platform.cst" as platform;
 
 let is i64 as CONFIG_ADDRESS = 0xCF8;
 let is i64 as CONFIG_DATA    = 0xCFC;
@@ -180,6 +181,129 @@ fn pci_clear_command_bits(hw as *driver.Hardware, bits as i64) as void {
     }
 }
 
+// ---- message-signalled interrupts ----
+//
+// A device on a shared INTx line makes every interrupt on that line run every
+// handler there, and each handler that finds nothing has still read its own
+// status register to find out — under a hypervisor that read is an exit, ~25k
+// cycles measured for the e1000 ICR and a virtio ISR. With MSI or MSI-X the
+// device writes its own vector: its handler alone runs, and a virtio device
+// does not even need the ISR read (virtio.vio_isr_read).
+
+let is i64 as CAP_MSI  = 0x05;
+let is i64 as CAP_MSIX = 0x11;
+
+// Config-space offset of the device's capability `id`, or 0.
+fn pci_cap_find(hw as *driver.Hardware, id as i64) as i64 {
+    let is *PciHardware as pd = cast(*PciHardware, hw);
+    let is i32 as b = cast(i32, pd.bus);
+    let is i32 as d = cast(i32, pd.dev);
+    let is i32 as f = cast(i32, pd.func);
+    if ((pci_config_read16(b, d, f, cast(i32, 0x06)) & 0x10) == 0) { return 0; }
+    let is i64 as cap with mut = pci_config_read8(b, d, f, cast(i32, 0x34)) & 0xFC;
+    let is i64 as guard with mut = 0;
+    while (cap != 0 && guard < 48) {
+        if (pci_config_read8(b, d, f, cast(i32, cap)) == id) { return cap; }
+        cap = pci_config_read8(b, d, f, cast(i32, cap + 1)) & 0xFC;
+        guard = guard + 1;
+    }
+    return 0;
+}
+
+// 1 when the device's MSI-X is enabled (its virtio transport then routes each
+// queue to a table entry instead of the ISR).
+fn pci_msix_on(hw as *driver.Hardware) as i64 {
+    let is *PciHardware as pd = cast(*PciHardware, hw);
+    let is i64 as x = pci_cap_find(hw, CAP_MSIX);
+    if (x == 0) { return 0; }
+    let is i64 as dw = pci_config_read32(cast(i32, pd.bus), cast(i32, pd.dev),
+                                         cast(i32, pd.func), cast(i32, x));
+    if (((dw >> 16) & 0x8000) != 0) { return 1; }
+    return 0;
+}
+
+// Every message of the device to `vector` on LAPIC `dest`. MSI-X first (one
+// vector for all its table entries), then MSI (one message). 2 = MSI-X,
+// 1 = MSI, 0 = neither. Enabling either takes the device off its INTx pin
+// (PCI 3.0 §6.8), so the line is not touched.
+fn pci_setup_msi(hw as *driver.Hardware, vector as i64, dest as i64) as i64 {
+    let is *PciHardware as pd = cast(*PciHardware, hw);
+    let is i32 as b = cast(i32, pd.bus);
+    let is i32 as d = cast(i32, pd.dev);
+    let is i32 as f = cast(i32, pd.func);
+    let is i64 as addr = platform.msi_address(dest);
+    let is i64 as data = platform.msi_data(vector);
+    // A message is a memory write the device makes: without Bus Master
+    // Enable it never leaves the device (QEMU drops it the same way), and a
+    // driver that only did INTx never needed the bit for its interrupts.
+    if (pci_cap_find(hw, CAP_MSIX) != 0 || pci_cap_find(hw, CAP_MSI) != 0) {
+        pci_set_command_bits(hw, 0x04);
+    }
+    let is i64 as x = pci_cap_find(hw, CAP_MSIX);
+    if (x != 0) {
+        let is i64 as dw = pci_config_read32(b, d, f, cast(i32, x));
+        let is i64 as n = ((dw >> 16) & 0x7FF) + 1;
+        let is i64 as tbl = pci_config_read32(b, d, f, cast(i32, x + 4));
+        let is i64 as bir = tbl & 7;
+        let is i64 as off = tbl & 0xFFFFFFF8;
+        let is i64 as bar_phys with mut = 0;
+        if (bir <= 5 && pci_get_bar_info(hw, bir, &bar_phys) == 0 && bar_phys != 0) {
+            let is i64 as phys = bar_phys + off;
+            let is i64 as page = phys & (0 - 4096);
+            let is *u8 as va with mut = cast(*u8, 0);
+            let is i32 as rc = driver.mmio_map(hw, cast(u64, page), cast(u64, phys - page + n * 16),
+                                               cast(u32, 0), &va);
+            if (rc == driver.OK) {
+                let is *u32 as e = cast(*u32, cast(i64, va) + (phys - page));
+                let is i64 as i with mut = 0;
+                while (i < n) {
+                    e[i * 4 + 0] = cast(u32, addr & 0xFFFFFFFF);
+                    e[i * 4 + 1] = cast(u32, 0);
+                    e[i * 4 + 2] = cast(u32, data);
+                    e[i * 4 + 3] = cast(u32, 0);          // unmasked
+                    i = i + 1;
+                }
+                // Enable (bit 15), function mask clear (bit 14).
+                let is i64 as ctl = (((dw >> 16) | 0x8000) & (0xFFFF - 0x4000));
+                pci_config_write32(b, d, f, cast(i32, x), (dw & 0xFFFF) | (ctl << 16));
+                return 2;
+            }
+        }
+    }
+    let is i64 as m = pci_cap_find(hw, CAP_MSI);
+    if (m == 0) { return 0; }
+    let is i64 as mdw = pci_config_read32(b, d, f, cast(i32, m));
+    let is i64 as mctl = (mdw >> 16) & 0xFFFF;
+    pci_config_write32(b, d, f, cast(i32, m + 4), addr);
+    if ((mctl & 0x80) != 0) {                         // 64-bit address
+        pci_config_write32(b, d, f, cast(i32, m + 8), 0);
+        pci_config_write32(b, d, f, cast(i32, m + 12), data);
+    } else {
+        pci_config_write32(b, d, f, cast(i32, m + 8), data);
+    }
+    // One message (Multiple Message Enable = 0), enable (bit 0).
+    let is i64 as nctl = (mctl & (0xFFFF - 0x70)) | 1;
+    pci_config_write32(b, d, f, cast(i32, m), (mdw & 0xFFFF) | (nctl << 16));
+    return 1;
+}
+
+fn pci_disable_msi(hw as *driver.Hardware) as void {
+    let is *PciHardware as pd = cast(*PciHardware, hw);
+    let is i32 as b = cast(i32, pd.bus);
+    let is i32 as d = cast(i32, pd.dev);
+    let is i32 as f = cast(i32, pd.func);
+    let is i64 as x = pci_cap_find(hw, CAP_MSIX);
+    if (x != 0) {
+        let is i64 as dw = pci_config_read32(b, d, f, cast(i32, x));
+        pci_config_write32(b, d, f, cast(i32, x), dw & (0xFFFFFFFF - (0x8000 << 16)));
+    }
+    let is i64 as m = pci_cap_find(hw, CAP_MSI);
+    if (m != 0) {
+        let is i64 as mdw = pci_config_read32(b, d, f, cast(i32, m));
+        pci_config_write32(b, d, f, cast(i32, m), mdw & (0xFFFFFFFF - (1 << 16)));
+    }
+}
+
 fn pci_enable_bus_master(hw as *driver.Hardware) as void {
     pci_set_command_bits(hw, 0x06);   // Memory Space Enable | Bus Master Enable
 }
@@ -302,6 +426,8 @@ fn register() as void {
     pci_bt.get_match_field = fn_ptr(pci_get_match_field);
     pci_bt.get_bar_info = fn_ptr(pci_get_bar_info);
     pci_bt.get_irq_line = fn_ptr(pci_get_irq_line);
+    pci_bt.setup_msi = fn_ptr(pci_setup_msi);
+    pci_bt.disable_msi = fn_ptr(pci_disable_msi);
     driver.bus_register(&pci_bt);
 
     pci_bi0.base.bus = &pci_bt;
