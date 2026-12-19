@@ -24,14 +24,14 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 | Estado | Qtde | % |
 |---|---:|---:|
 | FIXED | 40 | 58,8% |
-| PARTIAL | 4 | 5,9% |
+| PARTIAL | 2 | 2,9% |
 | UNRESOLVED | 7 | 10,3% |
 | BLOCKED | 10 | 14,7% |
-| NOT_APPLICABLE | 7 | 10,3% |
+| NOT_APPLICABLE | 9 | 13,2% |
 | **Total** | **68** | |
 
 Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 51 de 68 (75,0%). Resolvidos
-(FIXED + NOT_APPLICABLE): 47 de 68 (69,1%). Contagem feita por script sobre
+(FIXED + NOT_APPLICABLE): 49 de 68 (72,1%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
 
@@ -63,11 +63,11 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 
 | ID | Subitem | Estado | Plano | Evidência / próximo passo |
 |---|---|---|---|---|
-| A2.1 | `band_avg_vruntime`/`update_band_min_vruntime` O(n) com `thr_get` por nó | PARTIAL | G2.2 | `3adf5e9`: a varredura lê a Thread pelo nó, sem hash nem preempt por nó. `pick` caiu de 822 para ~500 ciclos por switch (3 execuções, smp2). Continua O(n); a árvore aumentada (`sum_w`/`sum_wv`) não foi feita |
+| A2.1 | `band_avg_vruntime`/`update_band_min_vruntime` O(n) com `thr_get` por nó | NOT_APPLICABLE | G2.2 | `3adf5e9` tirou o hash e o preempt por nó (a varredura lê a Thread pelo nó; `pick` 822 → ~500 ciclos). A árvore aumentada (`sum_w`/`sum_wv`) não compensa: `[MEDIDO]` contador temporário em `band_avg_vruntime`, desktop smp2 (boot + 5 fases do `bench-desktop`, ~60 s): 53.666 chamadas percorreram 36.637 nós, **0,68 por chamada**, máximo 4 (0 nós: 22.107; 1: 26.660; 2: 4.725; 3: 167; 4: 6). Manter somas incrementais custaria trabalho em todo insert/remove para poupar menos de uma leitura de nó |
 | A2.2 | `rb_find_by_val` O(n) na remoção | FIXED | G2.2 | `7d30a1a`: nó embutido na Thread, remoção sem busca. `rlrem` caiu de 755 para ~450 ciclos. `rb_smoke` (200 nós, invariantes a cada passo) passa e falha com um mutante (fixup removido) |
 | A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
 | A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | FIXED | — | `08196d5`: `PerCpu.current_ptr` (gs:0xC8, conferido em `check_offsets`), mantido pelo `set_current_tid`. A thread acha o próprio registro com um load via gs e confere o `tid` dentro dele. `[MEDIDO]` ~287 chamadas de `thread_ptr` por round trip de IPC, a maioria para a própria thread; `ipct` smp1, melhor caso: 9,68–9,77 → 9,28–9,31 µs (−4%). A tabela de tids continua para as outras threads |
-| A2.5 | Wake path (`place_vruntime` → média da banda) | PARTIAL | — | Ganha o mesmo corte de A2.1; continua O(n) |
+| A2.5 | Wake path (`place_vruntime` → média da banda) | NOT_APPLICABLE | — | A mesma varredura de A2.1, com a mesma medida: 0,68 nó por chamada, máximo 4 |
 | A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido); o resto, ~9,7 µs (smp1), está no caminho de syscall/wake |
 
 ### 3. Terminal
