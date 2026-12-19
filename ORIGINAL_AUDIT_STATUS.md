@@ -23,15 +23,15 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 | Estado | Qtde | % |
 |---|---:|---:|
-| FIXED | 36 | 52,9% |
+| FIXED | 38 | 55,9% |
 | PARTIAL | 3 | 4,4% |
-| UNRESOLVED | 14 | 20,6% |
+| UNRESOLVED | 10 | 14,7% |
 | BLOCKED | 10 | 14,7% |
-| NOT_APPLICABLE | 5 | 7,4% |
+| NOT_APPLICABLE | 7 | 10,3% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 44 de 68 (64,7%). Resolvidos
-(FIXED + NOT_APPLICABLE): 41 de 68 (60,3%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 48 de 68 (70,6%). Resolvidos
+(FIXED + NOT_APPLICABLE): 45 de 68 (66,2%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
 
@@ -66,7 +66,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A2.1 | `band_avg_vruntime`/`update_band_min_vruntime` O(n) com `thr_get` por nó | PARTIAL | G2.2 | `3adf5e9`: a varredura lê a Thread pelo nó, sem hash nem preempt por nó. `pick` caiu de 822 para ~500 ciclos por switch (3 execuções, smp2). Continua O(n); a árvore aumentada (`sum_w`/`sum_wv`) não foi feita |
 | A2.2 | `rb_find_by_val` O(n) na remoção | FIXED | G2.2 | `7d30a1a`: nó embutido na Thread, remoção sem busca. `rlrem` caiu de 755 para ~450 ciclos. `rb_smoke` (200 nós, invariantes a cada passo) passa e falha com um mutante (fixup removido) |
 | A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
-| A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | UNRESOLVED | — | Resta fora das varreduras. Medido: acct+pick+remove ≈ 1,0k ciclos de ~4–10k por switch |
+| A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | FIXED | — | `08196d5`: `PerCpu.current_ptr` (gs:0xC8, conferido em `check_offsets`), mantido pelo `set_current_tid`. A thread acha o próprio registro com um load via gs e confere o `tid` dentro dele. `[MEDIDO]` ~287 chamadas de `thread_ptr` por round trip de IPC, a maioria para a própria thread; `ipct` smp1, melhor caso: 9,68–9,77 → 9,28–9,31 µs (−4%). A tabela de tids continua para as outras threads |
 | A2.5 | Wake path (`place_vruntime` → média da banda) | PARTIAL | — | Ganha o mesmo corte de A2.1; continua O(n) |
 | A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido); o resto, ~9,7 µs (smp1), está no caminho de syscall/wake |
 
@@ -96,7 +96,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A5.1 | Leitura: clusters contíguos numa requisição | FIXED | G5.1 | `b550fdd`; `test-fs-read` byte a byte (PASS de novo nesta rodada) |
 | A5.2 | Escrita: run contíguo num comando | FIXED | G5.4 | `3e236c3` |
 | A5.3 | Readahead assíncrono com os vários slots do AHCI | UNRESOLVED | — | `run_sync` usa um slot. Viável; precisa de fila de requisições por arquivo e invalidação |
-| A5.4 | `BlockRequest` alocado por requisição em `io.run_sync` | UNRESOLVED | — | Com A5.1 há ~1 requisição por 64 KiB em vez de 128; o `kmalloc` restante é pequeno, mas não foi medido |
+| A5.4 | `BlockRequest` alocado por requisição em `io.run_sync` | NOT_APPLICABLE | — | `[MEDIDO]` com A5.1 sobra ~1 requisição por 64 KiB contíguos, e o heap inteiro (todas as alocações do kernel) recebe ≤ ~340 aquisições/s no desktop, sem contenção (A12.1). Um `kmalloc`/`kfree` de ~100 ciclos por requisição de disco não aparece |
 
 ### 6. Cópias e zeros byte a byte
 
@@ -136,7 +136,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 |---|---|---|---|---|
 | A11.1 | `CR4.PGE` + `PTE_GLOBAL` nos mapeamentos estáticos do kernel | FIXED | G11.2 | `e8d914a`: HHDM e imagem do kernel (1.729 folhas); a janela kvmap fica de fora (shootdown por reload de CR3). `nopge` desliga. A/B smp1, 8+8 execuções: melhor 20,3–22,4 µs contra 21,1–28,6 µs, mediana −4% |
 | A11.2 | PCID | UNRESOLVED | G11.1 | Teto medido, smp1 em 4 boots: entre processos 9,68–9,77 µs, entre threads do mesmo processo 9,38–9,63 µs. Com páginas globais (A11.1), CR3+TLB valem ≤ 0,3 µs (~3%) por round trip. Antes de N6 eram ~2 µs de 22. Viável, mas o ganho máximo é esse |
-| A12.1 | `heap_lock` global → magazines por CPU | UNRESOLVED | G12.1 | O caminho de switch não aloca mais (A2.3); falta medir contenção em SMP |
+| A12.1 | `heap_lock` global → magazines por CPU | NOT_APPLICABLE | G12.1 | `[MEDIDO]` contadores temporários no `hirq_save`. Desktop smp2 por ~60 s (boot + as 5 fases do `bench-desktop`): 20.372 aquisições, **2** encontraram o lock ocupado, 1.221 ciclos de espera no total. IPC (10.000 round trips smp2): 612 aquisições, 0 contenção. O caminho de switch e o de canal não alocam (A2.3); magazines por CPU não teriam o que tirar |
 | A12.2 | Alocação no caminho de switch | FIXED | G2.1 | = A2.3 (`7d30a1a`) |
 
 ### 13–18
@@ -168,7 +168,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A24.1 | 2 MiB de stack commitados por thread (`std/thread.cst`) | BLOCKED | G24.2 | Caustic. Veja N2: no CausticOS o `thread.spawn` nem funciona |
 | A25.1 | Backbuffer limitado a 4 MiB (1080p cortado em 546 linhas) | FIXED | G20.4 | `777d40c` |
 | A25.2 | `wp_row[2048]` | FIXED | G25.1 | `632408b` |
-| A25.3 | Arrays fixos de 80 no WM / `MAX_WIN = 64` | UNRESOLVED | — | Latente. Não é bug com os limites de hoje |
+| A25.3 | Arrays fixos de 80 no WM / `MAX_WIN = 64` | FIXED | — | `5a05e53`, `30127bc`: hoje o conjunto de poll tem 1 + 64 + 1 + 10 = 76 ≤ 80. O WM agora confere isso ao iniciar e para com uma mensagem, em vez de escrever além de `pe`/`pmap`, se `MAX_WIN` ou as watches crescerem |
 | A26.1 | Log serial no boot | NOT_APPLICABLE | G26.1 | `[MEDIDO]` 23,5 ms em 43 s de boot (0,05%) |
 
 ## Achados novos (fora dos 26)
