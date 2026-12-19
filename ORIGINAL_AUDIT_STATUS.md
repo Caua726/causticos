@@ -23,15 +23,15 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 | Estado | Qtde | % |
 |---|---:|---:|
-| FIXED | 38 | 55,9% |
+| FIXED | 40 | 58,8% |
 | PARTIAL | 3 | 4,4% |
-| UNRESOLVED | 10 | 14,7% |
+| UNRESOLVED | 8 | 11,8% |
 | BLOCKED | 10 | 14,7% |
 | NOT_APPLICABLE | 7 | 10,3% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 48 de 68 (70,6%). Resolvidos
-(FIXED + NOT_APPLICABLE): 45 de 68 (66,2%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 50 de 68 (73,5%). Resolvidos
+(FIXED + NOT_APPLICABLE): 47 de 68 (69,1%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
 
@@ -158,9 +158,9 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 
 | ID | Subitem | Estado | Plano | Evidência |
 |---|---|---|---|---|
-| A19.1 | MSI/MSI-X por dispositivo | UNRESOLVED | G19.2 | O status antigo dizia BLOCKED, mas o QEMU expõe MSI no e1000e/AHCI/HDA; é viável. Falta medir IRQ compartilhada sob carga mista |
+| A19.1 | MSI/MSI-X por dispositivo | FIXED | G19.2 | `d18c512`. O barramento PCI ganhou `setup_msi`/`disable_msi`: MSI-X primeiro (todas as entradas da tabela num vetor), depois MSI (uma mensagem); o `spec` dá um vetor próprio a quem pede `irq: auto` e cai para a linha se não houver MSI, vetor livre ou com `nomsi` no cmdline. O virtio com MSI-X configura `msix_config` e `queue_msix_vector` (confere a leitura de volta) e deixa de ler o ISR. No q35: vnet, vtablet e vsnd em MSI-X, AHCI e HDA em MSI, e1000 (82540EM, sem MSI) sozinho na linha 11. `[MEDIDO]` ciclos por handler no `fs-read` sob KVM: antes, cada IRQ de disco rodava AHCI (~143k) + vnet (~25,5k) + e1000 (~25,5k) ≈ 194k ciclos; o vsnd pagava ~3,9k do vtablet por IRQ. Depois, o AHCI roda sozinho (~128k por IRQ, 5 acessos MMIO que o §10.1.2 exige), **−34% por IRQ de disco**. Ver N7 |
 | A20.1 | Páginas de 2 MiB para blocos grandes | UNRESOLVED | G20.1 | Backbuffer/surfaces. Exige alinhamento e unmap/free de PDE |
-| A20.2 | `vmm_map_page` desce a árvore por página | UNRESOLVED | G11.3 | Os chamadores quentes mapeiam uma página por vez (`back_anon_page`, `mmap_pages`, `kvmap`), então o ganho real exige uma API de mapeamento em lote por tabela-folha. Custo: 3 leituras de tabela por página, contra 4 KiB zerados por página |
+| A20.2 | `vmm_map_page` desce a árvore por página | FIXED | G11.3 | `ce19c26`: `commit_locked` já achava a tabela-folha uma vez por 2 MiB para conferir o que estava mapeado; agora escreve cada PTE nela (`vmm.leaf_set`, `back_anon_leaf`) e só faz a descida completa na primeira página de uma folha que ainda não existe. `[MEDIDO]` `mmap` de 64 MiB repetido 6× por boot, A/B intercalado 2+2 boots KVM smp1 (10 amostras quentes de cada): mediana **~780 → ~680 ns por página (−13%)**. O resto é zerar 4 KiB |
 | A20.3 | `commit_locked`: duas caminhadas por página | FIXED | — | `bb891b4`: cobertura por VMA, uma descida por 2 MiB. Veja N1 |
 | A21.1 | Buffer de escrita único no VFS | NOT_APPLICABLE | G21.1 | `[MEDIDO]` 30.139 writes → 49 flushes (615:1); a troca de arquivo só acontece entre comandos |
 | A22.1 | `fs_lock` durante a leitura inteira | FIXED | G22.1 | `1d10ff7`: o lock é tomado a cada 64 KiB; `test-fs-read` PASS, `vfs.test` PASS |
@@ -180,6 +180,9 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N3 | `lapic.icr_wait_idle` lia o HPET antes de olhar o bit (2 exits por IPI) | FIXED | `9800233` |
 | N5 | Calibração do timer da LAPIC contava os ticks de um `busy_wait_ns(50 ms)` como se fossem exatamente 50 ms: uma vCPU parada no fim da espera inflava a taxa, e **todo** timer do boot disparava atrasado na mesma proporção (até 2× sob KVM com o host carregado) | FIXED | `1f2fbe4`: três janelas de 20 ms, cada uma medida pelo HPET em volta das leituras do contador, e a mediana das três; a conversão usa ticks/ms (ticks/µs inteiro perdia até 1% a 100 MHz). A/B intercalado smp2, 4+4 boots: sleep de 1 ms com 170–370 µs de atraso (antes) contra 15–19 µs (depois); de 3 ms, 470–1.060 µs contra 22 µs. Taxa medida: 1.000.001–1.000.006 ticks/ms |
 | N6 | Todo `schedule()` reescrevia a contagem do timer da LAPIC (um exit por troca sob KVM, quatro por round trip de IPC), quase sempre para mais tarde | FIXED | `3150683`: só rearma quando o próximo tique precisa vir **antes** do armado; um tique adiantado é inofensivo (`on_timer_tick` só preempta depois do quantum). `ipct`: entre processos, 20–23 → **9,7 µs** (smp1) e 31–51 → **17–18 µs** de melhor caso (smp2); entre threads, 19–21 → 9,4 µs |
+| N7 | vnet e vtablet faziam DMA (os anéis virtio) sem nunca ligar Bus Master Enable | FIXED | `d18c512`: `vio_setup` liga o BME para todo virtio, e `pci_setup_msi` liga antes de habilitar MSI/MSI-X. Funcionava por acaso: sem `VIRTIO_F_IOMMU_PLATFORM` o QEMU acessa o anel sem o espaço de bus master, mas a mensagem MSI passa por ele. Achado porque, com MSI-X, o tablet parou: o QEMU mostrava `used-idx=60` com tabela e PBA certos e nenhuma interrupção (`clipfocus`, `ttyhold`, `snapdesk` falharam). Em hardware real o anel também falharia |
+| N8 | O handler do AHCI custa ~128k ciclos por IRQ sob KVM | Registro | São 5 acessos MMIO (HBA_IS, PxIS lido e escrito, HBA_IS escrito, PxCI na colheita), cada um um exit para o QEMU. A ordem é a que o AHCI §10.1.2 pede; é custo do dispositivo emulado. Um controlador com virtio-blk evitaria |
+| N9 | QEMU 11.1.3: `x-query-virtio-status` aborta o processo (`visit_start_struct: Assertion ... failed`) | Registro | Bug do QEMU (comando de depuração), visto ao investigar N7. `x-query-virtio-queue-status` funciona |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
 | G28 | Linha digitada perdida em troca rápida de jobs (1/9) | NOT_APPLICABLE | `[MEDIDO]` Reproduzido 6 de 6: 12 linhas `seq … && touch /gN` digitadas em sequência pelo `sendkey` do monitor; da 6ª em diante saem embaralhadas (Shift preso). A causa é o harness. (1) Sem Enter, sem job nenhum, a linha também para em ~16 caracteres, e o anel do kernel não registra perda: os eventos não chegam ao guest. (2) Com 40 ms entre teclas, 12/12 linhas. (3) A mesma rajada por QMP `input-send-event` (4 ms por evento, ~60 caracteres/s, sem a fila com atraso do `sendkey`), com os jobs começando e terminando no meio: 12/12 linhas e 3.600/3.600 linhas no arquivo, 2 de 2. O shell e o kernel entregam rajadas inteiras; quem perde é a fila do `sendkey` do QEMU. Script em `build/night-tmp/g28.sh` |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
