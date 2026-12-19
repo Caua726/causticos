@@ -83,11 +83,12 @@ struct Fat32Volume {
     scratch_virt       as i64;
     clus_scratch_virt  as i64;
 
-    // The one-sector FAT cache (see below). A sector index means nothing
-    // without the volume it was read from, so the cache is the volume's.
+    // The FAT cache, a page of the FAT (see below). A sector index means
+    // nothing without the volume it was read from, so the cache is the volume's.
     fat_cache_virt     as i64;
-    fat_cache_sec      as i64;   // sector index within a FAT; -1 = empty
-    fat_cache_dirty    as i64;   // changed since it was last written out
+    fat_cache_sec      as i64;   // first sector it holds, within a FAT; -1 = empty
+    fat_cache_n        as i64;   // how many sectors it holds from there
+    fat_cache_dirty    as i64;   // bit i: sector fat_cache_sec+i changed since written out
     fat_batch          as i64;   // open fat_batch_begin()s on this volume
 
     chain_gen          as i64;   // bumped per freed cluster; see "Chain cursors"
@@ -136,11 +137,13 @@ let is *Fat32Volume as root_vol with mut;
 // it, and the memory breakdown that reads it only wants a current figure.
 let is i64 as volumes_mounted with mut = 0;
 
-// The FAT cache (Fat32Volume.fat_cache_*), one sector per volume. fat_read hit
-// the disk on EVERY chain step, so a 1000-cluster file walk was 1000 disk reads
-// — and chain walks re-run per write flush. One FAT sector holds 128 entries (= 128 consecutive clusters),
-// so caching it serves a sequential walk almost entirely from RAM (~128x fewer
-// FAT reads).
+// The FAT cache (Fat32Volume.fat_cache_*), one page of the FAT per volume.
+// fat_read hit the disk on EVERY chain step, so a 1000-cluster file walk was
+// 1000 disk reads — and chain walks re-run per write flush. It then held one
+// sector, 128 entries: a seek into a 2 MiB file of 512-byte clusters walked
+// ~2000 entries from the head and missed ~18 times, one disk command each
+// (~1.4 ms per 4 KiB read, measured). The page it already had room for holds
+// eight sectors, 1024 entries, read in one command.
 //
 // The cached sector is the truth: fat_write changes the entry in it and
 // writes the sector out to every FAT copy from there. It used to read and
@@ -546,36 +549,60 @@ fn fat_read(v as *Fat32Volume, cluster as i64) as i64 {
     if (cluster >= v.cluster_count + 2) { return 0 - 1; }
     let is i64 as byte_off = cluster * 4;
     if (fat_cache_load(v, byte_off / v.bytes_per_sector) != 0) { return 0 - 1; }
-    return read_u32(cast(*u8, v.fat_cache_virt), byte_off % v.bytes_per_sector) & 0x0FFFFFFF;
+    return read_u32(cast(*u8, v.fat_cache_virt), fat_cache_off(v, byte_off)) & 0x0FFFFFFF;
 }
 
-// Bring FAT sector `sec` (an index within the FAT) into the cache, writing
-// the sector it holds out first if that one has changed. 0, or -1 on I/O.
+// Where FAT byte `byte_off` sits in the cache, once fat_cache_load has it.
+fn fat_cache_off(v as *Fat32Volume, byte_off as i64) as i64 {
+    return byte_off - v.fat_cache_sec * v.bytes_per_sector;
+}
+
+// Bring FAT sector `sec` (an index within the FAT) into the cache with the
+// rest of its page, writing out first what the cache holds if it has changed.
+// 0, or -1 on I/O.
 fn fat_cache_load(v as *Fat32Volume, sec as i64) as i32 {
-    if (sec == v.fat_cache_sec) { return 0; }
+    if (v.fat_cache_sec >= 0 && sec >= v.fat_cache_sec && sec < v.fat_cache_sec + v.fat_cache_n) {
+        return 0;
+    }
     if (fat_cache_writeback(v) != 0) { return cast(i32, 0 - 1); }
-    if (storage.read_lba(v.dev, v.fat_active_lba + sec, 1, cast(*u8, v.fat_cache_virt)) != 0) {
+    let is i64 as per with mut = pmm.PAGE_SIZE / v.bytes_per_sector;
+    if (per < 1) { per = 1; }
+    let is i64 as win = sec - sec % per;
+    let is i64 as n with mut = per;
+    if (win + n > v.fat_size_sectors) { n = v.fat_size_sectors - win; }
+    if (n < 1) { return cast(i32, 0 - 1); }
+    if (storage.read_lba(v.dev, v.fat_active_lba + win, n, cast(*u8, v.fat_cache_virt)) != 0) {
         v.fat_cache_sec = 0 - 1;
+        v.fat_cache_n = 0;
         return cast(i32, 0 - 1);
     }
-    v.fat_cache_sec = sec;
+    v.fat_cache_sec = win;
+    v.fat_cache_n = n;
     return 0;
 }
 
-// The cached sector to the FAT — to every copy when they are mirrored. It
+// The changed sectors of the cache to the FAT — to every copy when they are mirrored. It
 // stays dirty if a write fails, so a later write-out tries again.
 fn fat_cache_writeback(v as *Fat32Volume) as i32 {
     if (v.fat_cache_dirty == 0) { return 0; }
-    let is *u8 as buf = cast(*u8, v.fat_cache_virt);
+    // The changed sectors, from the first to the last, in one write per FAT
+    // copy. A clean sector between them holds what the disk has (the cache is
+    // read from the active FAT and is the truth for it).
+    let is i64 as lo with mut = 0;
+    while (((v.fat_cache_dirty >> lo) & 1) == 0) { lo = lo + 1; }
+    let is i64 as hi with mut = v.fat_cache_n - 1;
+    while (((v.fat_cache_dirty >> hi) & 1) == 0) { hi = hi - 1; }
+    let is *u8 as buf = cast(*u8, v.fat_cache_virt + lo * v.bytes_per_sector);
+    let is i64 as cnt = hi - lo + 1;
     if (v.fat_mirror == 0) {
-        if (storage.write_lba(v.dev, v.fat_active_lba + v.fat_cache_sec, 1, buf) != 0) {
+        if (storage.write_lba(v.dev, v.fat_active_lba + v.fat_cache_sec + lo, cnt, buf) != 0) {
             return cast(i32, 0 - 1);
         }
     } else {
         let is i64 as fi with mut = 0;
         while (fi < v.num_fats) {
-            let is i64 as lba = v.fat_start_lba + fi * v.fat_size_sectors + v.fat_cache_sec;
-            if (storage.write_lba(v.dev, lba, 1, buf) != 0) { return cast(i32, 0 - 1); }
+            let is i64 as lba = v.fat_start_lba + fi * v.fat_size_sectors + v.fat_cache_sec + lo;
+            if (storage.write_lba(v.dev, lba, cnt, buf) != 0) { return cast(i32, 0 - 1); }
             fi = fi + 1;
         }
     }
@@ -630,14 +657,14 @@ fn fat_write(v as *Fat32Volume, cluster as i64, value as i64) as i32 {
     let is i64 as byte_off = cluster * 4;
     if (fat_cache_load(v, byte_off / v.bytes_per_sector) != 0) { return cast(i32, 0 - 2); }
     let is *u8 as buf = cast(*u8, v.fat_cache_virt);
-    let is i64 as b_in_sec = byte_off % v.bytes_per_sector;
+    let is i64 as b_in_sec = fat_cache_off(v, byte_off);
     let is i64 as old = read_u32(buf, b_in_sec);
     let is i64 as new_val = (old & 0xF0000000) | (value & 0x0FFFFFFF);
     buf[b_in_sec]     = cast(u8, new_val & 0xFF);
     buf[b_in_sec + 1] = cast(u8, (new_val >> 8) & 0xFF);
     buf[b_in_sec + 2] = cast(u8, (new_val >> 16) & 0xFF);
     buf[b_in_sec + 3] = cast(u8, (new_val >> 24) & 0xFF);
-    v.fat_cache_dirty = 1;
+    v.fat_cache_dirty = v.fat_cache_dirty | (cast(i64, 1) << (byte_off / v.bytes_per_sector - v.fat_cache_sec));
     if (v.fat_batch == 0) {
         if (fat_cache_writeback(v) != 0) { return cast(i32, 0 - 3); }
     }
@@ -789,7 +816,7 @@ fn walk_to(v as *Fat32Volume, first as i64, idx as i64, h as *i64, extend as i64
 // sector cache keeps the scan cheap. Returns 0, or -1 if nothing is mounted.
 //
 // MUST hold the VFS fs_lock for the whole FAT walk: the scan calls fat_read in
-// a tight loop, which rewrites the volume's single-sector FAT cache (fat_cache_
+// a tight loop, which rewrites the volume's FAT cache page (fat_cache_
 // virt/sec) on every miss. Every other FAT-touching path runs under fs_lock
 // (the VfsFile ops wrap acquire/inner/release); statfs reaches the FAT directly
 // via this syscall, so it has to take the SAME lock or it corrupts a concurrent
