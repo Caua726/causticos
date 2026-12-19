@@ -142,3 +142,53 @@ não expõe invtsc, então só dá para validar em hardware real.
   artefatos para disco foi negada, então eles continuam lá para o usuário
   decidir. As últimas execuções usaram `TMPDIR=/var/tmp/cno.QJo1`, que também
   ficou guardado.
+
+## Rodada 2 — pela auditoria original (2026-11-23)
+
+O status desta rodada está em `ORIGINAL_AUDIT_STATUS.md`. Ele segue os IDs dos
+26 achados originais (68 subitens) e está reconciliado com o plano de 81 itens.
+Placar: **35 FIXED, 4 PARTIAL, 14 UNRESOLVED, 10 BLOCKED e 5 NOT_APPLICABLE**.
+Somando FIXED, PARTIAL e NOT_APPLICABLE, 64,7% dos subitens foram tratados.
+Vários NOT_APPLICABLE da rodada 1 não tinham medição e foram reabertos; três
+deles foram corrigidos nesta rodada.
+
+Ganhos medidos (KVM):
+
+| O quê | Antes | Depois | Commits |
+|---|---|---|---|
+| Round trip de IPC entre processos, smp1 | 160 µs | **9,7 µs** | `51d34b7`, `9800233`, `e8d914a`, `3150683` |
+| Round trip de IPC, smp2 (melhor caso) | 240 µs | **17–18 µs** | idem |
+| Leitura do relógio | ~36.000 ciclos (HPET) | 79–137 ciclos | `51d34b7` |
+| Atraso de `sleep(1 ms)`, smp1 / smp2 | 4,2 / 8,5 ms | **16 / 15–19 µs** | `f8ae5a8`, `1f2fbe4`, `3150683` |
+| `pick` / remoção da run queue por switch | 822 / 755 ciclos | ~500 / ~450 | `7d30a1a`, `3adf5e9` |
+| `_lay_pages` do imgcache | 76–180 M ciclos | 2,2–2,6 M | `fea9f43` |
+
+Bugs de correção achados e corrigidos:
+
+- **N5, calibração da LAPIC.** A calibração contava os ticks de uma espera de
+  50 ms como se ela durasse exatamente 50 ms. Com a vCPU parada no fim da
+  espera, todos os timers do boot disparavam atrasados até 2×, e o atraso mudava
+  de boot para boot. O A/B intercalado (4+4 boots) isolou isso de ruído do host.
+- **N1, rollback do `commit_locked`.** Uma falha no meio do commit desfazia a
+  memória já commitada antes da chamada, junto com os dados.
+- **A1.6, fundo congelado.** O `_covered` congelava o fundo do desktop quando a
+  janela estava em snap.
+
+Testes novos, todos na suíte: `snapdesk`, `sleept`, `ipct` (processos e
+threads) e `rb_smoke` (invariantes vermelho-preto, validado com um mutante).
+
+Gates: selftest com 60 PASS em TCG smp1, KVM smp1/2 e KVM com `clock=hpet nopge`,
+e com 22 PASS no KVM+invtsc. `verify.sh` deu 6/6 em TCG smp1 e KVM smp1/2.
+`test-fs-read` passou. Suíte do userspace com tudo (`9fa5a84`): **35 passed,
+0 failed** (298 s). A passada anterior teve 1 falha no `ttyhold`: uma corrida
+do harness. Ele contava os processos no instante em que via `wm: ready`, e o
+boot, agora mais rápido, já tinha criado o launcher nessa mesma janela de
+0,1 s. O log que falhou serviu de oráculo para a correção (`9fa5a84`). Depois
+dela o teste passou 5 de 5 sozinho e passou na suíte.
+
+Ficam dependências entre repositórios. Este agente não editou o Caustic nem o
+caustic-media. O requisito de cada uma, com interface e teste, está em
+`ORIGINAL_AUDIT_STATUS.md` §Dependências: `term.cst`, `cpwidth.cst`,
+`font.cst`, `thread.cst` (inclusive o `spawn`, que falha no CausticOS) e
+`time_ns` no Caustic; o damage do toolkit, o `dirmodel` e o decoder PNG no
+caustic-media.

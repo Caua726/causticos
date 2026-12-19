@@ -215,4 +215,5 @@ Este agente não edita o Caustic nem o caustic-media.
 - Selftest `smoke selftest`: 60 PASS / 0 FAIL em TCG smp1, KVM smp1, KVM smp2 e KVM smp2 com `clock=hpet nopge`. Mais 22 PASS em KVM+invtsc, smp1/2, no build do relógio.
 - `verify.sh`: 6/6 em TCG smp1 e em KVM smp2, depois de cada commit de kernel.
 - `test-fs-read`: PASS (`e8d914a`, `1d10ff7`).
-- Suíte do userspace (com `bb891b4` e `1d10ff7`): **35 passed, 0 failed** (299 s), incluindo os novos `sleept`, `ipct` e `snapdesk`.
+- Suíte do userspace na ponta (`9fa5a84`): **35 passed, 0 failed** (298 s), incluindo os novos `sleept`, `ipct` e `snapdesk`. A passada anterior teve 1 FAIL no `ttyhold`, uma corrida do harness que o boot mais rápido expôs; corrigida em `9fa5a84`, com o log da falha como oráculo.
+- `verify.sh` com os commits do timer: 6/6 em KVM smp1, KVM smp2 e TCG smp1.
