@@ -24,13 +24,13 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 | Estado | Qtde | % |
 |---|---:|---:|
 | FIXED | 40 | 58,8% |
-| PARTIAL | 3 | 4,4% |
-| UNRESOLVED | 8 | 11,8% |
+| PARTIAL | 4 | 5,9% |
+| UNRESOLVED | 7 | 10,3% |
 | BLOCKED | 10 | 14,7% |
 | NOT_APPLICABLE | 7 | 10,3% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 50 de 68 (73,5%). Resolvidos
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 51 de 68 (75,0%). Resolvidos
 (FIXED + NOT_APPLICABLE): 47 de 68 (69,1%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
@@ -95,7 +95,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 |---|---|---|---|---|
 | A5.1 | Leitura: clusters contíguos numa requisição | FIXED | G5.1 | `b550fdd`; `test-fs-read` byte a byte (PASS de novo nesta rodada) |
 | A5.2 | Escrita: run contíguo num comando | FIXED | G5.4 | `3e236c3` |
-| A5.3 | Readahead assíncrono com os vários slots do AHCI | UNRESOLVED | — | `run_sync` usa um slot. Viável; precisa de fila de requisições por arquivo e invalidação |
+| A5.3 | Readahead assíncrono com os vários slots do AHCI | PARTIAL | — | `1330490`: read-ahead **síncrono**. Uma leitura que começa o arquivo ou continua a anterior lê até os 64 KiB do buffer de run pela cadeia contígua, e as seguintes saem do buffer; `cluster_write`/`run_write` invalidam (oráculo no `vfs.self_test`; um mutante sem invalidação falha no selftest). `[MEDIDO]` `fs-read`: as mesmas 754 leituras (688 de 4–16 KiB) passaram de 760 para **118 comandos de disco**. Arquivo de 2 MiB em pedaços de 4 KiB (KVM, A/B intercalado 2+2 boots): 43–59 → ~9 ms; com seek aleatório, sem mudança. Falta a parte **assíncrona** (o próximo bloco em voo enquanto o atual é copiado, mais de um slot): o `run_sync` continua com um comando por vez |
 | A5.4 | `BlockRequest` alocado por requisição em `io.run_sync` | NOT_APPLICABLE | — | `[MEDIDO]` com A5.1 sobra ~1 requisição por 64 KiB contíguos, e o heap inteiro (todas as alocações do kernel) recebe ≤ ~340 aquisições/s no desktop, sem contenção (A12.1). Um `kmalloc`/`kfree` de ~100 ciclos por requisição de disco não aparece |
 
 ### 6. Cópias e zeros byte a byte
@@ -183,6 +183,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N7 | vnet e vtablet faziam DMA (os anéis virtio) sem nunca ligar Bus Master Enable | FIXED | `d18c512`: `vio_setup` liga o BME para todo virtio, e `pci_setup_msi` liga antes de habilitar MSI/MSI-X. Funcionava por acaso: sem `VIRTIO_F_IOMMU_PLATFORM` o QEMU acessa o anel sem o espaço de bus master, mas a mensagem MSI passa por ele. Achado porque, com MSI-X, o tablet parou: o QEMU mostrava `used-idx=60` com tabela e PBA certos e nenhuma interrupção (`clipfocus`, `ttyhold`, `snapdesk` falharam). Em hardware real o anel também falharia |
 | N8 | O handler do AHCI custa ~128k ciclos por IRQ sob KVM | Registro | São 5 acessos MMIO (HBA_IS, PxIS lido e escrito, HBA_IS escrito, PxCI na colheita), cada um um exit para o QEMU. A ordem é a que o AHCI §10.1.2 pede; é custo do dispositivo emulado. Um controlador com virtio-blk evitaria |
 | N9 | QEMU 11.1.3: `x-query-virtio-status` aborta o processo (`visit_start_struct: Assertion ... failed`) | Registro | Bug do QEMU (comando de depuração), visto ao investigar N7. `x-query-virtio-queue-status` funciona |
+| N10 | O cache de FAT guardava **um setor** (128 entradas) numa página DMA de 4 KiB: num volume de clusters de 512 B, cada leitura com seek num arquivo de 2 MiB andava ~2.000 entradas e errava ~18 vezes, um comando de disco por erro | FIXED | `b3c0077`: o cache guarda a página alinhada (8 setores, 1.024 entradas), lida num comando; a sujeira é uma máscara por setor e o writeback grava do primeiro ao último setor sujo num comando por cópia da FAT. `[MEDIDO]` 512 leituras de 4 KiB em posições aleatórias de 2 MiB: **~700 → 147–174 ms (−77%)**; sequencial de 4 KiB, ~9 → ~3,8 ms. `fsck.fat -n` limpo nas imagens do `fs-read` (KVM e TCG) |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
 | G28 | Linha digitada perdida em troca rápida de jobs (1/9) | NOT_APPLICABLE | `[MEDIDO]` Reproduzido 6 de 6: 12 linhas `seq … && touch /gN` digitadas em sequência pelo `sendkey` do monitor; da 6ª em diante saem embaralhadas (Shift preso). A causa é o harness. (1) Sem Enter, sem job nenhum, a linha também para em ~16 caracteres, e o anel do kernel não registra perda: os eventos não chegam ao guest. (2) Com 40 ms entre teclas, 12/12 linhas. (3) A mesma rajada por QMP `input-send-event` (4 ms por evento, ~60 caracteres/s, sem a fila com atraso do `sendkey`), com os jobs começando e terminando no meio: 12/12 linhas e 3.600/3.600 linhas no arquivo, 2 de 2. O shell e o kernel entregam rajadas inteiras; quem perde é a fila do `sendkey` do QEMU. Script em `build/night-tmp/g28.sh` |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
