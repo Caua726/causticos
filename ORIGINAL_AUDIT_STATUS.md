@@ -24,13 +24,13 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 | Estado | Qtde | % |
 |---|---:|---:|
 | FIXED | 40 | 58,8% |
-| PARTIAL | 2 | 2,9% |
-| UNRESOLVED | 7 | 10,3% |
+| PARTIAL | 3 | 4,4% |
+| UNRESOLVED | 6 | 8,8% |
 | BLOCKED | 10 | 14,7% |
 | NOT_APPLICABLE | 9 | 13,2% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 51 de 68 (75,0%). Resolvidos
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 52 de 68 (76,5%). Resolvidos
 (FIXED + NOT_APPLICABLE): 49 de 68 (72,1%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
 seis foram corrigidos ou registrados.
@@ -50,7 +50,7 @@ G11.2 e G22.1 foram corrigidos nesta rodada.
 | ID | Subitem | Estado | Plano | Evidência / próximo passo |
 |---|---|---|---|---|
 | A1.1 | Backdrop em meia resolução + mapa `x→sx` | UNRESOLVED | G1.2 | Muda o visual (nitidez). Precisa de decisão de produto; o objetivo proíbe mudança visual inaceitável |
-| A1.2 | Base estática + só a luz por quadro; parallax como offset no blit | UNRESOLVED | G1.2 | `horizon_ref_frame` não tem `only_lit`. Viável, mas exige oráculo de pixels do backdrop (golden por cena e tamanho) antes de mexer |
+| A1.2 | Base estática + só a luz por quadro; parallax como offset no blit | PARTIAL | G1.2 | `[MEDIDO]` perfil de um quadro de 1280×720 (KVM): imagem 12,9 ms em movimento e 0,26 ms parada (parada, já é a base estática copiada), luz **11,6 ms nos dois casos**, estrelas 0,5 ms. `f6b8a58`, só mudanças exatas (o hash do quadro inteiro, em movimento e parado, não muda): cópia por palavras, bilinear com B e R em pistas de 32 bits, e o halo pulado onde não consegue mudar um pixel. Em movimento **25,6 → 23,5 ms (−8%)**, parado **15,1 → 10,6 ms (−30%)**. O parallax como deslocamento de blit muda o visual (a deriva varia por pixel com `lw`), e o resto do custo é o laço de ponto flutuante da luz, escalar no codegen do Caustic |
 | A1.3 | Região exposta do WM para o backdrop | FIXED | G1.2 | `c61a21b` (`_covered` real), `bc90d82`, `b58e24b`. O compositor manda, a cada quadro do fundo, o retângulo envolvente do desktop exposto e o retângulo da maior janela opaca (as duas coisas que `desk_vis` já calculava). O horizonte não é desenhado sob a janela, e é desenhado inteiro a cada 0,5 s e quando o ponteiro move a cena: o escondido nunca fica mais velho que isso (a deriva sozinha é < 0,5 px). `scenet` (57 casos, na suíte) confere byte a byte que o recortado é igual ao inteiro e que fora do recorte nada muda; dois mutantes falham. `[MEDIDO]` `bench-desktop.sh` A/B na fase `window` (terminal no tamanho padrão): CPU do backdrop 374 → 225 ms/s (−40%), custo por quadro ~25 → ~12,7 ms, com mais quadros (14,9 → 17,7/s). Inspeção visual ao fechar a janela: o fade já desenha o fundo inteiro sob ela; sem emenda |
 | A1.4 | Troca R/B por palavra no `desk_blit` 1:1 | FIXED | G7.5 | `9e24797`, `4d07e2a`; `blitt` confere pixel a pixel (`e1c51c4`) |
 | A1.5 | Present direto do backdrop sem janelas | UNRESOLVED | — | Exige definir o dono do buffer e o tearing do scanout |
