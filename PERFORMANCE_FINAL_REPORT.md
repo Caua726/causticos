@@ -212,6 +212,8 @@ Ganhos medidos (KVM, A/B intercalado onde diz):
 | 512 leituras de 4 KiB em posições aleatórias | ~700 ms | 147–174 ms | `b3c0077` |
 | Commit de memória anônima, por página | ~780 ns | ~680 ns | `ce19c26` |
 | Round trip de IPC, smp1 (melhor caso) | 9,68–9,77 µs | 9,28–9,31 µs | `08196d5` |
+| Round trip de IPC, smp1, depois do trace (A/B intercalado) | 9,6–10,1 µs | 7,5–8,0 µs | `d9e8052` |
+| Round trip de IPC, smp1: a leitura não acorda mais o par que espera a resposta | 7,5 µs | **4,6 µs** (threads: 4,4) | `13c6a6b` |
 
 Correções:
 
@@ -224,6 +226,14 @@ Correções:
 - **Harness.** O `clip-focus` e o `wterm-output` tinham a corrida que o
   `ttyhold` tinha (`111e90d`). O boot ficou mais rápido com MSI e a janela da
   corrida abriu.
+- **N12.** Cada leitura de canal acordava o par que esperava a resposta, porque
+  a chave de espera é a mesma nas duas direções. Ele rodava, não achava nada e
+  estacionava de novo: 4 trocas por round trip em vez de 2. O `ipct` ganhou o
+  caso do writer mais rápido que o leitor (`1a30c1c`). Ele pega o mutante que
+  nunca acorda; os testes antigos não pegavam, porque o park desiste em 50 ms.
+- **N13**, registrado e não corrigido. Entre CPUs, ~10 dos ~16,7 µs são o `hlt`
+  e o IPI sob KVM: com o idle girando, o smp2 cai para 7,0 µs. Esse experimento
+  rodou com `CPUQuota=200%`, acima do limite do goal, e não foi repetido.
 - **WM.** Agora para com uma mensagem se `MAX_WIN` e as watches passarem do
   tamanho do conjunto de poll, em vez de escrever além dele (`5a05e53`).
 
