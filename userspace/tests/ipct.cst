@@ -10,11 +10,20 @@
 // this one process follows: the difference is what switching address spaces
 // (CR3, the TLB) costs on top of switching threads. It only fails on a wrong reply or a lost
 // one — a time is a measurement here, not a verdict.
+//
+// Then a writer outruns its reader: 64 KiB through a ring of at most 8 KiB, so
+// the writer waits on room again and again — once parked in write, once in
+// poll for WRITABLE. A read that frees room must wake it. A wake that goes
+// missing does not hang anything (a park gives up after 50 ms), it only
+// stalls: so the verdict is that no read waited STALL_NS or more.
 use "std/causticos/prog.cst" as prog;
 use "std/os/causticos.cst" as sys;
 
 let is i64 as N with imut = 2000;
 let is i64 as ROUNDS with imut = 5;
+let is i64 as FILL_TOTAL with imut = 65536;
+let is i64 as FILL_CHUNK with imut = 4096;
+let is i64 as STALL_NS with imut = 25000000;   // half the 50 ms park cap
 
 fn say(t as *u8) as void {
     prog.outs(t);
@@ -62,6 +71,70 @@ fn echo_thread(fd as i64) as i64 {
         if (sys.write(fd, cast(*u8, &b[0]), 8) != 8) { return 1; }
     }
     return 0;
+}
+
+fn fill_byte(i as i64) as u8 { return cast(u8, (i * 7 + (i >> 8)) & 255); }
+
+// FILL_TOTAL bytes of the pattern into fd; with `polled`, each write only after
+// poll says WRITABLE. 0 when all went in.
+fn fill(fd as i64, polled as i64) as i64 {
+    let is [4096]u8 as b;
+    let is i64 as sent with mut = 0;
+    while (sent < FILL_TOTAL) {
+        let is i64 as n with mut = FILL_TOTAL - sent;
+        if (n > FILL_CHUNK) { n = FILL_CHUNK; }
+        let is i64 as i with mut = 0;
+        while (i < n) { b[i] = fill_byte(sent + i); i = i + 1; }
+        if (polled != 0) {
+            let is [3]i64 as pe;
+            pe[0] = fd; pe[1] = sys.POLL_WRITABLE; pe[2] = 0;
+            if (sys.poll(cast(*i64, &pe[0]), 1, 0 - 1) != 1) { return 1; }
+        }
+        let is i64 as w = sys.write(fd, cast(*u8, &b[0]), n);
+        if (w <= 0) { return 1; }
+        sent = sent + w;
+    }
+    return 0;
+}
+fn fill_thread(fd as i64) as i64 { return fill(fd, 0); }
+fn fill_poll_thread(fd as i64) as i64 { return fill(fd, 1); }
+
+// Start a filler on a fresh channel, let it fill the ring and park, then drain
+// it 512 bytes at a time. Returns the reads that stalled, or -1 on a wrong or
+// short byte.
+fn drain_case(polled as i64, th as *sys.ThreadStack) as i64 {
+    let is [2]i64 as c;
+    if (sys.channel_create(cast(*i64, &c[0])) != 0) { return 0 - 1; }
+    let is i64 as f with mut = cast(i64, fn_ptr(fill_thread));
+    if (polled != 0) { f = cast(i64, fn_ptr(fill_poll_thread)); }
+    if (sys.thread_start(th, f, c[1], 1048576, 65536) != 0) { return 0 - 1; }
+    sys.sleep_ns(5000000);                       // the ring fills; the writer parks
+    let is [512]u8 as b;
+    let is i64 as got with mut = 0;
+    let is i64 as stalls with mut = 0;
+    let is i64 as worst with mut = 0;
+    let is i64 as t0 = sys.time_ns();
+    while (got < FILL_TOTAL) {
+        let is i64 as ts = sys.time_ns();
+        let is i64 as r = sys.read(c[0], cast(*u8, &b[0]), 512);
+        let is i64 as dt = sys.time_ns() - ts;
+        if (r <= 0) { return 0 - 1; }
+        if (dt > worst) { worst = dt; }
+        if (dt >= STALL_NS) { stalls = stalls + 1; }
+        let is i64 as i with mut = 0;
+        while (i < r) {
+            if (b[i] != fill_byte(got + i)) { return 0 - 1; }
+            i = i + 1;
+        }
+        got = got + r;
+    }
+    let is i64 as total = sys.time_ns() - t0;
+    sys.close(c[0]);
+    sys.close(c[1]);
+    if (polled != 0) { say("ipct: fill_poll"); } else { say("ipct: fill_write"); }
+    say(" total_us="); say_num(total / 1000); say(" worst_read_us="); say_num(worst / 1000);
+    say(" stalls="); say_num(stalls); say("\n");
+    return stalls;
 }
 
 // N*ROUNDS bounces over fd: the mean and best ns per round trip into out[0..1];
@@ -138,6 +211,17 @@ fn main(argc as i64, argv as *u8) as i32 {
     sys.close(tc[0]);
     say("ipct: thread_rt_mean_ns="); say_num(tres[0]); say(" thread_rt_best_ns="); say_num(tres[1]); say("\n");
     if (bad != 0) { say("ipct: FAIL wrong or lost replies="); say_num(bad); say("\n"); return cast(i32, 1); }
+
+    let is sys.ThreadStack as fth;
+    let is sys.ThreadStack as pth;
+    let is i64 as sw = drain_case(0, &fth);
+    let is i64 as sp = drain_case(1, &pth);
+    if (sw < 0 || sp < 0) { say("ipct: FAIL the filled channel lost or changed bytes\n"); return cast(i32, 1); }
+    if (sw + sp != 0) {
+        say("ipct: FAIL a read that freed room did not wake the writer (stalled reads=");
+        say_num(sw + sp); say(")\n");
+        return cast(i32, 1);
+    }
     say("ipct: ALL PASS\n");
     return cast(i32, 0);
 }
