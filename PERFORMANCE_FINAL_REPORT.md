@@ -192,3 +192,73 @@ caustic-media. O requisito de cada uma, com interface e teste, está em
 `font.cst`, `thread.cst` (inclusive o `spawn`, que falha no CausticOS) e
 `time_ns` no Caustic; o damage do toolkit, o `dirmodel` e o decoder PNG no
 caustic-media.
+
+## Rodada 3 — o resto da auditoria original (2026-11-24)
+
+Placar em `ORIGINAL_AUDIT_STATUS.md`: **40 FIXED, 3 PARTIAL, 6 UNRESOLVED,
+10 BLOCKED e 9 NOT_APPLICABLE** dos 68 subitens. Tratados (FIXED + PARTIAL +
+NOT_APPLICABLE): 76,5%, eram 64,7%. Todo NOT_APPLICABLE novo tem medição.
+
+Ganhos medidos (KVM, A/B intercalado onde diz):
+
+| O quê | Antes | Depois | Commits |
+|---|---|---|---|
+| CPU do backdrop com uma janela aberta | 374 ms/s | 225 ms/s | `bc90d82`, `b58e24b` |
+| Quadro do horizonte 1280×720, em movimento / parado (pixels idênticos) | 25,6 / 15,1 ms | 23,5 / 10,6 ms | `f6b8a58` |
+| Compose do fundo no compositor, desktop vazio (489 M pixels conferidos) | 148–153 ms/s | **87–91 ms/s** | `ee68866` |
+| Ciclos por IRQ de disco (AHCI dividia a linha com vnet e e1000) | ~194k | ~128k | `d18c512` |
+| Comandos de disco no `fs-read` (mesmas 754 leituras) | 760 | **118** | `1330490` |
+| Arquivo de 2 MiB lido em pedaços de 4 KiB | 43–59 ms | ~3,8 ms | `1330490`, `b3c0077` |
+| 512 leituras de 4 KiB em posições aleatórias | ~700 ms | 147–174 ms | `b3c0077` |
+| Commit de memória anônima, por página | ~780 ns | ~680 ns | `ce19c26` |
+| Round trip de IPC, smp1 (melhor caso) | 9,68–9,77 µs | 9,28–9,31 µs | `08196d5` |
+
+Correções:
+
+- **N7.** vnet e vtablet faziam DMA sem Bus Master Enable. Com INTx dava certo
+  por acaso; com MSI-X o tablet ficou mudo. O QEMU mostrava 60 eventos entregues
+  e nenhuma interrupção, com a tabela e o PBA certos.
+- **G28**, a linha digitada que se perdia, reproduziu 6 de 6. A causa é a fila do
+  `sendkey` do monitor do QEMU: a mesma rajada por `input-send-event`, com jobs
+  começando e terminando, chega inteira (12/12 linhas, 3.600/3.600 no arquivo).
+- **Harness.** O `clip-focus` e o `wterm-output` tinham a corrida que o
+  `ttyhold` tinha (`111e90d`). O boot ficou mais rápido com MSI e a janela da
+  corrida abriu.
+- **WM.** Agora para com uma mensagem se `MAX_WIN` e as watches passarem do
+  tamanho do conjunto de poll, em vez de escrever além dele (`5a05e53`).
+
+Medido e deixado como está (NOT_APPLICABLE, com o número):
+
+- `heap_lock`: 2 contenções em 20.372 aquisições.
+- Varredura da banda do scheduler: 0,68 nó por chamada, máximo 4.
+- `BlockRequest` por requisição: ≤ ~340 kmallocs/s no sistema todo.
+
+Testes e oráculos novos:
+
+- o `vfs.self_test` relê pedaços reescritos depois do read-ahead; um mutante sem
+  a invalidação falha;
+- `fsck.fat -n` nas imagens do `fs-read`;
+- hash do quadro inteiro do horizonte;
+- checagem temporária pixel a pixel do compose;
+- `nomsi` na matriz de selftest.
+
+Gates na última passada:
+
+- selftest 60 PASS em TCG smp1, KVM smp1/2 e KVM `clock=hpet nopge nomsi`;
+- `verify.sh` 6/6 em KVM smp1/2 e TCG smp1;
+- suíte 36 passed, 0 failed;
+- `fs-read` em KVM e TCG;
+- `audio`, `soundd`, `hda` e `shell-net` em KVM e TCG;
+- o ponteiro e o desktop conferidos por screenshot.
+
+Continua aberto:
+
+- **A1.1**, meia resolução: muda o visual.
+- **A1.5**, present direto: falta definir o dono do buffer e o tearing.
+- **A2.6**, switch direto.
+- **A11.2**, PCID: teto medido de ~3% no IPC.
+- **A14.3**, RX zero-copy.
+- **A20.1**, páginas de 2 MiB.
+- **A5.3**, a parte assíncrona.
+
+Os BLOCKED seguem com os requisitos em §Dependências.
