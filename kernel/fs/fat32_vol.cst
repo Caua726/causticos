@@ -113,6 +113,20 @@ struct Fat32Volume {
     seq_file           as i64;
     seq_end            as i64;
 
+    // The run after the one in the run buffer, read while the caller copies:
+    // a second RUN_BYTES buffer the disk fills in the background (pf_start),
+    // taken as the run buffer by swapping the two when a read reaches it
+    // (pf_take). pf_req is the request in flight (0 = none); pf_count 0 = the
+    // buffer holds nothing. A write of any cluster in the range waits for the
+    // read and drops it (pf_drop_if), since two commands in flight on the same
+    // blocks may be done in either order. pf_off: the device kept a buffer
+    // after an abort, so it is never reused and no more are made.
+    pf_virt            as i64;
+    pf_first           as i64;
+    pf_count           as i64;
+    pf_req             as i64;
+    pf_off             as i64;
+
     // The directory cluster last read for a readdir (dir_cluster_read), in its
     // own DMA page; 0 = none (no valid cluster is below 2). A listing returns
     // one entry per call and resumes inside the same cluster, which was read
@@ -207,6 +221,75 @@ fn run_buffer(v as *Fat32Volume) as i64 {
     v.run_virt = pmm.pfn_to_phys(pfn) + pmm.hhdm;
     runs_held = runs_held + 1;
     return v.run_virt;
+}
+
+// The prefetch buffer: allocated on first use like the run buffer.
+fn pf_buffer(v as *Fat32Volume) as i64 {
+    if (v.pf_virt != 0) { return v.pf_virt; }
+    if (v.pf_off != 0) { return 0; }
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_BELOW_4G, RUN_ORDER, pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { return 0; }
+    v.pf_virt = pmm.pfn_to_phys(pfn) + pmm.hhdm;
+    runs_held = runs_held + 1;
+    return v.pf_virt;
+}
+
+// Wait for the read in flight, if any. Its data stays usable when it worked.
+fn pf_settle(v as *Fat32Volume) as void {
+    if (v.pf_req == 0) { return; }
+    let is i32 as rc = storage.read_wait(v.dev, v.pf_req);
+    v.pf_req = 0;
+    if (rc == cast(i32, 0 - 2)) {
+        // The device may still write into it: never reused, never freed.
+        v.pf_virt = 0;
+        v.pf_off = 1;
+        v.pf_count = 0;
+        return;
+    }
+    if (rc != 0) { v.pf_count = 0; }
+}
+
+fn pf_drop(v as *Fat32Volume) as void {
+    pf_settle(v);
+    v.pf_count = 0;
+}
+
+// Before a write of `count` clusters from `cluster`: a prefetch of any of them
+// is waited for and forgotten.
+fn pf_drop_if(v as *Fat32Volume, cluster as i64, count as i64) as void {
+    if (v.pf_count == 0) { return; }
+    if (cluster < v.pf_first + v.pf_count && cluster + count > v.pf_first) { pf_drop(v); }
+}
+
+// Put `count` clusters from `cluster` (contiguous on the disk, RUN_BYTES at
+// most) in flight into the prefetch buffer. Nothing happens if the device has
+// no asynchronous read or memory refuses the buffer.
+fn pf_start(v as *Fat32Volume, cluster as i64, count as i64) as void {
+    pf_drop(v);                                  // never two reads into one buffer
+    if (storage.can_read_async(v.dev) == 0) { return; }
+    let is i64 as b = pf_buffer(v);
+    if (b == 0) { return; }
+    let is i64 as lba = cluster_to_lba(v, cluster);
+    if (lba < 0) { return; }
+    let is i64 as h = storage.read_submit(v.dev, lba, count * v.sectors_per_clus, cast(*u8, b));
+    if (h == 0) { return; }
+    v.pf_req = h;
+    v.pf_first = cluster;
+    v.pf_count = count;
+}
+
+// Make the prefetched run the run buffer's contents by swapping the buffers.
+// 1 when it did (ra_first/ra_count now describe it), 0 when the read failed.
+fn pf_take(v as *Fat32Volume) as i64 {
+    pf_settle(v);
+    if (v.pf_count == 0) { return 0; }
+    let is i64 as old = v.run_virt;
+    v.run_virt = v.pf_virt;
+    v.pf_virt = old;
+    v.ra_first = v.pf_first;
+    v.ra_count = v.pf_count;
+    v.pf_count = 0;
+    return 1;
 }
 
 // Read `count` clusters that are consecutive on the disk, starting at
@@ -312,6 +395,11 @@ fn discard(v as *Fat32Volume) as void {
     if (v.dir_virt != 0) { free_dma_page(v.dir_virt); dirs_held = dirs_held - 1; }
     if (v.run_virt != 0) {
         pmm.free_pages(pmm.phys_to_pfn(v.run_virt - pmm.hhdm), RUN_ORDER);
+        runs_held = runs_held - 1;
+    }
+    pf_settle(v);
+    if (v.pf_virt != 0) {
+        pmm.free_pages(pmm.phys_to_pfn(v.pf_virt - pmm.hhdm), RUN_ORDER);
         runs_held = runs_held - 1;
     }
     heap.kfree(cast(i64, v));
@@ -888,6 +976,7 @@ fn cluster_write(v as *Fat32Volume, cluster as i64, buf as *u8) as i32 {
     if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
     if (cluster == v.dir_cluster) { v.dir_cluster = 0; }   // the held directory copy is stale now
     if (cluster >= v.ra_first && cluster < v.ra_first + v.ra_count) { v.ra_count = 0; }
+    pf_drop_if(v, cluster, 1);
     let is i64 as lba = cluster_to_lba(v, cluster);
     if (lba < 0) { return cast(i32, 0 - 2); }
     if (fail_write_in >= 0) {
@@ -906,6 +995,7 @@ fn run_write(v as *Fat32Volume, cluster as i64, count as i64, buf as *u8) as i32
     if (cast(i64, v) == 0) { return cast(i32, 0 - 1); }
     if (v.dir_cluster >= cluster && v.dir_cluster < cluster + count) { v.dir_cluster = 0; }
     v.ra_count = 0;   // the run buffer is the staging of most run writes
+    pf_drop_if(v, cluster, count);
     if (fail_write_in >= 0) {
         let is i64 as k with mut = 0;
         while (k < count) {
