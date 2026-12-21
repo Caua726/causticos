@@ -23,17 +23,17 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 | Estado | Qtde | % |
 |---|---:|---:|
-| FIXED | 40 | 58,8% |
-| PARTIAL | 3 | 4,4% |
+| FIXED | 41 | 60,3% |
+| PARTIAL | 2 | 2,9% |
 | UNRESOLVED | 6 | 8,8% |
 | BLOCKED | 10 | 14,7% |
 | NOT_APPLICABLE | 9 | 13,2% |
 | **Total** | **68** | |
 
 Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 52 de 68 (76,5%). Resolvidos
-(FIXED + NOT_APPLICABLE): 49 de 68 (72,1%). Contagem feita por script sobre
-as linhas `A*` abaixo. Os achados novos (N1–N6) estão fora dessa conta; os
-seis foram corrigidos ou registrados.
+(FIXED + NOT_APPLICABLE): 50 de 68 (73,5%). Contagem feita por script sobre
+as linhas `A*` abaixo. Os achados novos (N1–N13) estão fora dessa conta; todos
+foram corrigidos ou registrados.
 
 Na reconciliação anterior eram 64 subitens: 24 FIXED, 2 PARTIAL, 9 UNRESOLVED,
 9 BLOCKED e 20 NOT_APPLICABLE. A lista cresceu para 68 porque alguns itens
@@ -66,7 +66,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A2.1 | `band_avg_vruntime`/`update_band_min_vruntime` O(n) com `thr_get` por nó | NOT_APPLICABLE | G2.2 | `3adf5e9` tirou o hash e o preempt por nó (a varredura lê a Thread pelo nó; `pick` 822 → ~500 ciclos). A árvore aumentada (`sum_w`/`sum_wv`) não compensa: `[MEDIDO]` contador temporário em `band_avg_vruntime`, desktop smp2 (boot + 5 fases do `bench-desktop`, ~60 s): 53.666 chamadas percorreram 36.637 nós, **0,68 por chamada**, máximo 4 (0 nós: 22.107; 1: 26.660; 2: 4.725; 3: 167; 4: 6). Manter somas incrementais custaria trabalho em todo insert/remove para poupar menos de uma leitura de nó |
 | A2.2 | `rb_find_by_val` O(n) na remoção | FIXED | G2.2 | `7d30a1a`: nó embutido na Thread, remoção sem busca. `rlrem` caiu de 755 para ~450 ciclos. `rb_smoke` (200 nós, invariantes a cada passo) passa e falha com um mutante (fixup removido) |
 | A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
-| A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | FIXED | — | `08196d5`: `PerCpu.current_ptr` (gs:0xC8, conferido em `check_offsets`), mantido pelo `set_current_tid`. A thread acha o próprio registro com um load via gs e confere o `tid` dentro dele. `[MEDIDO]` ~287 chamadas de `thread_ptr` por round trip de IPC, a maioria para a própria thread; `ipct` smp1, melhor caso: 9,68–9,77 → 9,28–9,31 µs (−4%). A tabela de tids continua para as outras threads |
+| A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | FIXED | — | `08196d5`: `PerCpu.current_ptr` (gs:0xC8, conferido em `check_offsets`), mantido pelo `set_current_tid`. A thread acha o próprio registro com um load via gs e confere o `tid` dentro dele. `[MEDIDO]` ~287 chamadas de `thread_ptr` por round trip de IPC, a maioria para a própria thread; `ipct` smp1, melhor caso: 9,68–9,77 → 9,28–9,31 µs (−4%). A tabela de tids continua para as outras threads. Depois, o wake, o switch e a run queue passaram a buscar o registro de outras threads uma vez por função (`d9e8052`, `aee66de`): `ipct` smp1 4,57–4,58 → 4,31–4,35 µs depois de N12 |
 | A2.5 | Wake path (`place_vruntime` → média da banda) | NOT_APPLICABLE | — | A mesma varredura de A2.1, com a mesma medida: 0,68 nó por chamada, máximo 4 |
 | A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido). Um trace por TSC do round trip (marcas temporárias em `dispatch`, `schedule`, `chan_read`/`chan_write`, `poll_wake_key`) achou o resto: 4 trocas por round trip em vez de 2 (N12, corrigido) e uma busca na tabela de tids por campo no wake e no switch (`d9e8052`). `ipct` smp1, melhor caso: **9,7 → 4,6 µs** entre processos e 4,4 µs entre threads. Restam 2 trocas, o mínimo de um pedido/resposta numa CPU. `[MEDIDO]` por troca: `pick` ~400 ciclos, `runlist_remove` ~540, `runlist_insert` ~750, `account_runtime` ~960. O switch direto pouparia o `pick` e o `remove` nas duas e um insert: ~2,6k de ~17k ciclos (TSC de 3,7 GHz), **teto de ~15%**. Falta o desenho: entregar a CPU ao acordado só quando o EEVDF o escolheria de qualquer jeito |
 
@@ -95,7 +95,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 |---|---|---|---|---|
 | A5.1 | Leitura: clusters contíguos numa requisição | FIXED | G5.1 | `b550fdd`; `test-fs-read` byte a byte (PASS de novo nesta rodada) |
 | A5.2 | Escrita: run contíguo num comando | FIXED | G5.4 | `3e236c3` |
-| A5.3 | Readahead assíncrono com os vários slots do AHCI | PARTIAL | — | `1330490`: read-ahead **síncrono**. Uma leitura que começa o arquivo ou continua a anterior lê até os 64 KiB do buffer de run pela cadeia contígua, e as seguintes saem do buffer; `cluster_write`/`run_write` invalidam (oráculo no `vfs.self_test`; um mutante sem invalidação falha no selftest). `[MEDIDO]` `fs-read`: as mesmas 754 leituras (688 de 4–16 KiB) passaram de 760 para **118 comandos de disco**. Arquivo de 2 MiB em pedaços de 4 KiB (KVM, A/B intercalado 2+2 boots): 43–59 → ~9 ms; com seek aleatório, sem mudança. Falta a parte **assíncrona** (o próximo bloco em voo enquanto o atual é copiado, mais de um slot): o `run_sync` continua com um comando por vez |
+| A5.3 | Readahead assíncrono com os vários slots do AHCI | FIXED | — | `1330490`: read-ahead síncrono no run buffer (754 leituras do `fs-read`: 760 → **118 comandos**; 2 MiB em pedaços de 4 KiB: 43–59 → ~9 ms, ~3,8 ms com a janela de FAT de N10). `86ec2de` + `95ace6b`: a parte assíncrona. `io.read_submit`/`read_wait` e dois campos opcionais no `StorageDevice` (só o AHCI tem; o `ram0` não). Depois de uma leitura sequencial, a run seguinte da cadeia vai para um segundo buffer de 64 KiB enquanto o chamador copia; a leitura que chega nela espera e troca os buffers. Com isso há dois comandos em slots diferentes ao mesmo tempo. Uma escrita na faixa espera a leitura e a descarta. Oráculo: o `vfs.self_test` reescreve um pedaço da faixa do prefetch; num `/` em AHCI (`root=ahci-p0`, o único dispositivo com leitura assíncrona) o kernel sem o descarte falha em KVM smp1/2 e TCG. `[MEDIDO]` 2 MiB em pedaços de 4 KiB: 33 de 33 prefetches usados; a espera dentro do guest por 64 KiB caiu de ~250k ciclos (a leitura síncrona) para ~12k. O tempo de relógio não muda aqui (~3,6–3,9 ms), porque a thread de I/O do QEMU, que emula o disco, divide com a vCPU o teto de 100% de CPU; num disco real os dois andam em paralelo |
 | A5.4 | `BlockRequest` alocado por requisição em `io.run_sync` | NOT_APPLICABLE | — | `[MEDIDO]` com A5.1 sobra ~1 requisição por 64 KiB contíguos, e o heap inteiro (todas as alocações do kernel) recebe ≤ ~340 aquisições/s no desktop, sem contenção (A12.1). Um `kmalloc`/`kfree` de ~100 ciclos por requisição de disco não aparece |
 
 ### 6. Cópias e zeros byte a byte
@@ -218,6 +218,9 @@ Este agente não edita o Caustic nem o caustic-media.
 - `sleep(1 ms)`: overshoot de 4,2 para 0,28 ms (smp1) e de 8,5 para 0,38 ms (smp2).
 
 ## Gates desta rodada
+
+- **Erro no meu gate, corrigido.** O `tsc-matrix.sh` (helper temporário) rodava com `--no-build --iso build/tsc-st.iso` sem refazer a ISO. A ISO era das 03:55, e a `tsc-st-hpet.iso` das 02:51. Por isso, os "selftest 60/60" que reportei para `73cee7a`, `d9e8052`, `13c6a6b` e `aee66de` rodaram um kernel anterior. O verify, o fs-read e a suíte desses commits geram a própria ISO e valeram. O script agora refaz as duas ISOs antes de rodar e imprime as horas do `kernel.elf` e das ISOs. A matriz na ponta (`95ace6b`, que contém os quatro commits) deu 60/60 em TCG smp1, KVM smp1/2 e KVM `clock=hpet nopge nomsi`.
+- Selftest com `/` num disco AHCI (`root=ahci-p0`, perfil `verify`): 60/60 em KVM smp1/2 e TCG smp1. A ISO live monta `/` no `ram0`, então até aqui o selftest do VFS nunca tinha rodado sobre o AHCI.
 
 - Selftest `smoke selftest`: 60 PASS / 0 FAIL em TCG smp1, KVM smp1, KVM smp2 e KVM smp2 com `clock=hpet nopge`. Mais 22 PASS em KVM+invtsc, smp1/2, no build do relógio.
 - `verify.sh`: 6/6 em TCG smp1 e em KVM smp2, depois de cada commit de kernel.
