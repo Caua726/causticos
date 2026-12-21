@@ -25,13 +25,13 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 |---|---:|---:|
 | FIXED | 41 | 60,3% |
 | PARTIAL | 2 | 2,9% |
-| UNRESOLVED | 5 | 7,4% |
+| UNRESOLVED | 4 | 5,9% |
 | BLOCKED | 10 | 14,7% |
-| NOT_APPLICABLE | 10 | 14,7% |
+| NOT_APPLICABLE | 11 | 16,2% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 53 de 68 (77,9%). Resolvidos
-(FIXED + NOT_APPLICABLE): 51 de 68 (75,0%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 54 de 68 (79,4%). Resolvidos
+(FIXED + NOT_APPLICABLE): 52 de 68 (76,5%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N13) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
@@ -159,7 +159,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | ID | Subitem | Estado | Plano | Evidência |
 |---|---|---|---|---|
 | A19.1 | MSI/MSI-X por dispositivo | FIXED | G19.2 | `d18c512`. O barramento PCI ganhou `setup_msi`/`disable_msi`: MSI-X primeiro (todas as entradas da tabela num vetor), depois MSI (uma mensagem); o `spec` dá um vetor próprio a quem pede `irq: auto` e cai para a linha se não houver MSI, vetor livre ou com `nomsi` no cmdline. O virtio com MSI-X configura `msix_config` e `queue_msix_vector` (confere a leitura de volta) e deixa de ler o ISR. No q35: vnet, vtablet e vsnd em MSI-X, AHCI e HDA em MSI, e1000 (82540EM, sem MSI) sozinho na linha 11. `[MEDIDO]` ciclos por handler no `fs-read` sob KVM: antes, cada IRQ de disco rodava AHCI (~143k) + vnet (~25,5k) + e1000 (~25,5k) ≈ 194k ciclos; o vsnd pagava ~3,9k do vtablet por IRQ. Depois, o AHCI roda sozinho (~128k por IRQ, 5 acessos MMIO que o §10.1.2 exige), **−34% por IRQ de disco**. Ver N7 |
-| A20.1 | Páginas de 2 MiB para blocos grandes | UNRESOLVED | G20.1 | Backbuffer/surfaces. Exige alinhamento e unmap/free de PDE |
+| A20.1 | Páginas de 2 MiB para blocos grandes | NOT_APPLICABLE | G20.1 | `[MEDIDO]` custo de um miss de TLB aqui (KVM com EPT, Ryzen 5600X), com um bench temporário: uma cadeia de ponteiros aleatória, uma linha por página, linhas espalhadas pelos conjuntos do cache, 3 passadas. Com 2.048 páginas (cabe na STLB de 2.048 entradas; linhas no L2) dá ~4,8 ns por salto; com 4.096 páginas (não cabe; linhas ainda no L2) dá 15–18 ns. **Um miss custa ~11–13 ns.** Os blocos grandes daqui (backbuffer, surfaces, o quadro do backdrop) são percorridos em sequência: um miss a cada 1.024 pixels por fluxo, 2–3 fluxos no compose. Isso dá ~0,035 ns por pixel contra ~5,9 ns por pixel do compose (N11), **< 1%**, e ≤ 1,5% mesmo com um miss de 30 ns. O commit de uma surface de 4 MB, ~0,7 ms a ~680 ns por página, só acontece ao criar janela. Mapear PDEs de 2 MiB exigiria tratar folhas grandes em todo walker (`leaf_table`, `copy_*_user`, `key_find`, unmap/free) para ganhar menos de 1% |
 | A20.2 | `vmm_map_page` desce a árvore por página | FIXED | G11.3 | `ce19c26`: `commit_locked` já achava a tabela-folha uma vez por 2 MiB para conferir o que estava mapeado; agora escreve cada PTE nela (`vmm.leaf_set`, `back_anon_leaf`) e só faz a descida completa na primeira página de uma folha que ainda não existe. `[MEDIDO]` `mmap` de 64 MiB repetido 6× por boot, A/B intercalado 2+2 boots KVM smp1 (10 amostras quentes de cada): mediana **~780 → ~680 ns por página (−13%)**. O resto é zerar 4 KiB |
 | A20.3 | `commit_locked`: duas caminhadas por página | FIXED | — | `bb891b4`: cobertura por VMA, uma descida por 2 MiB. Veja N1 |
 | A21.1 | Buffer de escrita único no VFS | NOT_APPLICABLE | G21.1 | `[MEDIDO]` 30.139 writes → 49 flushes (615:1); a troca de arquivo só acontece entre comandos |
