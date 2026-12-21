@@ -272,3 +272,34 @@ Continua aberto:
 - **A5.3**, a parte assíncrona.
 
 Os BLOCKED seguem com os requisitos em §Dependências.
+
+### Rodada 3, segunda parte
+
+Placar: **41 FIXED, 2 PARTIAL, 4 UNRESOLVED, 10 BLOCKED e 11 NOT_APPLICABLE**.
+Tratados: 79,4%. Resolvidos (FIXED + NOT_APPLICABLE): 76,5%.
+
+| O quê | Antes | Depois | Commits |
+|---|---|---|---|
+| Round trip de IPC, smp1, entre processos (melhor caso, A/B intercalado) | 4,57 µs | **4,09–4,15 µs** | `aee66de`, `8da8cc8`, `607cac0` |
+| Round trip de IPC, smp1, entre threads | 4,39–4,41 µs | 4,00–4,01 µs | idem |
+| Espera do leitor por 64 KiB lidos em sequência, dentro do guest | ~250k ciclos | ~12k ciclos | `86ec2de`, `95ace6b` |
+
+- **A5.3, FIXED.** A run seguinte de uma leitura sequencial vai para um segundo
+  buffer enquanto o chamador copia; o AHCI fica com dois comandos em voo. O
+  tempo de relógio não muda aqui, porque a thread de I/O do QEMU divide com a
+  vCPU o teto de 100% de CPU.
+- **A11.2 (PCID), NOT_APPLICABLE.** Medido: a diferença inteira entre processos
+  e threads é ≤ 0,1 µs por round trip.
+- **A20.1 (páginas de 2 MiB), NOT_APPLICABLE.** Medido: um miss de TLB custa
+  ~11–13 ns, e nos percursos sequenciais dos blocos grandes isso fica abaixo de
+  1%.
+- **A14.3, medido.** As três cópias do RX: ~398 e ~168 ciclos por quadro nas duas
+  primeiras, de ~959 do `net_read`.
+- **Erro no meu gate.** O helper da matriz de selftest usava uma ISO velha. Os
+  "60/60" que reportei para `73cee7a`, `d9e8052`, `13c6a6b` e `aee66de` eram de
+  um kernel anterior. O helper agora refaz as ISOs, e a matriz na ponta passou
+  60/60 nas quatro configurações.
+- **Selftest com `/` num disco AHCI**, novo. Antes o selftest do VFS só rodava
+  sobre o `ram0`. Agora dá 60/60 em KVM smp1/2 e TCG, e pega o mutante sem o
+  descarte do prefetch.
+
