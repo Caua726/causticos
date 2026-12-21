@@ -25,13 +25,13 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 |---|---:|---:|
 | FIXED | 41 | 60,3% |
 | PARTIAL | 2 | 2,9% |
-| UNRESOLVED | 6 | 8,8% |
+| UNRESOLVED | 5 | 7,4% |
 | BLOCKED | 10 | 14,7% |
-| NOT_APPLICABLE | 9 | 13,2% |
+| NOT_APPLICABLE | 10 | 14,7% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 52 de 68 (76,5%). Resolvidos
-(FIXED + NOT_APPLICABLE): 50 de 68 (73,5%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 53 de 68 (77,9%). Resolvidos
+(FIXED + NOT_APPLICABLE): 51 de 68 (75,0%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N13) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
@@ -68,7 +68,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A2.3 | `kmalloc`/`kfree` de nó RB por insert/remove | FIXED | G2.1 | `7d30a1a`: `rb_insert_node`/`rb_delete_node` não alocam |
 | A2.4 | `thr_get` → `thread_ptr` (hash + preempt) em todo acesso; cache do thread atual por CPU | FIXED | — | `08196d5`: `PerCpu.current_ptr` (gs:0xC8, conferido em `check_offsets`), mantido pelo `set_current_tid`. A thread acha o próprio registro com um load via gs e confere o `tid` dentro dele. `[MEDIDO]` ~287 chamadas de `thread_ptr` por round trip de IPC, a maioria para a própria thread; `ipct` smp1, melhor caso: 9,68–9,77 → 9,28–9,31 µs (−4%). A tabela de tids continua para as outras threads. Depois, o wake, o switch e a run queue passaram a buscar o registro de outras threads uma vez por função (`d9e8052`, `aee66de`): `ipct` smp1 4,57–4,58 → 4,31–4,35 µs depois de N12 |
 | A2.5 | Wake path (`place_vruntime` → média da banda) | NOT_APPLICABLE | — | A mesma varredura de A2.1, com a mesma medida: 0,68 nó por chamada, máximo 4 |
-| A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido). Um trace por TSC do round trip (marcas temporárias em `dispatch`, `schedule`, `chan_read`/`chan_write`, `poll_wake_key`) achou o resto: 4 trocas por round trip em vez de 2 (N12, corrigido) e uma busca na tabela de tids por campo no wake e no switch (`d9e8052`). `ipct` smp1, melhor caso: **9,7 → 4,6 µs** entre processos e 4,4 µs entre threads. Restam 2 trocas, o mínimo de um pedido/resposta numa CPU. `[MEDIDO]` por troca: `pick` ~400 ciclos, `runlist_remove` ~540, `runlist_insert` ~750, `account_runtime` ~960. O switch direto pouparia o `pick` e o `remove` nas duas e um insert: ~2,6k de ~17k ciclos (TSC de 3,7 GHz), **teto de ~15%**. Falta o desenho: entregar a CPU ao acordado só quando o EEVDF o escolheria de qualquer jeito |
+| A2.6 | Switch direto | UNRESOLVED | — | A auditoria põe "só depois". Metade do piso de ~20 µs era a reescrita do timer da LAPIC a cada `schedule()` (N6, corrigido). Um trace por TSC do round trip (marcas temporárias em `dispatch`, `schedule`, `chan_read`/`chan_write`, `poll_wake_key`) achou o resto: 4 trocas por round trip em vez de 2 (N12, corrigido) e uma busca na tabela de tids por campo no wake e no switch (`d9e8052`). `ipct` smp1, melhor caso: **9,7 → 4,6 µs** entre processos e 4,4 µs entre threads. Restam 2 trocas, o mínimo de um pedido/resposta numa CPU. `[MEDIDO]` por troca: `pick` ~400 ciclos, `runlist_remove` ~540, `runlist_insert` ~750, `account_runtime` ~960. O switch direto pouparia o `pick` e o `remove` nas duas e um insert: ~2,6k de ~17k ciclos (TSC de 3,7 GHz), **teto de ~15%**. Falta o desenho: entregar a CPU ao acordado só quando o EEVDF o escolheria de qualquer jeito. Depois disso, mais três cortes no mesmo caminho. `aee66de`: insert e remove da run queue buscam o registro uma vez. `8da8cc8`: a contabilidade não calcula mais um lag que nada lia (uma varredura da banda e uma divisão por cobrança). `607cac0`: com um só candidato na banda, o `pick` não calcula a média, porque ele é a escolha de qualquer jeito, e esse é exatamente o caso da troca em que o `prev` bloqueia. `ipct` smp1: **4,6 → 4,09–4,15 µs** entre processos e 4,00–4,01 µs entre threads. Um trace agregado (10.000 trocas) dá por troca: `pick` 433, `remove` 392, insert do `prev` 455, contabilidade 380, TSS/CR3/FS 596 ciclos. Testei trocar os acessores do rbtree por acesso direto e não mudou nada mensurável; revertido. O teto que sobra para o switch direto é ~0,8k ciclos por troca, **~10% do round trip** |
 
 ### 3. Terminal
 
@@ -135,7 +135,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | ID | Subitem | Estado | Plano | Evidência |
 |---|---|---|---|---|
 | A11.1 | `CR4.PGE` + `PTE_GLOBAL` nos mapeamentos estáticos do kernel | FIXED | G11.2 | `e8d914a`: HHDM e imagem do kernel (1.729 folhas); a janela kvmap fica de fora (shootdown por reload de CR3). `nopge` desliga. A/B smp1, 8+8 execuções: melhor 20,3–22,4 µs contra 21,1–28,6 µs, mediana −4% |
-| A11.2 | PCID | UNRESOLVED | G11.1 | Teto medido, smp1 em 4 boots: entre processos 9,68–9,77 µs, entre threads do mesmo processo 9,38–9,63 µs. Com páginas globais (A11.1), CR3+TLB valem ≤ 0,3 µs por round trip. Antes de N6 eram ~2 µs de 22. Depois de N12 o round trip é 4,6 µs entre processos e 4,4 µs entre threads: a diferença, ~0,2 µs (~5%), é o teto atual |
+| A11.2 | PCID | NOT_APPLICABLE | G11.1 | O PCID só poupa a recarga da TLB do usuário a cada troca de espaço de endereçamento; a troca de CR3 continua. `[MEDIDO]`, `ipct` com tudo desta rodada (`607cac0`, KVM smp1, A/B 2+2): entre processos 4,09–4,15 µs, entre threads do mesmo processo 4,00–4,01 µs. A diferença inteira, CR3 + TLB + o resto que muda entre processos, é **≤ 0,1 µs por round trip, ≤ 50 ns por troca (~2,5%)**. Esse é o teto do PCID. Com as páginas globais (A11.1), o kernel não perde a TLB na troca, e o custo que o PCID ataca está medido como quase ausente. O desenho, se um dia valer, está anotado: uma geração de TLB por aspace; slots de PCID por CPU indexados por um id único de aspace, não pelo ponteiro, por causa de ABA; reload com flush quando a geração mudou; e uma auditoria de que todo mapeamento do kernel é global, porque INVLPG e reload de CR3 não limpam entradas não globais de outros PCIDs |
 | A12.1 | `heap_lock` global → magazines por CPU | NOT_APPLICABLE | G12.1 | `[MEDIDO]` contadores temporários no `hirq_save`. Desktop smp2 por ~60 s (boot + as 5 fases do `bench-desktop`): 20.372 aquisições, **2** encontraram o lock ocupado, 1.221 ciclos de espera no total. IPC (10.000 round trips smp2): 612 aquisições, 0 contenção. O caminho de switch e o de canal não alocam (A2.3); magazines por CPU não teriam o que tirar |
 | A12.2 | Alocação no caminho de switch | FIXED | G2.1 | = A2.3 (`7d30a1a`) |
 
