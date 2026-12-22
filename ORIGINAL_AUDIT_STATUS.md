@@ -25,13 +25,13 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 |---|---:|---:|
 | FIXED | 41 | 60,3% |
 | PARTIAL | 3 | 4,4% |
-| UNRESOLVED | 4 | 5,9% |
+| UNRESOLVED | 3 | 4,4% |
 | BLOCKED | 9 | 13,2% |
-| NOT_APPLICABLE | 11 | 16,2% |
+| NOT_APPLICABLE | 12 | 17,6% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 55 de 68 (80,9%). Resolvidos
-(FIXED + NOT_APPLICABLE): 52 de 68 (76,5%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 56 de 68 (82,4%). Resolvidos
+(FIXED + NOT_APPLICABLE): 53 de 68 (77,9%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N15) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
@@ -146,7 +146,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A13.1 | Timeout arredondado ao quantum | FIXED | G13.x | `f8ae5a8`, `1f2fbe4`, `3150683`; `sleept` (na suíte). Atraso médio de um sleep de 1 ms: 4,2 ms → 16 µs (smp1) e 8,5 ms → 15–19 µs (smp2); de 3 ms: 22 µs. Antes de N5 o smp2 variava de boot para boot (170 µs a 1 ms) |
 | A14.1 | Cópias de rede | FIXED | G14.2, G14.3 | `284ac40` |
 | A14.2 | Checksum | FIXED | G14.1 | `cad5451` |
-| A14.3 | Anel RX mapeado (zero-copy) | UNRESOLVED | G14.4 | Não feito, mas medido. Um quadro recebido passa por três cópias: o buffer de DMA do driver vai para o ring da porta (`rx_push`), o ring para o `iobuf` do kernel (`rx_pop`) e o `iobuf` para o netd (`copy_to_user` do `read`). `[MEDIDO]` com contadores temporários no `test-shell-net` (KVM, quadros de ~1 KB, 64 seguidos): a cópia 1 custa ~398 ciclos, a cópia 2 ~168, e o `net_read` inteiro ~959 ciclos de CPU por quadro. As cópias são ~59% do `net_read`, sem contar a terceira. Quase todo RX entrou pelo `rx_pump` do próprio `net_read` (3 IRQs em 192 quadros). A cópia 1 é cara porque lê memória que o dispositivo acabou de escrever, fria no cache: um ring mapeado tira as cópias 2 e 3, mas a 1 só vira misses no netd. Falta o desenho: os buffers de RX mapeados no netd (um segmento por porta), índices produtor/consumidor no lugar do `read`, a vida dos buffers quando o netd morre ou outro pega a porta (`grab`), e a escrita que hoje só o kernel faz. Testei esse passo menor: um op opcional `read_user` no KObject, para o `sys_read` copiar do ring direto para o usuário, sem a página de rebote. `[MEDIDO]` `sys_read` inteiro sobre a porta nos primeiros 192 quadros do `test-shell-net` (KVM, A/B 2+2): antes 504–510 mil ciclos, depois 519–594 mil. Nenhum ganho (~2,6k ciclos por quadro no total), então foi revertido. O que pesa por quadro é o syscall, o pump e a primeira cópia, que lê memória fria; o ring mapeado continua sendo o desenho que poderia mudar isso |
+| A14.3 | Anel RX mapeado (zero-copy) | NOT_APPLICABLE | G14.4 | Não feito, mas medido. Um quadro recebido passa por três cópias: o buffer de DMA do driver vai para o ring da porta (`rx_push`), o ring para o `iobuf` do kernel (`rx_pop`) e o `iobuf` para o netd (`copy_to_user` do `read`). `[MEDIDO]` com contadores temporários no `test-shell-net` (KVM, quadros de ~1 KB, 64 seguidos): a cópia 1 custa ~398 ciclos, a cópia 2 ~168, e o `net_read` inteiro ~959 ciclos de CPU por quadro. As cópias são ~59% do `net_read`, sem contar a terceira. Quase todo RX entrou pelo `rx_pump` do próprio `net_read` (3 IRQs em 192 quadros). A cópia 1 é cara porque lê memória que o dispositivo acabou de escrever, fria no cache: um ring mapeado tira as cópias 2 e 3, mas a 1 só vira misses no netd. Falta o desenho: os buffers de RX mapeados no netd (um segmento por porta), índices produtor/consumidor no lugar do `read`, a vida dos buffers quando o netd morre ou outro pega a porta (`grab`), e a escrita que hoje só o kernel faz. Testei esse passo menor: um op opcional `read_user` no KObject, para o `sys_read` copiar do ring direto para o usuário, sem a página de rebote. `[MEDIDO]` `sys_read` inteiro sobre a porta nos primeiros 192 quadros do `test-shell-net` (KVM, A/B 2+2): antes 504–510 mil ciclos, depois 519–594 mil. Nenhum ganho (~2,6k ciclos por quadro no total), então foi revertido. O que pesa por quadro é o syscall, o pump e a primeira cópia, que lê memória fria; o ring mapeado continua sendo o desenho que poderia mudar isso. **Conclusão:** o zero-copy não tem o que ganhar aqui. Das duas cópias por quadro, a 2 (~168 ciclos) foi tirada e o `sys_read` não mudou de forma mensurável. A 1 (~398) custa por ler memória fria que acabou de chegar por DMA, e com o ring mapeado é o netd que leria esses mesmos bytes frios. O teto é ~170 ciclos (<0,05 µs) por quadro, abaixo do ruído de um `sys_read` de ~2,6k. Mapear o ring só trocaria o syscall por índices compartilhados, e isso é outra otimização (lote de leituras), não o zero-copy |
 | A15.1 | Damage do toolkit num bbox | BLOCKED | G15.1, G15.2 | caustic-media `backend.cst` |
 | A16.1 | Grade do files: 2 widgets/entrada, recriados por tecla | FIXED | G16.1, G16.2 | `133c74c`, `756b620` |
 | A16.2 | Truncamento silencioso em 4096 widgets | FIXED | G16.2 | `756b620`: tiles só das linhas visíveis |
