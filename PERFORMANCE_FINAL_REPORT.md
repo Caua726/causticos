@@ -303,3 +303,23 @@ Tratados: 79,4%. Resolvidos (FIXED + NOT_APPLICABLE): 76,5%.
   sobre o `ram0`. Agora dá 60/60 em KVM smp1/2 e TCG, e pega o mutante sem o
   descarte do prefetch.
 
+
+### Rodada 3, terceira parte
+
+Placar: **41 FIXED, 3 PARTIAL, 4 UNRESOLVED, 9 BLOCKED e 11 NOT_APPLICABLE**.
+
+- **Relógio sem syscall (A10.4, lado do kernel), `993d845`.** O `SYS_CLOCK_PAGE`
+  mapeia uma página só-leitura com os parâmetros do relógio. O `clockt` entrou
+  na suíte e confere 200.000 leituras contra o syscall, sem tolerância. Custo
+  por leitura: kvmclock **104 → 25 ns**, invtsc **91–92 → 12–15 ns**. Falta o
+  `time_ns` do std do Caustic usar a página.
+- **N14, `ed5d4f6`.** Nada é mapeado nos primeiros 64 KiB sem pedido; antes um
+  ponteiro nulo com offset pequeno podia ler uma página real.
+- **Integração com o branch do agente do Caustic (`agent/night-caustic`).** O
+  userspace inteiro compilou contra o std e o toolchain de lá. Deu `verify` 6/6
+  em KVM smp1/2 e TCG smp1, suíte 37/37, `tty-hold` e `clip-focus` PASS. Os itens
+  de terminal (A3.1, A3.2, A3.3, A3.4, A4.1 e A4.4) estão consertados lá e se
+  integram. Falta o merge e a instalação.
+- **N15.** O compilador desse branch gera um kernel que não boota: nenhum byte no
+  serial. Com o compilador instalado, o mesmo kernel dá 60 PASS. Fica para o
+  agente do Caustic e impede instalar esse toolchain por enquanto.
