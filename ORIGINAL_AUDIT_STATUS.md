@@ -212,6 +212,21 @@ Um item fica BLOCKED só quando o conserto mora em outro repositório. O goal pr
 - **A24.1 e N2 (`std/thread.cst`):** o `thread.cst` do branch é igual ao do main, sem caminho CausticOS. O `ipct` contorna com `sys.thread_start`, que funciona. Não há alternativa neste repo sem trocar a API do std.
 - **A15.1, A16.3 e G29 (caustic-media):** o damage em bbox, o `dirmodel` relendo a pasta por tecla e o decoder PNG no laço da UI são código do toolkit. Este repo não tem cópia dele para consertar.
 
+### Bloqueios por ID
+
+| ID | Repositório | Requisito exato | Oráculo | Alternativa tentada aqui |
+|---|---|---|---|---|
+| A3.1 | Caustic `std/causticos/term.cst` | `_glyph_c`/`_cursor` em modo TEXT sem `_putpix` | `test-wterm-output`, suíte | Feito em `0d2b6a1` (agent/night-caustic) e integrado aqui (verify 6/6 ×3, suíte 37/37). O que falta é merge e instalação, e N15 impede instalar. Cópia local do std rejeitada (fork) |
+| A3.2 | Caustic `term.cst` | `_grid_get`/`_grid_set`/`_live_phys` sem divisão por acesso | idem | Idem A3.1 |
+| A3.4 | Caustic `std/causticos/font.cst` | tabela ASCII para `glyph_index` | idem | Idem A3.1. Do lado daqui, o repl já evita a tabela (`4b0358e`) |
+| A3.5 | Caustic `term.cst` + este repo | API de dica de scroll; wterm e compositor movem a região | `scenet`/`blitt`-style byte a byte da região movida | API em `0d2b6a1`. O uso aqui espera o std instalado |
+| A4.1 | Caustic `term.cst` | `flush` apresenta só o retângulo sujo | idem A3.1 | Idem A3.1. O wterm daqui já não faz flush de pixels (`318b22f`) |
+| A4.4 | Caustic `term.cst` | scroll em modo pixel sem memmove da tela | idem A3.1 | Idem A3.1 |
+| A24.1 / N2 | Caustic `std/thread.cst` | `spawn` com caminho CausticOS (`SYS_THREAD_START`) e pilha commitada sob demanda explícita | `ipct` com `thread.spawn` no lugar de `sys.thread_start` | O `ipct` usa `sys.thread_start` direto. Não muda no branch do agente (o arquivo é igual ao do main) |
+| A15.1 | caustic-media (toolkit) | damage como lista de retângulos, não bbox | contagem de pixels compostos no `bench-desktop` | Sem cópia do toolkit neste repo para mudar |
+| A16.3 | caustic-media (files) | `set_filter` filtra a lista em memória, sem reler a pasta | tempo por tecla no `bench-files` | Idem A15.1. O lado do kernel (`dir_list` em lote) já está feito |
+| G29 | caustic-media (files) | decodificar miniaturas fora do laço da UI (thread ou fatias) | latência por tecla com uma pasta de fotos (`bench-pics`) | Idem A15.1. Medido ~204 ms por miniatura no laço |
+
 ## Dependências entre repositórios
 
 Este agente não edita o Caustic nem o caustic-media.
