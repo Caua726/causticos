@@ -24,15 +24,15 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 | Estado | Qtde | % |
 |---|---:|---:|
 | FIXED | 41 | 60,3% |
-| PARTIAL | 2 | 2,9% |
+| PARTIAL | 3 | 4,4% |
 | UNRESOLVED | 4 | 5,9% |
-| BLOCKED | 10 | 14,7% |
+| BLOCKED | 9 | 13,2% |
 | NOT_APPLICABLE | 11 | 16,2% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 54 de 68 (79,4%). Resolvidos
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 55 de 68 (80,9%). Resolvidos
 (FIXED + NOT_APPLICABLE): 52 de 68 (76,5%). Contagem feita por script sobre
-as linhas `A*` abaixo. Os achados novos (N1–N13) estão fora dessa conta; todos
+as linhas `A*` abaixo. Os achados novos (N1–N15) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
 Na reconciliação anterior eram 64 subitens: 24 FIXED, 2 PARTIAL, 9 UNRESOLVED,
@@ -74,20 +74,20 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 
 | ID | Subitem | Estado | Plano | Evidência / próximo passo |
 |---|---|---|---|---|
-| A3.1 | `_glyph_c`/`_cursor` chamam `_putpix` 144×/caractere em modo TEXT | BLOCKED | G3.1 | `../Caustic/std/causticos/term.cst` (`_glyph_c` ainda faz o laço). `318b22f` tirou só o flush de pixels do wterm, que é outra coisa |
-| A3.2 | Divisão por acesso ao grid (`_grid_get`/`_grid_set`/`_live_phys`) | BLOCKED | — | Caustic `term.cst`. `wterm_grid.cst:flatten_rows` é deste repo e repete a divisão por linha, não por caractere |
-| A3.3 | `cp_width` sem caminho rápido ASCII | PARTIAL | G3.2 | `4b0358e`: o repl (deste repo) trata ASCII sem a tabela. `cpwidth.cst` (Caustic) não tem o fast path |
-| A3.4 | Cache ASCII de `font.glyph_index` | BLOCKED | — | Caustic `font.cst` |
-| A3.5 | Primitivo de scroll | BLOCKED | G3.4 | Protocolo + Caustic `term.cst` + toolkit (caustic-media) |
+| A3.1 | `_glyph_c`/`_cursor` chamam `_putpix` 144×/caractere em modo TEXT | BLOCKED | G3.1 | `../Caustic/std/causticos/term.cst` (`_glyph_c` ainda faz o laço). `318b22f` tirou só o flush de pixels do wterm, que é outra coisa. Conserto já existe no Caustic, branch `agent/night-caustic` (`0d2b6a1`), sem merge no main e sem instalar. Integração verificada (ver §Bloqueios) |
+| A3.2 | Divisão por acesso ao grid (`_grid_get`/`_grid_set`/`_live_phys`) | BLOCKED | — | Caustic `term.cst`. `wterm_grid.cst:flatten_rows` é deste repo e repete a divisão por linha, não por caractere. Conserto já existe no Caustic, branch `agent/night-caustic` (`0d2b6a1`), sem merge no main e sem instalar. Integração verificada (ver §Bloqueios) |
+| A3.3 | `cp_width` sem caminho rápido ASCII | PARTIAL | G3.2 | `4b0358e`: o repl (deste repo) trata ASCII sem a tabela. `cpwidth.cst` (Caustic) não tem o fast path. O fast path do `cpwidth.cst` também já está em `0d2b6a1` (agent/night-caustic), integração verificada |
+| A3.4 | Cache ASCII de `font.glyph_index` | BLOCKED | — | Caustic `font.cst`. Conserto já existe no Caustic, branch `agent/night-caustic` (`0d2b6a1`), sem merge no main e sem instalar. Integração verificada (ver §Bloqueios) |
+| A3.5 | Primitivo de scroll | BLOCKED | G3.4 | Protocolo + Caustic `term.cst` + toolkit (caustic-media). `0d2b6a1` traz o lado do Caustic: `set_scroll_hint`/`take_scroll`, opt-in. O lado deste repo (o wterm e o shell pedirem a dica e o compositor mover a região) só pode usar a API depois que ela estiver no std instalado |
 
 ### 4. Shell fullscreen
 
 | ID | Subitem | Estado | Plano | Evidência / próximo passo |
 |---|---|---|---|---|
-| A4.1 | `term.flush` apresenta a tela inteira, ignora `take_dirty` | BLOCKED | — | Caustic `term.cst:1212`. Present cheio ≈ 0,4 ms (G7.7) |
+| A4.1 | `term.flush` apresenta a tela inteira, ignora `take_dirty` | BLOCKED | — | Caustic `term.cst:1212`. Present cheio ≈ 0,4 ms (G7.7). Conserto já existe no Caustic, branch `agent/night-caustic` (`0d2b6a1`), sem merge no main e sem instalar. Integração verificada (ver §Bloqueios) |
 | A4.2 | `pump_job` apresenta a cada leitura | FIXED | G4.1 | `e696c56` |
 | A4.3 | Ler 4 KiB em vez de 256 B | FIXED | G4.1, G18.1 | `e696c56`, `228d518` (wterm: 2,3× no A/B) |
-| A4.4 | `_scroll` em modo pixel faz memmove de quase a tela | BLOCKED | — | Caustic `term.cst` |
+| A4.4 | `_scroll` em modo pixel faz memmove de quase a tela | BLOCKED | — | Caustic `term.cst`. Conserto já existe no Caustic, branch `agent/night-caustic` (`0d2b6a1`), sem merge no main e sem instalar. Integração verificada (ver §Bloqueios) |
 
 ### 5. FAT32 / disco
 
@@ -128,7 +128,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A10.1 | HPET: 3 leituras MMIO por chamada | FIXED | G10.1 | `74ea943` (1 leitura) |
 | A10.2 | Divisões em `ticks_to_ns` | FIXED | G10.3 | `51d34b7`: o caminho TSC é `mul`+`shrd`. No HPET (fallback) a conversão continua |
 | A10.3 | TSC invariante como clocksource | FIXED | — | `51d34b7`, `9800233`. invtsc (calibrado 50 ms contra o HPET), kvmclock com o bit estável, HPET como fallback ou com `clock=hpet`. Leitura: 79–137 ciclos contra ~36.000 do HPET sob KVM; `tscclock_smoke` (monotônico em 100k leituras, ±0,2% do HPET em 20 ms) PASS em TCG, KVM, KVM+invtsc, smp 1/2. IPC: 160 → 22 µs (smp1) e 240 → 35–56 µs (smp2) |
-| A10.4 | Página de relógio em userspace | BLOCKED | — | Quem lê o relógio em userspace é `sys.time_ns` do Caustic std. Requisito em §Dependências. O syscall agora custa uma leitura de kvmclock/TSC, não um exit |
+| A10.4 | Página de relógio em userspace | PARTIAL | — | Lado do kernel feito: `993d845`. `SYS_CLOCK_PAGE` (67) mapeia, só-leitura e NX, a página com os parâmetros do relógio; no kvmclock a própria struct pvclock do hipervisor mora nela. Layout em `abi.cst`. O `clockt` (na suíte) é o consumidor de referência e o oráculo: 200.000 leituras cercadas por dois `SYS_TIME_NOW_NS`, sem tolerância, 0 fora e nenhuma para trás, em kvmclock smp1/2 e invtsc smp1/2. No HPET a página diz "use o syscall". Um kernel que publica o `offset` 5 µs errado falha, e um filho que escreve na página morre por fault. `[MEDIDO]` por leitura: kvmclock **104 → 25 ns**, invtsc **91–92 → 12–15 ns**. Falta o consumidor do std: `sys.time_ns` do Caustic ler a página (requisito em §Dependências) |
 
 ### 11–12. TLB e heap
 
@@ -187,11 +187,30 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N11 | Com o desktop vazio, o compositor gastava ~150 ms de CPU por segundo compondo o fundo animado: ~14,8 Mpx/s a ~10 ns por pixel (troca de canais e as três tabelas do night light, ligado o dia todo) | FIXED | `ee68866`: desvios fora do laço, tabelas já deslocadas por canal, dois pixels por acesso de 64 bits. Uma checagem temporária contra a fórmula antiga conferiu 489 milhões de pixels, 0 diferenças. `[MEDIDO]` compose por segundo (`bench-desktop` com `PROF=1`, A/B 2+2, smp2): vazio **148–153 → 87–91 ms (−41%)**, launcher 123 → 70 ms, janela 61–63 → 37–38 ms |
 | N12 | Toda leitura de canal acordava quem esperava na chave do canal, que é a mesma nas duas direções: o par estacionado lendo a resposta rodava, não achava nada e estacionava de novo. Eram 4 trocas por round trip de pedido/resposta em vez de 2 | FIXED | `13c6a6b`: a leitura só acorda se o ring tinha menos de `POLL_WRITE_UNIT` livres antes do pop, porque só nesse caso há writer estacionado (ring cheio) ou poller esperando espaço. Teste `1a30c1c` no `ipct`: 64 KiB num ring de 8 KiB, com writer bloqueado em `write` e em `poll(WRITABLE)`; o veredito é nenhuma leitura ≥ 25 ms. O mutante que nunca acorda na leitura falha (uma leitura de 45 ms em cada caso, smp1 e smp2); os testes antigos não pegavam, porque o park desiste em 50 ms. `[MEDIDO]` `ipct` smp1: **7,5 → 4,6 µs (−39%)**. Em smp2 não muda (~16,7 µs, ver N13) |
 | N13 | Round trip entre CPUs: ~10 µs dos ~16,7 µs são a CPU remota saindo do `hlt` pelo IPI de resched, sob KVM | Registro | `[MEDIDO]` com o idle girando com `pause` em vez de `hlt` (experimento temporário, revertido), smp2 caiu de 16,7 para **7,0 µs**. Esse experimento rodou com `CPUQuota=200%` por ser uma execução curta com as duas vCPUs girando, acima do limite de 100% do goal; não foi repetido. Caminhos: um haltpoll (girar um pouco antes do `hlt` e avisar o waker para pular o IPI) gasta CPU ociosa; MONITOR/MWAIT na flag de resched resolve em hardware real, mas o QEMU padrão não expõe MONITOR, então não dá para medir aqui |
+| N14 | Mapeamentos sem endereço pedido (surfaces, segmentos, páginas de imagem, mmap anônimo) iam para o primeiro buraco a partir de **0x1000**: um ponteiro nulo com um offset pequeno podia ler uma página real em vez de dar fault. Apareceu porque a primeira página de relógio caiu em 0x1000 | FIXED | `ed5d4f6`: a busca começa em 64 KiB (`MAP_MIN_VA`, como o `mmap_min_addr` do Linux); mapeamento fixo continua escolha de quem chama. O oráculo linear do `vmatree_smoke` usa o mesmo piso, e o `clockt` confere que a página fica acima de 64 KiB. Gates completos verdes |
+| N15 | O compilador do Caustic em `agent/night-caustic` não gera um kernel do CausticOS que boota | Registro (Caustic) | O mesmo fonte do kernel (`993d845`), compilado com o binário `caustic` do worktree do agente do Caustic (de 2026-11-23 22:11) e também com um compilador construído a partir de `1cd7048` (o head do branch, usando aquele binário como estágio 0), não imprime nada no serial e trava antes do primeiro marcador ("KB back from the bootloader"), sob KVM. Com o compilador instalado, o mesmo kernel dá 60 PASS. Repro: `caustic-mk build kernel --force` com esse compilador no PATH, `mkiso.sh --profile verify --cmdline 'smoke selftest'`, `qemu.sh --no-build --iso ... --headless --kvm --smp 1`. Bloqueia instalar esse toolchain para o CausticOS até ser corrigido; o userspace compilado com ele passou em tudo (§Bloqueios) |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
 | G28 | Linha digitada perdida em troca rápida de jobs (1/9) | NOT_APPLICABLE | `[MEDIDO]` Reproduzido 6 de 6: 12 linhas `seq … && touch /gN` digitadas em sequência pelo `sendkey` do monitor; da 6ª em diante saem embaralhadas (Shift preso). A causa é o harness. (1) Sem Enter, sem job nenhum, a linha também para em ~16 caracteres, e o anel do kernel não registra perda: os eventos não chegam ao guest. (2) Com 40 ms entre teclas, 12/12 linhas. (3) A mesma rajada por QMP `input-send-event` (4 ms por evento, ~60 caracteres/s, sem a fila com atraso do `sendkey`), com os jobs começando e terminando no meio: 12/12 linhas e 3.600/3.600 linhas no arquivo, 2 de 2. O shell e o kernel entregam rajadas inteiras; quem perde é a fila do `sendkey` do QEMU. Script em `build/night-tmp/g28.sh` |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | BLOCKED | Decoder PNG no caustic-media |
 
 G28 e G29 vêm do plano de 81 itens e não estão na tabela de 68.
+
+## Bloqueios: o que foi tentado
+
+Um item fica BLOCKED só quando o conserto mora em outro repositório. O goal proíbe editar o Caustic e o caustic-media, então o trabalho daqui é provar o requisito e, quando o outro agente já entregou, provar que a entrega se integra.
+
+- **Integração com o Caustic (`agent/night-caustic`, head `1cd7048`; o commit do terminal é `0d2b6a1`).** Sem escrever no repositório nem no worktree do agente:
+  - o `std` e os submódulos fixados pelo branch saíram por `git archive` para `/var/tmp`;
+  - o std novo não compila com o compilador instalado (`__opt_level`), então o toolchain do branch foi construído lá, com o binário do agente como estágio 0;
+  - o userspace inteiro deste repo (124 programas) compilou contra esse std e esse toolchain;
+  - o kernel ficou com o compilador instalado, por causa de N15.
+  
+  Resultado: `verify` 6/6 em KVM smp1/2 e TCG smp1, suíte **37 passed, 0 failed**, `tty-hold` e `clip-focus` PASS. A3.1, A3.2, A3.3 (parte do Caustic), A3.4, A4.1 e A4.4 estão consertados lá e se integram. O que falta é o merge no main do Caustic e a instalação do toolchain, e N15 impede instalar este. O `wterm-output` drenou em 0,21 s nos dois lados, então esse teste não separa os dois.
+- **Alternativas descartadas para o terminal:** copiar `term.cst`, `cpwidth.cst` e `font.cst` para este repo seria um fork do std com duas cópias divergindo. O que era deste repo já foi feito: `318b22f` (o wterm sem flush de pixels) e `4b0358e` (o repl sem a tabela de largura para ASCII).
+- **A3.5 (scroll):** a API opt-in já existe no Caustic (`0d2b6a1`). O uso dela aqui (wterm e shell pedindo a dica, compositor movendo a região) espera o std instalado.
+- **A10.4 (relógio):** o lado do kernel deixou de esperar o consumidor e foi feito (`993d845`, PARTIAL). Falta o `sys.time_ns` do std usar a página.
+- **A24.1 e N2 (`std/thread.cst`):** o `thread.cst` do branch é igual ao do main, sem caminho CausticOS. O `ipct` contorna com `sys.thread_start`, que funciona. Não há alternativa neste repo sem trocar a API do std.
+- **A15.1, A16.3 e G29 (caustic-media):** o damage em bbox, o `dirmodel` relendo a pasta por tecla e o decoder PNG no laço da UI são código do toolkit. Este repo não tem cópia dele para consertar.
 
 ## Dependências entre repositórios
 
@@ -207,6 +226,7 @@ Este agente não edita o Caustic nem o caustic-media.
 - **Caustic `std/unicode/cpwidth.cst`** (A3.3): `if (cp < 0x20 || cp == 0x7F) return 0; if (cp < 0x7F) return 1;` no topo. Oráculo: a tabela atual para todo cp < 0x80.
 - **Caustic `std/causticos/font.cst`** (A3.4): cache de 128 entradas de `glyph_index`.
 - **Caustic `std/os/causticos.cst` `time_ns`** (A10.4): ler o relógio de uma página só-leitura mapeada pelo kernel, sem syscall. Lado do kernel, a fazer quando houver consumidor: mapear a página do kvmclock (ou uma com `tsc0`/`mult`/`offset` do invtsc) só-leitura em todo aspace e informar o endereço no bloco de início do processo. Teste: `ipct` e um microbenchmark de `time_ns` contra o syscall.
+- **Caustic `std/os/causticos.cst` `time_ns` sobre a página (A10.4)**: `SYS_CLOCK_PAGE` (67) uma vez, guardado; ler como `userspace/tests/clockt.cst` `page_ns()` (modo 0 → `syscall(1)`). Teste: o próprio `clockt` com o `time_ns` do std no lugar do `page_ns` local.
 - **Caustic `std/thread.cst`** (A24.1, N2): `spawn` funcionando no CausticOS e com stack configurável. Teste: o `ipct` com `thread.spawn` no lugar de `sys.thread_start`.
 - **caustic-media** (A15.1, A16.3, G29, parte de A3.5): lista de 4–8 rects no `backend.cst`; `dirmodel` filtrando em memória; decoder PNG fora do laço da UI.
 
