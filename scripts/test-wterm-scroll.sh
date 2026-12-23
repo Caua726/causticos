@@ -179,7 +179,7 @@ CASES = [
     ('after',  'seq 1 45'),
     # output arriving while a line is being typed: the cursor sits mid-row on
     # the bottom row as the screen moves under it
-    ('bg',     'sleep 1 && seq 1 3 &'),
+    ('bg',     'sleep 1 && echo late &'),   # one write: when it lands does not split it
 ]
 bad = 0
 for tag, cmd in CASES:
