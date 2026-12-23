@@ -29,7 +29,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$PY" scripts/mkroot.py --profile desktop --img "$WORK/root.img" -q
+# BENCH_ADD: more mkroot --add arguments (a user config to compare, say:
+# BENCH_ADD="--add my.cst:/var/wm/config.cst").
+"$PY" scripts/mkroot.py --profile desktop --img "$WORK/root.img" ${BENCH_ADD:-} -q
 bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0' --out "$WORK/boot.iso" >/dev/null
 QEMU_ISO="$WORK/boot.iso"
 QEMU_DISK="$WORK/root.img"
