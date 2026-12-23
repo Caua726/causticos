@@ -323,3 +323,64 @@ Placar: **41 FIXED, 3 PARTIAL, 4 UNRESOLVED, 9 BLOCKED e 11 NOT_APPLICABLE**.
 - **N15.** O compilador desse branch gera um kernel que não boota: nenhum byte no
   serial. Com o compilador instalado, o mesmo kernel dá 60 PASS. Fica para o
   agente do Caustic e impede instalar esse toolchain por enquanto.
+
+### Rodada 4 — decisões do dono (2026-11-24)
+
+Placar: **42 FIXED, 3 PARTIAL, 1 UNRESOLVED, 9 BLOCKED e 13 NOT_APPLICABLE**.
+Tratados: 85,3%. Resolvidos (FIXED + NOT_APPLICABLE): 80,9%.
+
+| O quê | Antes | Depois | Commits |
+|---|---|---|---|
+| Horizonte em movimento, por quadro (modo `adaptive`) | 25,2 ms | **10,6–10,7 ms** | `bc66b6d` |
+| CPU do backdrop, desktop vazio (modo `adaptive`) | 404–420 ms/s | **212–252 ms/s** | `bc66b6d` |
+| Espera de um thread acordado com o waker girando, smp1, p99 | 3,4–4,3 ms | **6–8 µs** | `e17e4bf` |
+| Idem, p50 | 202 µs | **3 µs** | `e17e4bf` |
+
+- **A1.1, FIXED como modo opcional.** `wallpaper_quality adaptive` desenha o
+  horizonte em movimento em meia resolução e amplia por bilinear inteiro exato;
+  as estrelas saem em tamanho cheio. O padrão continua `full`, e o quadro
+  parado é o mesmo nos dois modos. PSNR ~42 dB; o `scenet` repete os testes de
+  recorte no modo novo e limita a diferença média.
+- **A2.6, NOT_APPLICABLE com teste de latência primeiro.** O `latt` (`e88eca2`,
+  na suíte) reprovou a política atual. A causa era N16: a volta do syscall não
+  olhava `need_resched`. Com `e17e4bf` a latência caiu três ordens de grandeza, e
+  o `ipct` não mudou. Com a preempção no wake garantida, o switch direto que
+  preserva o EEVDF não tem o que pular. O ganho restante só viria deixando o
+  waker seguir, o que o `latt` reprova e o dono vetou.
+- **A1.5, investigado e não implementado.** O framebuffer do GOP não tem flip,
+  e o teto continua ~2% de um núcleo. Com o modo adaptativo, o backdrop já gasta
+  metade.
+- **A3.5, lado deste repo pronto.** O wterm move as linhas pelo
+  `OP_MOVE_REGION` quando é seguro (`33ffd48`, como patch, porque a API não está
+  no std instalado). `test-wterm-scroll.sh` compara pixels contra um wterm de
+  referência em 7 casos e passou 2/2 integrado com o Caustic `700a4cc`; um
+  mutante falha 4 de 7.
+- **N15 consertado no Caustic.** Bissecção por binário achou o linker
+  (`ee91c53` põe o segmento R+W em 0 com base high-half e sem tabelas de
+  unwind). Mandei o reprodutor de 4 linhas ao agente do compilador, que
+  corrigiu em `22ca763`/`700a4cc`. Com o toolchain inteiro de `700a4cc`, o
+  kernel passa 60/60 e a integração completa passa verify 6/6 ×3 e a suíte.
+- **N2 consertado no Caustic** (`49dc558`): o `thread.spawn` funciona no
+  CausticOS. Conferi com um teste de integração (8 threads + 200 spawn/join,
+  smp1/2). A24.1 continua: cada thread commita 2 MiB.
+- **N17, pista falsa registrada.** As paradas de ~50 ms do `latt` em smp2 vinham
+  do teto de 100% de CPU do host (o `cpu.stat` da VM: 14 de 30 períodos com
+  throttle), não do escalonador. Três mudanças no escalonador que eu tinha feito
+  por essa pista foram revertidas sem commit. O `latt` agora separa e conta as
+  amostras que atravessam uma parada do host, e sem 90% de amostras válidas não
+  dá veredito.
+- **caustic-media.** A15.1 está consertado no `agent/media-perf` (`e1874ce`) e
+  verificado no CausticOS pelo agente do media; falta merge. A16.3 continua (o
+  `set_filter` ainda relê a pasta). Para G29, a API de decode em segundo plano
+  existe, mas o decoder progressivo espera merge no caustic-image.
+
+Gates na ponta (`e88eca2`):
+
+- selftest 60 PASS em TCG smp1, KVM smp1/2 e KVM `clock=hpet nopge nomsi`;
+- AHCI 60/60 em KVM smp1/2 e TCG;
+- `fs-read` em KVM e TCG;
+- `verify.sh` 6/6 em KVM smp1/2 e TCG smp1;
+- suíte **38 passed, 0 failed** (com o `latt`).
+
+Continua aberto: **A1.5** (decisão acima). Os BLOCKED dependem de merge e
+instalação nos outros repositórios.
