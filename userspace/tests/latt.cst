@@ -1,0 +1,295 @@
+// latt — how long a woken thread waits for the cpu, with the cpu busy.
+//
+// A keystroke reaches the compositor, and a message reaches a program, by a
+// wake: the thread blocked on a channel (or a timer) becomes runnable while
+// another thread is on the cpu. How soon it runs is the scheduler's policy —
+// preempt the running thread at once, or let it run on (to its deadline, until
+// it blocks) and save a switch. This is the measurement any change to that
+// policy has to pass, in the case where letting the waker run on hurts most:
+// the thread on the cpu never blocks.
+//
+//   busy waker   a thread that spins writes a timestamp into a channel every
+//                PERIOD_NS and keeps spinning; this one, blocked in read, takes
+//                the time it got there minus the stamp.
+//   busy timer   a thread spins while this one sleeps SLEEP_NS again and
+//                again; the time past the deadline is the wake's latency.
+//
+// Verdicts are on the 99th percentile (the worst one is printed, not judged:
+// the host can always steal the vcpu once): P99_WAKE_NS for the channel,
+// P99_TIMER_NS past the deadline for the timer. Both hold with a margin of
+// tens on the policy of preempting a woken thread at once; a policy that lets
+// a spinning waker run on to the end of its slice (milliseconds) fails them.
+//
+// Time the guest did not have. Under a host CPU quota (a VM with a spinning
+// vcpu runs past it) the whole guest stops for tens of ms at a time, and a
+// sample spanning such a stop measures the host. The spinning thread watches
+// its own clock, read from the clock page with no syscall, so watching adds
+// no preemption point: a jump of more than PAUSE_NS between two readings is
+// time it did not run. Nothing the guest's policy does makes that happen
+// while the woken thread is still waiting (it waits BEHIND the spinner,
+// which keeps running), so a sample whose window holds such a jump is set
+// aside and counted, not judged. The verdict needs MIN_KEPT_PERMILLE of the
+// samples left; a run with fewer says so and fails rather than pass on what
+// is left.
+use "std/causticos/prog.cst" as prog;
+use "std/os/causticos.cst" as sys;
+
+let is i64 as K with imut = 2000;
+let is i64 as PERIOD_NS with imut = 200000;
+let is i64 as SLEEPS with imut = 500;
+let is i64 as SLEEP_NS with imut = 1000000;
+let is i64 as P99_WAKE_NS with imut = 200000;
+let is i64 as P99_TIMER_NS with imut = 500000;
+let is i64 as BUCKET_NS with imut = 1000;      // the histogram's step: 1 us
+let is i64 as BUCKETS with imut = 20000;       // up to 20 ms; past it, the last
+let is i64 as PAUSE_NS with imut = 1000000;
+let is i64 as MAX_PAUSES with imut = 4096;
+let is i64 as MIN_KEPT_PERMILLE with imut = 900;
+let is i64 as SYS_CLOCK_PAGE with imut = 67;
+
+let is [20000]i64 as hist with mut;
+let is i64 as stop with mut = 0;
+let is i64 as go with mut = 0;     // the reader is about to block in read: start
+let is [4096]i64 as pause_a with mut;   // the spinner's last reading before a jump
+let is [4096]i64 as pause_b with mut;   // and the first after it
+let is i64 as npause with mut = 0;
+let is i64 as lost_pauses with mut = 0;  // jumps past MAX_PAUSES: every sample set aside
+let is i64 as clock_page with mut = 0;
+let is [2000]i64 as win_a with mut;     // each sample's window: stamp or sleep start
+let is [2000]i64 as win_b with mut;     // and the moment it was taken
+
+fn say(t as *u8) as void {
+    prog.outs(t);
+    sys.write_serial(t, prog.slen(t));
+    return;
+}
+
+fn say_num(v as i64) as void {
+    prog.out_num(v);
+    let is i64 as x with mut = v;
+    if (x < 0) { sys.write_serial(cast(*u8, "-"), 1); x = 0 - x; }
+    if (x == 0) { sys.write_serial(cast(*u8, "0"), 1); return; }
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + (x % 10)); x = x / 10; }
+    sys.write_serial(cast(*u8, &b[i]), 24 - i);
+    return;
+}
+
+fn hist_clear() as void {
+    let is i64 as i with mut = 0;
+    while (i < BUCKETS) { hist[i] = 0; i = i + 1; }
+}
+
+fn hist_add(ns as i64) as void {
+    let is i64 as b with mut = ns / BUCKET_NS;
+    if (b < 0) { b = 0; }
+    if (b >= BUCKETS) { b = BUCKETS - 1; }
+    hist[b] = hist[b] + 1;
+}
+
+// The bucket (ns, its upper edge) below which q per mille of n samples fall.
+fn hist_q(n as i64, q as i64) as i64 {
+    let is i64 as want = (n * q + 999) / 1000;
+    let is i64 as seen with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < BUCKETS) {
+        seen = seen + hist[i];
+        if (seen >= want) { return (i + 1) * BUCKET_NS; }
+        i = i + 1;
+    }
+    return BUCKETS * BUCKET_NS;
+}
+
+fn _rdtsc_into(out as *i64) as void {
+    asm(".byte 0x0F, 0x31\n.byte 0x48, 0xC1, 0xE2, 0x20\n.byte 0x48, 0x09, 0xD0\n.byte 0x48, 0x89, 0x07\n");
+}
+fn _mulshr32_into(a as i64, b as i64, out as *i64) as void {
+    asm(".byte 0x49, 0x89, 0xD0\n.byte 0x48, 0x89, 0xF8\n.byte 0x48, 0xF7, 0xE6\n.byte 0x48, 0x0F, 0xAC, 0xD0, 0x20\n.byte 0x49, 0x89, 0x00\n");
+}
+fn rdtsc() as i64 { let is i64 as t with mut = 0; _rdtsc_into(&t); return t; }
+fn mulshr32(a as i64, b as i64) as i64 { let is i64 as r with mut = 0; _mulshr32_into(a, b, &r); return r; }
+fn u32_at(p as i64) as i64 { return cast(i64, *cast(*u32, p)) & 0xFFFFFFFF; }
+fn u8_at(p as i64) as i64 { return cast(i64, *cast(*u8, p)) & 0xFF; }
+
+// The time as SYS_TIME_NS gives it, from the clock page (abi.SYS_CLOCK_PAGE;
+// clockt checks this reader against the syscall). 0 when the clock is one a
+// process cannot read (the HPET): then no pause can be seen.
+fn page_ns() as i64 {
+    let is i64 as page = clock_page;
+    if (page <= 0) { return 0; }
+    let is *i64 as w = cast(*i64, page);
+    let is i64 as mode = w[0];
+    if (mode == 1) {
+        let is i64 as d with mut = rdtsc() - w[1];
+        if (d < 0) { d = 0; }
+        return mulshr32(d, w[2]) + w[3];
+    }
+    if (mode != 2) { return 0; }
+    let is i64 as pv = page + w[4];
+    while (1 == 1) {
+        let is i64 as v = u32_at(pv);
+        let is i64 as ts = *cast(*i64, pv + 8);
+        let is i64 as st = *cast(*i64, pv + 16);
+        let is i64 as mul = u32_at(pv + 24);
+        let is i64 as sh with mut = u8_at(pv + 28);
+        let is i64 as tt = rdtsc();
+        let is i64 as v2 = u32_at(pv);
+        if ((v & 1) == 0 && v == v2) {
+            if (sh >= 128) { sh = sh - 256; }
+            let is i64 as d with mut = tt - ts;
+            if (d < 0) { d = 0; }
+            if (sh >= 0) { d = d << sh; } else { d = d >> (0 - sh); }
+            return st + mulshr32(d, mul) + w[3];
+        }
+    }
+    return 0;
+}
+
+// Called by the spinning thread on every turn: note a jump.
+fn watch(last as *i64) as void {
+    let is i64 as now = page_ns();
+    if (now == 0) { return; }
+    let is i64 as prev = *last;
+    *last = now;
+    if (prev == 0 || now - prev <= PAUSE_NS) { return; }
+    if (npause < MAX_PAUSES) { pause_a[npause] = prev; pause_b[npause] = now; npause = npause + 1; }
+    else { lost_pauses = lost_pauses + 1; }
+}
+
+// 1 if the spinner saw a jump inside [a, b].
+fn paused_in(a as i64, b as i64) as i64 {
+    if (lost_pauses != 0) { return 1; }
+    let is i64 as i with mut = 0;
+    while (i < npause) {
+        if (pause_b[i] > a && pause_a[i] < b) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The spinning writer: a stamp every PERIOD_NS, never blocking in between.
+fn waker(fd as i64) as i64 {
+    // Not before the reader waits: a stamp written while it is still on its
+    // way to read (it may not even have had the cpu since starting this
+    // thread) measures a queue, not a wake. The first one a period after it
+    // says so.
+    while (go == 0) { }
+    let is i64 as k with mut = 0;
+    let is i64 as last with mut = 0;
+    let is i64 as next with mut = sys.time_ns() + PERIOD_NS;
+    while (k < K) {
+        watch(&last);
+        let is i64 as now = sys.time_ns();
+        if (now >= next) {
+            let is i64 as stamp with mut = now;
+            if (sys.write(fd, cast(*u8, &stamp), 8) != 8) { return 1; }
+            k = k + 1;
+            next = now + PERIOD_NS;
+        }
+    }
+    return 0;
+}
+
+// The spinning bystander, until told to stop.
+fn spinner(arg as i64) as i64 {
+    let is i64 as x with mut = arg;
+    let is i64 as last with mut = 0;
+    while (stop == 0) { x = x * 1103515245 + 12345; watch(&last); }
+    if (x == 7) { return 1; }
+    return 0;
+}
+
+// Fill the histogram from the n samples whose window the spinner ran through;
+// the worst of those to *worst. Returns how many were kept.
+fn keep(n as i64, worst as *i64) as i64 {
+    hist_clear();
+    *worst = 0;
+    let is i64 as kept with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (paused_in(win_a[i], win_b[i]) == 0) {
+            let is i64 as lat = win_b[i] - win_a[i];
+            hist_add(lat);
+            if (lat > *worst) { *worst = lat; }
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+fn report(name as *u8, total as i64, n as i64, worst as i64, limit as i64) as i64 {
+    let is i64 as p50 = hist_q(n, 500);
+    let is i64 as p99 = hist_q(n, 990);
+    say("latt: "); say(name);
+    say(" n="); say_num(n);
+    say(" host_paused="); say_num(total - n);
+    say(" pauses="); say_num(npause + lost_pauses);
+    say(" p50_ns<="); say_num(p50);
+    say(" p99_ns<="); say_num(p99);
+    say(" worst_ns="); say_num(worst);
+    say(" limit_p99_ns="); say_num(limit);
+    say("\n");
+    if (n * 1000 < total * MIN_KEPT_PERMILLE) {
+        say("latt: "); say(name); say(" too few samples the guest ran through: no verdict on this host\n");
+        return 1;
+    }
+    if (p99 > limit) { return 1; }
+    return 0;
+}
+
+fn main() as i32 {
+    say("latt: wake latency with the cpu busy\n");
+    let is i64 as fails with mut = 0;
+    clock_page = syscall(SYS_CLOCK_PAGE);
+    if (page_ns() == 0) { say("latt: the clock page cannot be read here: host pauses are not set aside\n"); }
+
+    // The channel, woken by a writer that keeps spinning.
+    let is [2]i64 as c;
+    if (sys.channel_create(cast(*i64, &c[0])) != 0) { say("latt: FAIL no channel\n"); return cast(i32, 1); }
+    let is sys.ThreadStack as th;
+    hist_clear();
+    if (sys.thread_start(&th, cast(i64, fn_ptr(waker)), c[1], 1048576, 65536) != 0) {
+        say("latt: FAIL thread_start\n"); return cast(i32, 1);
+    }
+    let is i64 as got with mut = 0;
+    let is i64 as worst with mut = 0;
+    go = 1;
+    while (got < K) {
+        let is i64 as stamp with mut = 0;
+        let is i64 as r = sys.read(c[0], cast(*u8, &stamp), 8);
+        let is i64 as now = sys.time_ns();
+        if (r != 8) { say("latt: FAIL short read\n"); return cast(i32, 1); }
+        win_a[got] = stamp; win_b[got] = now;
+        got = got + 1;
+    }
+    let is i64 as kept with mut = keep(K, &worst);
+    fails = fails + report("busy_waker", K, kept, worst, P99_WAKE_NS);
+    sys.close(c[0]);
+
+    // The timer, with a bystander spinning.
+    let is sys.ThreadStack as sth;
+    hist_clear();
+    stop = 0;
+    if (sys.thread_start(&sth, cast(i64, fn_ptr(spinner)), 3, 1048576, 65536) != 0) {
+        say("latt: FAIL thread_start\n"); return cast(i32, 1);
+    }
+    npause = 0; lost_pauses = 0;
+    let is i64 as k with mut = 0;
+    while (k < SLEEPS) {
+        let is i64 as t0 = sys.time_ns();
+        sys.sleep_ns(SLEEP_NS);
+        let is i64 as t1 = sys.time_ns();
+        if (t1 - t0 < SLEEP_NS) { say("latt: FAIL a sleep came back early\n"); return cast(i32, 1); }
+        win_a[k] = t0 + SLEEP_NS; win_b[k] = t1;   // the deadline, and when it ran
+        k = k + 1;
+    }
+    stop = 1;
+    kept = keep(SLEEPS, &worst);
+    fails = fails + report("busy_timer", SLEEPS, kept, worst, P99_TIMER_NS);
+
+    if (fails != 0) { say("latt: FAIL a woken thread waited too long for the cpu\n"); return cast(i32, 1); }
+    say("latt: ALL PASS\n");
+    return cast(i32, 0);
+}
