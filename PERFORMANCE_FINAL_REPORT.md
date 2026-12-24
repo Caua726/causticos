@@ -398,3 +398,8 @@ instalação nos outros repositórios.
 - **`19c9a27` (kernel `-O1`) e `b30e9cf` (compositor/WM `-O2`)** são provisórios até o N18 ter causa.
 - **A2.6** agora com a política por deadline medida: sem ganho no `ipct` (2,68–2,73 contra 2,67–2,91 µs) e
   latência igual no `latt`, smp1. Revertida; o item volta a NOT_APPLICABLE com essa medição.
+- **`b30e9cf` revertido** (`266954c`): o compositor e o WM têm pilha dinâmica, e o compilador instalado quebra
+  esses programas em `-O1`+. Os ganhos da tabela dele (composição 56–58 → 18–20 ms/s) não valem hoje; voltam
+  trocando a flag quando o Caustic corrigido estiver instalado. O blit aritmético (`80c013d`) fica.
+- **N19**: `rbx` sem salvar no asm do kernel, corrigido. Gates na ponta: selftest 60/60 ×4, AHCI 60/60 ×3,
+  `verify` 6/6 ×3, suíte 38/38.
