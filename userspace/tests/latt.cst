@@ -20,17 +20,13 @@
 // tens on the policy of preempting a woken thread at once; a policy that lets
 // a spinning waker run on to the end of its slice (milliseconds) fails them.
 //
-// Time the guest did not have. Under a host CPU quota (a VM with a spinning
-// vcpu runs past it) the whole guest stops for tens of ms at a time, and a
-// sample spanning such a stop measures the host. The spinning thread watches
-// its own clock, read from the clock page with no syscall, so watching adds
-// no preemption point: a jump of more than PAUSE_NS between two readings is
-// time it did not run. The host does that, and so does another
-// guest thread holding the cpu that long: the two are not told apart, so
-// this also hides a guest delay of that second kind. A sample whose window
-// holds such a jump is set aside and counted, not judged. The verdict needs MIN_KEPT_PERMILLE of the
-// samples left; a run with fewer says so and fails rather than pass on what
-// is left.
+// Every sample is judged. A host that stops the VM (a CPU quota a spinning vcpu
+// runs past does) lands in them too, so this can fail on a busy host; the
+// "run_through" line is there to read such a failure, never to excuse it. It
+// is the same figures over the samples whose window holds no jump of more than
+// PAUSE_NS in the spinning thread's own clock (the clock page, no syscall, so
+// watching adds no preemption point). A jump is time that thread did not run:
+// the host's doing, or another guest thread's; the two are not told apart.
 use "std/causticos/prog.cst" as prog;
 use "std/os/causticos.cst" as sys;
 
@@ -44,7 +40,6 @@ let is i64 as BUCKET_NS with imut = 1000;      // the histogram's step: 1 us
 let is i64 as BUCKETS with imut = 20000;       // up to 20 ms; past it, the last
 let is i64 as PAUSE_NS with imut = 1000000;
 let is i64 as MAX_PAUSES with imut = 4096;
-let is i64 as MIN_KEPT_PERMILLE with imut = 900;
 let is i64 as SYS_CLOCK_PAGE with imut = 67;
 
 let is [20000]i64 as hist with mut;
@@ -200,15 +195,15 @@ fn spinner(arg as i64) as i64 {
     return 0;
 }
 
-// Fill the histogram from the n samples whose window the spinner ran through;
-// the worst of those to *worst. Returns how many were kept.
-fn keep(n as i64, worst as *i64) as i64 {
+// Fill the histogram from the n samples, all of them or (through == 1) those
+// whose window the spinner ran through; the worst to *worst. Returns how many.
+fn keep(n as i64, through as i64, worst as *i64) as i64 {
     hist_clear();
     *worst = 0;
     let is i64 as kept with mut = 0;
     let is i64 as i with mut = 0;
     while (i < n) {
-        if (paused_in(win_a[i], win_b[i]) == 0) {
+        if (through == 0 || paused_in(win_a[i], win_b[i]) == 0) {
             let is i64 as lat = win_b[i] - win_a[i];
             hist_add(lat);
             if (lat > *worst) { *worst = lat; }
@@ -219,23 +214,24 @@ fn keep(n as i64, worst as *i64) as i64 {
     return kept;
 }
 
-fn report(name as *u8, total as i64, n as i64, worst as i64, limit as i64) as i64 {
-    let is i64 as p50 = hist_q(n, 500);
-    let is i64 as p99 = hist_q(n, 990);
-    say("latt: "); say(name);
+fn line(name as *u8, what as *u8, n as i64, worst as i64) as void {
+    say("latt: "); say(name); say(what);
     say(" n="); say_num(n);
-    say(" host_paused="); say_num(total - n);
-    say(" pauses="); say_num(npause + lost_pauses);
-    say(" p50_ns<="); say_num(p50);
-    say(" p99_ns<="); say_num(p99);
+    say(" p50_ns<="); say_num(hist_q(n, 500));
+    say(" p99_ns<="); say_num(hist_q(n, 990));
     say(" worst_ns="); say_num(worst);
-    say(" limit_p99_ns="); say_num(limit);
-    say("\n");
-    if (n * 1000 < total * MIN_KEPT_PERMILLE) {
-        say("latt: "); say(name); say(" too few samples the guest ran through: no verdict on this host\n");
-        return 1;
-    }
-    if (p99 > limit) { return 1; }
+}
+
+// 1 if the 99th percentile of all n samples is past limit.
+fn report(name as *u8, n as i64, limit as i64) as i64 {
+    let is i64 as worst with mut = 0;
+    let is i64 as kept = keep(n, 1, &worst);
+    line(name, " run_through", kept, worst);
+    say(" pauses="); say_num(npause + lost_pauses); say("\n");
+    keep(n, 0, &worst);
+    line(name, "", n, worst);
+    say(" limit_p99_ns="); say_num(limit); say("\n");
+    if (hist_q(n, 990) > limit) { return 1; }
     return 0;
 }
 
@@ -243,7 +239,7 @@ fn main() as i32 {
     say("latt: wake latency with the cpu busy\n");
     let is i64 as fails with mut = 0;
     clock_page = syscall(SYS_CLOCK_PAGE);
-    if (page_ns() == 0) { say("latt: the clock page cannot be read here: host pauses are not set aside\n"); }
+    if (page_ns() == 0) { say("latt: the clock page cannot be read here: run_through is every sample\n"); }
 
     // The channel, woken by a writer that keeps spinning.
     let is [2]i64 as c;
@@ -254,7 +250,6 @@ fn main() as i32 {
         say("latt: FAIL thread_start\n"); return cast(i32, 1);
     }
     let is i64 as got with mut = 0;
-    let is i64 as worst with mut = 0;
     go = 1;
     while (got < K) {
         let is i64 as stamp with mut = 0;
@@ -264,8 +259,7 @@ fn main() as i32 {
         win_a[got] = stamp; win_b[got] = now;
         got = got + 1;
     }
-    let is i64 as kept with mut = keep(K, &worst);
-    fails = fails + report("busy_waker", K, kept, worst, P99_WAKE_NS);
+    fails = fails + report("busy_waker", K, P99_WAKE_NS);
     sys.close(c[0]);
 
     // The timer, with a bystander spinning.
@@ -286,8 +280,7 @@ fn main() as i32 {
         k = k + 1;
     }
     stop = 1;
-    kept = keep(SLEEPS, &worst);
-    fails = fails + report("busy_timer", SLEEPS, kept, worst, P99_TIMER_NS);
+    fails = fails + report("busy_timer", SLEEPS, P99_TIMER_NS);
 
     if (fails != 0) { say("latt: FAIL a woken thread waited too long for the cpu\n"); return cast(i32, 1); }
     say("latt: ALL PASS\n");
