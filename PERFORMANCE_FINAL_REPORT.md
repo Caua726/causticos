@@ -396,3 +396,5 @@ instalação nos outros repositórios.
 - **`latt` sem o filtro** (depois desta lista): todas as amostras contam de novo. Em smp1 separa
   o kernel sem a correção (reprova 3/3) do atual (passa 3/3). Em smp2 reprova nos dois, sem causa provada.
 - **`19c9a27` (kernel `-O1`) e `b30e9cf` (compositor/WM `-O2`)** são provisórios até o N18 ter causa.
+- **A2.6** agora com a política por deadline medida: sem ganho no `ipct` (2,68–2,73 contra 2,67–2,91 µs) e
+  latência igual no `latt`, smp1. Revertida; o item volta a NOT_APPLICABLE com essa medição.
