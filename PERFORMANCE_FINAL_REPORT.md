@@ -384,3 +384,12 @@ Gates na ponta (`e88eca2`):
 
 Continua aberto: **A1.5** (decisão acima). Os BLOCKED dependem de merge e
 instalação nos outros repositórios.
+
+### Correções à rodada 4
+
+- **A2.6** volta a UNRESOLVED: a política por elegibilidade/deadline não foi testada.
+- **N17** é hipótese, não causa provada (sem controle sem a cota).
+- **`latt`** foi alterado depois de reprovar na suíte (p99 de 7,2 ms no `busy_timer`).
+  Ele passou a descartar amostras com buraco > 1 ms, o que também esconde um atraso
+  do próprio guest desse tipo. A causa daquela falha não foi provada.
+- **`-O1` no userspace** reprovou (`u64t`, `kabi`, um gate do `verify`) e não entrou (N18).
