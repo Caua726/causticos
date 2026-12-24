@@ -393,3 +393,6 @@ instalação nos outros repositórios.
   Ele passou a descartar amostras com buraco > 1 ms, o que também esconde um atraso
   do próprio guest desse tipo. A causa daquela falha não foi provada.
 - **`-O1` no userspace** reprovou (`u64t`, `kabi`, um gate do `verify`) e não entrou (N18).
+- **`latt` sem o filtro** (depois desta lista): todas as amostras contam de novo. Em smp1 separa
+  o kernel sem a correção (reprova 3/3) do atual (passa 3/3). Em smp2 reprova nos dois, sem causa provada.
+- **`19c9a27` (kernel `-O1`) e `b30e9cf` (compositor/WM `-O2`)** são provisórios até o N18 ter causa.
