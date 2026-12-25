@@ -403,3 +403,20 @@ instalação nos outros repositórios.
   trocando a flag quando o Caustic corrigido estiver instalado. O blit aritmético (`80c013d`) fica.
 - **N19**: `rbx` sem salvar no asm do kernel, corrigido. Gates na ponta: selftest 60/60 ×4, AHCI 60/60 ×3,
   `verify` 6/6 ×3, suíte 38/38.
+
+## Fechamento (2026-11-24, ponta `9a1e52e`)
+
+- **A1.2** fundo: movimento 24,6–25,0 → 16,0–16,2 ms, parado 10,7–11,0 → 7,2–7,3 ms, pixels idênticos. **A1.5**: a
+  variante não ganha no melhor caso dela. **G29**: miniaturas fora do laço (116–146 → 1,3 ms por passo). **N21**: CSVI v2.
+- **Gates na ponta**: selftest 60/60 ×4, AHCI 60/60 ×3, `verify` 6/6 ×3, suíte 38/38; `thumbs`, `clip-focus`,
+  `snap-desk`, `power-button`, `tty-hold`, `wterm-output`, `fs-read`, `soundd`, `audio`, `hda`, `shell-net`, `scenet` e
+  `blitt` smp2, todos PASS.
+- **Integração** (cópia isolada: Caustic `c61adab` + patch de std, caustic-media `03ffa64` + `refilter`, kernel
+  `-O2 --no-sse`, userspace inteiro em `-O2`, patch de rolagem): `verify` 6/6 ×3, suíte 38/38, `thumbs`, `tty-hold`,
+  `clip-focus`, `wterm-output`, `snap-desk`; `wterm-scroll` com `REQUIRE_MOVE` 2/2; `latt` smp2 a 200% 3/3. O compilador
+  corrigido não muda um pixel do files; o caustic-media novo muda 1.426 (N22).
+- **Nada disso está instalado.** Com o compilador instalado, wterm, files, imgview, wallpaper e launcher continuam em
+  `-O2` e expostos ao N18 (decisão: não baixar); o compositor e o WM ficam sem `-O2`. Com o Caustic novo instalado:
+  `-O2` no compositor, no WM e no resto do userspace, kernel `-O2 --no-sse`, patches de `integration/`.
+- Falhas no caminho: `verify` 5/6 ×3 na integração (N21, corrigido); suíte 36/38 e depois 37/38 (`kabi`, do teste;
+  `latt`, carga do host).
