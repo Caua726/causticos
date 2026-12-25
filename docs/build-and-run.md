@@ -615,10 +615,10 @@ a *different binary* from the one that shipped.
 | `mount=<dev>:<path>` | also mount that device at that absolute path (`mount=ahci-p0:/d2`), after the root. A device that is missing after 5 s, not FAT32, or the root itself gets a `fat32: mount=...` line on serial and the boot goes on without it. `df` keeps describing the root |
 | `initname=<name>` | the label `ps` gives the first process. `mkiso.sh` fills it from the profile's `init` line; without it, `init` |
 
-## CSVI — the sparse container, v1
+## CSVI — the sparse container, v2
 
 A 33 MiB root holding ~2.2 MiB of programs is 93% zeros, and ISO 9660 does not
-compress. CSVI stores only sectors that carry data, each tagged with its LBA;
+compress. CSVI stores only sectors that carry data, as runs (extents) of them;
 the record stream may also be raw-DEFLATE compressed. The desktop profile's
 uncompressed container is about 2.3 MiB.
 
@@ -629,39 +629,38 @@ All fields little-endian.
 | Off | Size | Field | Notes |
 |---:|---:|---|---|
 | 0 | 4 | `magic` | `"CSVI"`, u32 `0x49565343` |
-| 4 | 4 | `version` | 1 |
+| 4 | 4 | `version` | 2 |
 | 8 | 8 | `volume_bytes` | of the **expanded** volume; `== volume_sectors * sector_size` |
 | 16 | 8 | `volume_sectors` | |
-| 24 | 4 | `sector_size` | 512; v1 accepts nothing else |
+| 24 | 4 | `sector_size` | 512; v2 accepts nothing else |
 | 28 | 4 | `flags` | bit 0 = payload is FAT32; bit 1 = raw-DEFLATE records; bits 2–31 reserved |
-| 32 | 8 | `record_count` | Number of decoded records |
-| 40 | 8 | `records_offset` | must be 64 in v1 |
+| 32 | 8 | `record_count` | sectors of data |
+| 40 | 8 | `records_offset` | must be 64 in v2 |
 | 48 | 4 | `checksum` | FNV-1a 32 over decoded (uncompressed) records |
-| 52 | 4 | `reserved0` | 0 |
+| 52 | 4 | `extent_count` | runs of sectors |
 | 56 | 8 | `reserved1` | 0 |
 
-**Records — the decoded stream is `record_count` contiguous records of 8 + 512 = 520 bytes each**
+**Records — the decoded stream is the extents and then the data**
 
-| Off | Size | Field |
-|---:|---:|---|
-| 0 | 8 | `lba`, 0-based sector index in the expanded volume |
-| 8 | 512 | `data` |
+| Size | Content |
+|---:|---|
+| `extent_count * 16` | the extents: first `lba` (u64, 0-based in the expanded volume), `sectors` (u64) |
+| `record_count * 512` | the sectors the extents name, in their order |
 
 **Invariants**, checked by both the packer and the kernel:
 
-- Without bit 1, `file_size == records_offset + record_count * 520` exactly
-- With bit 1, raw DEFLATE consumes the rest of the module and expands to exactly
-  `record_count * 520` bytes; trailing data is rejected
-- `lba` strictly ascending: no duplicates, no reordering
-- `lba < volume_sectors` for every record
-- any sector no record names is zero in the expanded volume — guaranteed by
+- the decoded size is `extent_count * 16 + record_count * 512`: without bit 1 the
+  file is `records_offset` plus that exactly; with it, raw DEFLATE consumes the
+  rest of the module and expands to exactly that
+- extents ascending, none overlapping, none empty, all inside the volume
+- their sectors add up to `record_count`
+- any sector no extent names is zero in the expanded volume — guaranteed by
   `kvmap(KV_DATA)` zeroing what it hands back, so the expander never clears
 
-One record per sector rather than run-length extents: extents would save about
-64 KB on a 1.4 MB container and buy a variable-length bounds check inside the
-kernel. Per-sector records keep expansion to a ten-line loop with one
-comparison. For compressed containers, the output length and checksum replace
-the uncompressed file-size invariant.
+v1 tagged every sector with its LBA. Stored plain that costs 1.6%, but under
+DEFLATE eight odd bytes every 512 break matches up: on the desktop image (36,000
+sectors in 286 runs) 172 KB of a 7.2 MB module. It matters because a 128 MB
+machine's bootloader, under UEFI, has room for a module of about 7.3 MB.
 
 FNV-1a 32 rather than a cryptographic hash: four lines of Caustic, and it catches
 the two things that actually happen to a file read off boot media — truncation

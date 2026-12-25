@@ -2,7 +2,7 @@
 //
 // The bootloader hands us the root volume as a module: a CSVI sparse container
 // (docs/build-and-run.md documents the format byte for byte). We take a zeroed
-// window from kvmap, blit the container's sector records into it, and publish
+// window from kvmap, blit the container's runs of sectors into it, and publish
 // the result as ONE StorageDevice named "ram0". That is the whole mechanism —
 // no new filesystem code, no second FAT32 implementation, and no early-root-
 // then-real-root dance. The existing FAT32 driver mounts it exactly as it
@@ -29,17 +29,17 @@ use "util.cst"    as util;
 use "fb.cst"       as fb;
 
 // ============================================================
-// CSVI v1 — offsets mirror docs/build-and-run.md exactly.
+// CSVI v2 — offsets mirror docs/build-and-run.md exactly.
 // ============================================================
 
 let is i64 as CSVI_MAGIC      = 0x49565343;   // "CSVI" as a little-endian u32
-let is i64 as CSVI_VERSION    = 1;
+let is i64 as CSVI_VERSION    = 2;
 let is i64 as CSVI_HDR_BYTES  = 64;
 let is i64 as CSVI_FLAG_FAT32 = 1;
 // bit 1 marks raw DEFLATE records; the plain header provides the output size.
 let is i64 as CSVI_FLAG_DEFLATE = 2;
 let is i64 as CSVI_SECTOR     = 512;
-let is i64 as CSVI_REC_BYTES  = 520;          // 8-byte lba + 512-byte payload
+let is i64 as CSVI_EXT_BYTES  = 16;           // an extent: first lba, sectors
 
 let is i64 as CSVI_OFF_MAGIC    = 0;
 let is i64 as CSVI_OFF_VERSION  = 4;
@@ -50,6 +50,7 @@ let is i64 as CSVI_OFF_FLAGS    = 28;
 let is i64 as CSVI_OFF_RECCNT   = 32;
 let is i64 as CSVI_OFF_RECOFF   = 40;
 let is i64 as CSVI_OFF_CKSUM    = 48;
+let is i64 as CSVI_OFF_EXTCNT   = 52;
 
 let is i64 as FNV_OFFSET = 0x811C9DC5;
 let is i64 as FNV_PRIME  = 0x01000193;
@@ -192,7 +193,7 @@ fn expand(img as *u8, img_len as i64) as i32 {
     if (secsz != CSVI_SECTOR) {
         serial.print("csvi: sector_size ", 18);
         util.print_num(secsz);
-        serial.print(", v1 accepts only ", 18);
+        serial.print(", v2 accepts only ", 18);
         util.print_num(CSVI_SECTOR);
         serial.println("", 0);
         return cast(i32, 0 - 3);
@@ -227,17 +228,19 @@ fn expand(img as *u8, img_len as i64) as i32 {
     if (recoff != CSVI_HDR_BYTES || reccnt < 0) {
         serial.print("csvi: records_offset ", 21);
         util.print_num(recoff);
-        serial.print(", v1 requires ", 14);
+        serial.print(", v2 requires ", 14);
         util.print_num(CSVI_HDR_BYTES);
         serial.println("", 0);
         return cast(i32, 0 - 5);
     }
-    if (reccnt > volsecs || reccnt > (0x7FFFFFFFFFFFFFFF / CSVI_REC_BYTES)) {
+    let is i64 as extcnt = rd_u32(img, CSVI_OFF_EXTCNT);
+    if (reccnt > volsecs || extcnt > reccnt || reccnt > (0x7FFFFFFFFFFFFFFF / (secsz + CSVI_EXT_BYTES))) {
         serial.println("csvi: record count too large", 28);
         return cast(i32, 0 - 5);
     }
 
-    let is i64 as rec_bytes = reccnt * CSVI_REC_BYTES;
+    // the extents, then every sector they name, in their order
+    let is i64 as rec_bytes = extcnt * CSVI_EXT_BYTES + reccnt * secsz;
     let is i64 as recs with mut = cast(i64, img) + recoff;
     let is i64 as dec_buf with mut = 0;
 
@@ -312,7 +315,7 @@ fn expand(img as *u8, img_len as i64) as i32 {
 
     // The single largest allocation of the boot. kvmap(KV_DATA) zeroes what it
     // hands back, which is exactly the semantic the format relies on: any
-    // sector no record names is already zero, so the expander never clears.
+    // sector no extent names is already zero, so the expander never clears.
     let is i64 as base = vmm.kvmap(volbytes, vmm.KV_DATA, 0, 0);
     if (base == 0) {
         serial.print("ramvol: kvmap failed for ", 25);
@@ -326,40 +329,49 @@ fn expand(img as *u8, img_len as i64) as i32 {
         return cast(i32, 0 - 8);
     }
 
-    let is i64 as prev with mut = 0 - 1;
+    let is i64 as end with mut = 0;        // past the last extent's last sector
+    let is i64 as used with mut = 0;       // sectors of data taken so far
+    let is i64 as data = recs + extcnt * CSVI_EXT_BYTES;
     let is i64 as i with mut = 0;
-    while (i < reccnt) {
-        let is i64 as rec = recs + i * CSVI_REC_BYTES;
-        let is i64 as lba = rd_u64(cast(*u8, rec), 0);
-        // Strictly ascending: one comparison rejects a corrupt container and a
-        // hostile one alike, and makes the blit below provably in bounds.
-        if (lba <= prev) {
-            serial.print("csvi: record ", 13);
+    let is i64 as bad with mut = 0;
+    while (i < extcnt && bad == 0) {
+        let is i64 as lba = rd_u64(cast(*u8, recs + i * CSVI_EXT_BYTES), 0);
+        let is i64 as n   = rd_u64(cast(*u8, recs + i * CSVI_EXT_BYTES), 8);
+        // Ascending and apart, inside the volume, no more sectors than there
+        // are: rejects a corrupt container and a hostile one alike, and makes
+        // the copy below provably in bounds.
+        if (lba < end || n <= 0 || lba >= volsecs || n > volsecs - lba || n > reccnt - used) {
+            serial.print("csvi: extent ", 13);
             util.print_num(i);
             serial.print(" lba ", 5);
             util.print_num(lba);
-            serial.print(" not greater than previous ", 27);
-            util.print_num(prev);
-            serial.println("", 0);
-            vmm.kvunmap(base);
-            if (dec_buf != 0) { vmm.kvunmap(dec_buf); }
-            return cast(i32, 0 - 9);
-        }
-        if (lba >= volsecs) {
-            serial.print("csvi: record ", 13);
-            util.print_num(i);
-            serial.print(" lba ", 5);
-            util.print_num(lba);
-            serial.print(" outside a ", 11);
+            serial.print(" sectors ", 9);
+            util.print_num(n);
+            serial.print(" does not follow ", 17);
+            util.print_num(end);
+            serial.print(" in a ", 6);
             util.print_num(volsecs);
             serial.println("-sector volume", 14);
-            vmm.kvunmap(base);
-            if (dec_buf != 0) { vmm.kvunmap(dec_buf); }
-            return cast(i32, 0 - 10);
+            bad = 1;
+        } else {
+            bcopy(cast(*u8, base + lba * secsz), cast(*u8, data + used * secsz), n * secsz);
+            end = lba + n;
+            used = used + n;
+            i = i + 1;
         }
-        prev = lba;
-        bcopy(cast(*u8, base + lba * secsz), cast(*u8, rec + 8), secsz);
-        i = i + 1;
+    }
+    if (bad == 0 && used != reccnt) {
+        serial.print("csvi: extents name ", 19);
+        util.print_num(used);
+        serial.print(" sectors of ", 12);
+        util.print_num(reccnt);
+        serial.println("", 0);
+        bad = 1;
+    }
+    if (bad == 1) {
+        vmm.kvunmap(base);
+        if (dec_buf != 0) { vmm.kvunmap(dec_buf); }
+        return cast(i32, 0 - 9);
     }
     if (dec_buf != 0) { vmm.kvunmap(dec_buf); }
 

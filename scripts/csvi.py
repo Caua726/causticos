@@ -1,49 +1,48 @@
 #!/usr/bin/env python3
-"""csvi.py — CSVI v1: the sparse container the ISO carries the live root in.
+"""csvi.py — CSVI v2: the sparse container the ISO carries the live root in.
 
 A 33 MiB root holding ~2.2 MiB of programs is 93% zeros. CSVI stores only the
-sectors that carry data, each tagged with its LBA; the record region can also
+sectors that carry data, as runs (extents) of them; the record region can also
 be compressed as a raw DEFLATE stream. The kernel bounds decoded output by the
-record count in the header and uses its own heap for decoder allocations.
+counts in the header and uses its own heap for decoder allocations.
 
 Format, little-endian throughout:
 
   Header — 64 bytes at offset 0
     off  size  field
       0     4  magic          "CSVI" (u32 0x49565343)
-      4     4  version        1
+      4     4  version        2
       8     8  volume_bytes   size of the EXPANDED volume; == sectors * sector_size
      16     8  volume_sectors sectors in the expanded volume
-     24     4  sector_size    512 (v1 accepts only 512)
+     24     4  sector_size    512 (v2 accepts only 512)
      28     4  flags          bit 0 = FAT32; bit 1 = raw DEFLATE; bits 2..31 reserved
-     32     8  record_count   number of decoded records
-     40     8  records_offset MUST be 64 in v1
+     32     8  record_count   sectors of data
+     40     8  records_offset MUST be 64 in v2
      48     4  checksum       FNV-1a 32 over decoded (uncompressed) records
-     52     4  reserved0      0
+     52     4  extent_count   runs of sectors
      56     8  reserved1      0
 
-  Records — record_count of them, each 8 + sector_size bytes when decoded
-    off  size  field
-      0     8  lba            0-based sector index in the expanded volume
-      8   512  data
+  Records — when decoded, the extents and then the data
+    size                      field
+    extent_count * 16         extents: first lba (u64), sectors (u64)
+    record_count * 512        the sectors they name, in their order
 
   With bit 1 clear, records are stored contiguously after the header. With bit
   1 set, the entire remaining file is one raw DEFLATE stream of those records.
 
   Invariants, all checked on both sides:
-    - uncompressed file_size == records_offset + record_count * (8 + sector_size)
-    - compressed stream consumes the remaining file and expands to exactly
-      record_count * (8 + sector_size) bytes
+    - decoded size == extent_count * 16 + record_count * sector_size; an
+      uncompressed file is records_offset + that, and a compressed stream
+      consumes the remaining file and expands to exactly that
     - checksum is FNV-1a 32 over the decoded record region
-    - lba strictly ascending across records: no duplicates, no reordering
-    - lba < volume_sectors for every record
-    - any sector not named by a record is zero in the expanded volume
+    - extents ascending, none overlapping, none empty, all inside the volume
+    - the extents' sectors add up to record_count
+    - any sector no extent names is zero in the expanded volume
 
-Why one record per sector rather than run-length extents: extents would save
-about 64 KB on a 2 MB container (the 8-byte LBAs) and buy a variable-length
-bounds check inside the kernel. Per-sector records keep expansion simple. The
-uncompressed size follows directly from the header; compressed streams instead
-must match that exact decoded size and checksum.
+Why extents: v1 had an 8-byte LBA in front of every sector. Uncompressed that is
+nothing, but it broke up the DEFLATE stream every 512 bytes — on the desktop
+image (36,000 sectors in 286 runs) 172 KB of a 7.2 MB module, and under UEFI a
+128 MB machine's bootloader has room for a module of about 7.3 MB.
 
 Why FNV-1a 32 rather than a cryptographic hash: it is four lines of Caustic and
 it catches the two failure modes that actually happen to a file the bootloader
@@ -56,8 +55,9 @@ import struct
 import sys
 
 MAGIC = 0x49565343          # "CSVI" little-endian
-VERSION = 1
+VERSION = 2
 HEADER_BYTES = 64
+EXTENT_BYTES = 16
 SECTOR = 512
 FLAG_FAT32 = 1
 # bit 1: the RECORD REGION is a raw DEFLATE stream (no zlib or gzip wrapper —
@@ -109,15 +109,19 @@ def pack(image, sector_size=SECTOR, flags=FLAG_FAT32, compress=False):
     total = len(image) // sector_size
     zero = bytes(sector_size)
 
-    records = bytearray()
-    count = 0
+    extents = []
+    data = bytearray()
     for lba in range(total):
         chunk = bytes(image[lba * sector_size:(lba + 1) * sector_size])
         if chunk == zero:
             continue
-        records += struct.pack("<Q", lba)
-        records += chunk
-        count += 1
+        if extents and sum(extents[-1]) == lba:
+            extents[-1][1] += 1
+        else:
+            extents.append([lba, 1])
+        data += chunk
+    count = len(data) // sector_size
+    records = b"".join(struct.pack("<QQ", *e) for e in extents) + bytes(data)
 
     checksum = fnv1a32(records)
     if compress:
@@ -138,6 +142,7 @@ def pack(image, sector_size=SECTOR, flags=FLAG_FAT32, compress=False):
     struct.pack_into("<Q", header, 32, count)
     struct.pack_into("<Q", header, 40, HEADER_BYTES)
     struct.pack_into("<I", header, 48, checksum)
+    struct.pack_into("<I", header, 52, len(extents))
     return bytes(header) + bytes(records)
 
 
@@ -152,36 +157,37 @@ def parse_header(blob):
     vol_bytes, vol_sectors = struct.unpack_from("<QQ", blob, 8)
     sector_size, flags = struct.unpack_from("<II", blob, 24)
     count, rec_off = struct.unpack_from("<QQ", blob, 32)
-    checksum = struct.unpack_from("<I", blob, 48)[0]
+    checksum, extent_count = struct.unpack_from("<II", blob, 48)
 
     if sector_size != SECTOR:
-        raise ValueError("sector_size {}, v1 accepts only {}".format(sector_size, SECTOR))
+        raise ValueError("sector_size {}, v2 accepts only {}".format(sector_size, SECTOR))
     if vol_sectors <= 0:
         raise ValueError("volume_sectors is {}".format(vol_sectors))
     if vol_bytes != vol_sectors * sector_size:
         raise ValueError("volume_bytes {} != volume_sectors {} * {}"
                          .format(vol_bytes, vol_sectors, sector_size))
     if rec_off != HEADER_BYTES:
-        raise ValueError("records_offset {}, v1 requires {}".format(rec_off, HEADER_BYTES))
+        raise ValueError("records_offset {}, v2 requires {}".format(rec_off, HEADER_BYTES))
     if flags & ~(FLAG_FAT32 | FLAG_DEFLATE):
         raise ValueError("reserved flag bits set: 0x{:08X}".format(flags))
 
     if count > vol_sectors:
         raise ValueError("record_count {} exceeds volume_sectors {}"
                          .format(count, vol_sectors))
-    stride = 8 + sector_size
-    want = rec_off + count * stride
+    if extent_count > count:
+        raise ValueError("extent_count {} exceeds record_count {}"
+                         .format(extent_count, count))
+    size = extent_count * EXTENT_BYTES + count * sector_size
     if flags & FLAG_DEFLATE:
-        recs = _inflate_records(blob[rec_off:], count * stride)
-        if len(recs) != count * stride:
-            raise ValueError("decompressed to {} bytes, header describes {} "
-                             "({} records x {})".format(len(recs), count * stride, count, stride))
+        recs = _inflate_records(blob[rec_off:], size)
+        if len(recs) != size:
+            raise ValueError("decompressed to {} bytes, header describes {}"
+                             .format(len(recs), size))
     else:
         recs = blob[rec_off:]
-        if len(blob) != want:
-            raise ValueError("file is {} bytes, header describes {} "
-                             "({} records x {} + {} header)"
-                             .format(len(blob), want, count, stride, rec_off))
+        if len(recs) != size:
+            raise ValueError("file is {} bytes, header describes {}"
+                             .format(len(blob), rec_off + size))
     actual = fnv1a32(recs)
     if actual != checksum:
         raise ValueError("checksum mismatch: stored 0x{:08X}, computed 0x{:08X}"
@@ -189,7 +195,8 @@ def parse_header(blob):
 
     return dict(volume_bytes=vol_bytes, volume_sectors=vol_sectors,
                 sector_size=sector_size, flags=flags, record_count=count,
-                records_offset=rec_off, checksum=checksum)
+                records_offset=rec_off, checksum=checksum,
+                extent_count=extent_count, records_bytes=size)
 
 
 def records_of(blob, hdr):
@@ -200,48 +207,41 @@ def records_of(blob, hdr):
     bytes."""
     region = blob[hdr["records_offset"]:]
     if hdr["flags"] & FLAG_DEFLATE:
-        stride = 8 + hdr["sector_size"]
-        return _inflate_records(region, hdr["record_count"] * stride)
+        return _inflate_records(region, hdr["records_bytes"])
     return region
 
 
-def iter_records(blob, hdr):
-    """Yield (lba, data), enforcing the ordering invariant as it goes."""
-    stride = 8 + hdr["sector_size"]
-    prev = -1
+def iter_extents(blob, hdr):
+    """Yield (lba, data of the whole extent), enforcing the invariants."""
     recs = records_of(blob, hdr)
-    off = 0
-    for i in range(hdr["record_count"]):
-        lba = struct.unpack_from("<Q", recs, off)[0]
-        if lba <= prev:
-            raise ValueError("record {}: lba {} not greater than previous {} "
-                             "(records must be strictly ascending)".format(i, lba, prev))
-        if lba >= hdr["volume_sectors"]:
-            raise ValueError("record {}: lba {} outside a {}-sector volume"
-                             .format(i, lba, hdr["volume_sectors"]))
-        prev = lba
-        yield lba, recs[off + 8:off + stride]
-        off += stride
+    at = hdr["extent_count"] * EXTENT_BYTES
+    end = used = 0
+    for i in range(hdr["extent_count"]):
+        lba, n = struct.unpack_from("<QQ", recs, i * EXTENT_BYTES)
+        if lba < end or n <= 0 or lba + n > hdr["volume_sectors"] or used + n > hdr["record_count"]:
+            raise ValueError("extent {}: lba {} sectors {} does not follow {} in a {}-sector volume"
+                             .format(i, lba, n, end, hdr["volume_sectors"]))
+        size = n * hdr["sector_size"]
+        yield lba, recs[at:at + size]
+        at += size
+        end = lba + n
+        used += n
+    if used != hdr["record_count"]:
+        raise ValueError("extents name {} sectors of {}".format(used, hdr["record_count"]))
 
 
 def expand(blob):
     """Rebuild the full raw volume image. The inverse of pack()."""
     hdr = parse_header(blob)
     out = bytearray(hdr["volume_bytes"])
-    for lba, data in iter_records(blob, hdr):
-        out[lba * hdr["sector_size"]:(lba + 1) * hdr["sector_size"]] = data
+    for lba, data in iter_extents(blob, hdr):
+        out[lba * hdr["sector_size"]:lba * hdr["sector_size"] + len(data)] = data
     return bytes(out)
 
 
 def _runs(blob, hdr):
-    """Collapse the record LBAs into contiguous runs, for display only."""
-    runs = []
-    for lba, _ in iter_records(blob, hdr):
-        if runs and runs[-1][1] + 1 == lba:
-            runs[-1][1] = lba
-        else:
-            runs.append([lba, lba])
-    return runs
+    """The extents as [first, last], for display only."""
+    return [[lba, lba + len(d) // hdr["sector_size"] - 1] for lba, d in iter_extents(blob, hdr)]
 
 
 def _cli():
@@ -315,9 +315,8 @@ def _run(a):
             hdr["volume_bytes"] / 1048576))
         print("flags           0x{:08X}{}".format(
             hdr["flags"], "  (FAT32)" if hdr["flags"] & FLAG_FAT32 else ""))
-        print("records         {} x {} B = {} bytes".format(
-            hdr["record_count"], 8 + hdr["sector_size"],
-            hdr["record_count"] * (8 + hdr["sector_size"])))
+        print("records         {} sectors in {} extents = {} bytes".format(
+            hdr["record_count"], hdr["extent_count"], hdr["records_bytes"]))
         print("checksum        0x{:08X}  ok".format(hdr["checksum"]))
         print("file size       {} bytes  ok".format(len(blob)))
         try:
