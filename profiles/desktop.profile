@@ -49,4 +49,5 @@ file assets/fonts/OFL.txt                  /fonts/OFL.txt
 # The programs on caustic-media's toolkit (userspace/apps/).
 bin  files
 bin  imgview
+bin  thumbgen
 bin  wallpaper
