@@ -43,3 +43,22 @@ too far fails 4 of 7 cases. Two guards are not exercised by these cases (a
 mutant without each passes): the cursor-row follow, and the widening of the
 pending range — kept as defence for a scroll landing between a row's
 invalidation and its paint.
+
+## clock-page-and-thread-stack.patch (A10.4, A24.1; applies to the Caustic repo)
+
+Made on `c61adab`. `time_ns` reads the kernel's clock page (SYS_CLOCK_PAGE, 67)
+when there is one a process can read, SYS_TIME_NS otherwise. `thread.spawn`
+commits 64 KiB of its 2 MiB when the program's stacks grow by themselves, which
+it knows from its own thread block (low above floor); a program without the
+probes gets all of it committed, as before. Tested with `stdt.cst` (here), -O0
+and -O2, KVM smp1/2, against the unpatched std: 200,000 reads bracketed by the
+syscall, none outside; 59-75 ns -> 9-20 ns a read; eight threads 17.1 MB -> 0.8
+MB; 2000 frames deep in a thread, and 200 spawn/join.
+
+## ../caustic-media (A16.3)
+
+`dirmodel-refilter.patch` applies to caustic-media `03ffa64`: `refilter`, a
+filter out of what was read last (`set_filter` still reads the folder again,
+which its own test relies on); 88 unit checks at -O0 and -O2.
+`files-refilter.patch` applies here, once that is the dependency: the file
+manager's search calls it. The folder is watched, so a change still shows.
