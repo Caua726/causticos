@@ -98,6 +98,7 @@ QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18081}"
 QEMU_MEM="${QEMU_MEM:-256M}"
 source scripts/qemu-args.sh
 
+: > "$LOG"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial stdio -display none > "$LOG" 2>&1 &
 QPID=$!
 cleanup() {

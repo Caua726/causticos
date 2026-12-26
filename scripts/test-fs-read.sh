@@ -56,6 +56,7 @@ QEMU_SMP="${QEMU_SMP:-1}"
 QEMU_ACCEL="${QEMU_ACCEL:-$(qemu_accel)}"
 QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18997}"
 source scripts/qemu-args.sh
+: > "$LOG"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" -monitor "unix:$MON,server,nowait" \
     -serial stdio -display none > "$LOG" 2>&1 &
 QPID=$!

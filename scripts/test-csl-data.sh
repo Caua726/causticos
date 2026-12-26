@@ -39,6 +39,7 @@ for level in 0 1 2; do
     QEMU_ACCEL="${QEMU_ACCEL:-$(qemu_accel)}"
     QEMU_HTTPD_PORT=18994
     source scripts/qemu-args.sh
+    : > "$WORK/serial.log"
     qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial stdio -display none > "$WORK/serial.log" 2>&1 &
     QPID=$!
     DEADLINE=$((SECONDS + ${TOUT:-20}))

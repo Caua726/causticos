@@ -49,6 +49,7 @@ else
 fi
 source scripts/qemu-args.sh
 
+: > "$LOG"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" \
     -monitor "unix:$MON,server,nowait" \
     -serial stdio -display none > "$LOG" 2>&1 &

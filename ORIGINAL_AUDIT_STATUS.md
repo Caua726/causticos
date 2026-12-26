@@ -32,7 +32,7 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 61 de 68 (89,7%). Resolvidos
 (FIXED + NOT_APPLICABLE): 59 de 68 (86,8%). Contagem feita por script sobre
-as linhas `A*` abaixo. Os achados novos (N1–N22) estão fora dessa conta; todos
+as linhas `A*` abaixo. Os achados novos (N1–N23) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
 Na reconciliação anterior eram 64 subitens: 24 FIXED, 2 PARTIAL, 9 UNRESOLVED,
@@ -196,6 +196,7 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | N20 | `verify` 5/6: a porta de host 18991 já estava em uso e o QEMU da `interaction` nem subiu | Registro (harness) | Visto uma vez em KVM smp1; o log do QEMU diz "Could not set up host forwarding rule". O 5/6 anterior (KVM smp2, userspace `-O1`) não tem log e continua sem causa; em smp2 foram 4/4 rodadas 6/6 desde então |
 | N21 | A imagem live estava a ~100 KB de não bootar em UEFI com 128 MB | FIXED | Achado porque a integração em -O2 passou do limite (`PANIC` do Limine, sem memória). `[MEDIDO]` por enchimento: 7,33 MB boota, 7,36 não. `9a1e52e`, CSVI v2 com extensões: 7.235.057 → 7.062.540 bytes, margem ~270 KB. 7 contêineres hostis recusados pelo kernel e pelo `csvi.py` |
 | N22 | O caustic-media novo muda pixels do files: 1.426 px, até 31 níveis (bordas arredondadas e botão ativo) | NOT_APPLICABLE (mudança intencional) | `[MEDIDO]` compilador corrigido com o media antigo: 0 px; só o media muda. Intencional, segundo o dono (2026-11-24) |
+| N23 | Os harnesses liam o log serial antes de o QEMU em segundo plano criá-lo; com `set -e` o script morria | FIXED | Achado pelo agente do Caustic no `test-shell-interaction` (1 vez sob carga). 21 scripts criam o log antes de subir o QEMU. Reprodutor: ler um arquivo ausente com `set -e` sai com 1. Candidata, não provada, à causa do 5/6 antigo sem log (N20) |
 | N4 | `qemu.sh`/`verify.sh` usam TCG por padrão; o caminho kvmclock/invtsc só roda com `--kvm` ou `+invtsc` | Registro | Matriz desta rodada: TCG (HPET), KVM (kvmclock), KVM+invtsc, KVM com `clock=hpet nopge` |
 | G28 | Linha digitada perdida em troca rápida de jobs (1/9) | NOT_APPLICABLE | `[MEDIDO]` Reproduzido 6 de 6: 12 linhas `seq … && touch /gN` digitadas em sequência pelo `sendkey` do monitor; da 6ª em diante saem embaralhadas (Shift preso). A causa é o harness. (1) Sem Enter, sem job nenhum, a linha também para em ~16 caracteres, e o anel do kernel não registra perda: os eventos não chegam ao guest. (2) Com 40 ms entre teclas, 12/12 linhas. (3) A mesma rajada por QMP `input-send-event` (4 ms por evento, ~60 caracteres/s, sem a fila com atraso do `sendkey`), com os jobs começando e terminando no meio: 12/12 linhas e 3.600/3.600 linhas no arquivo, 2 de 2. O shell e o kernel entregam rajadas inteiras; quem perde é a fila do `sendkey` do QEMU. Script em `build/night-tmp/g28.sh` |
 | G29 | Miniatura decodificada no laço da UI (~204 ms) | FIXED | `3bf0462`: `/thumbgen.cse`, um processo do próprio programa, faz a miniatura e o laço só lê o cache. Não dependia do caustic-media. `[MEDIDO]` 60 PNGs, KVM smp1: passo no laço 116–146 ms (máx. 238) → **1,3 ms (máx. 41)**. `test-thumbs` (pela UI, com imagem corrompida, com e sem o auxiliar); files e imgview |

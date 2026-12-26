@@ -33,6 +33,7 @@ QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18086}"
 # whatever arguments are passed here.
 smoke_boot() {
     source scripts/qemu-args.sh
+    : > "$LOG"
     qemu-system-x86_64 "${QEMU_ARGS[@]}" "$@" -serial stdio -display none > "$LOG" 2>&1 &
     QPID=$!
     trap 'kill -9 $QPID 2>/dev/null || true' EXIT

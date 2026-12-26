@@ -31,6 +31,7 @@ QEMU_SMP="${QEMU_SMP:-1}"
 QEMU_ACCEL="${QEMU_ACCEL:-$(qemu_accel)}"
 QEMU_HTTPD_PORT="${QEMU_HTTPD_PORT:-18994}"
 source scripts/qemu-args.sh
+: > "$WORK/serial.log"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" -qmp "unix:$WORK/qmp.sock,server,nowait" \
     -serial stdio -display none > "$WORK/serial.log" 2>&1 &
 QPID=$!
