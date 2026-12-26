@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# apply.sh — the last integration step, once Caustic and caustic-media are in.
+# apply.sh — the last integration step, once Caustic is in.
 # Refuses, saying what is missing, until they are; changes nothing before that.
 # Never commits. --check only checks.
 set -uo pipefail
@@ -14,10 +14,10 @@ grep -q '_clock_page' "$STD/os/causticos.cst" 2>/dev/null || need "a std whose t
 grep -q 'stack_grows' "$STD/thread.cst" 2>/dev/null || need "a std whose thread.spawn commits its stack as it grows (eb44dbd), in $STD"
 grep -q 'fn take_scroll' "$STD/causticos/term.cst" 2>/dev/null || need "a std with term.take_scroll (0d2b6a1), in $STD"
 D=userspace/.caustic/deps
-grep -q '^fn refilter' $D/caustic-media/ui/dirmodel.cst 2>/dev/null || need "caustic-media with dirmodel.refilter (integration/caustic-media/dirmodel-refilter.patch), in $D"
+grep -q '^fn refilter' $D/caustic-media/ui/dirmodel.cst 2>/dev/null || need "caustic-media v0.0.9 or later, in $D"
 TAG=$(sed -n 's/^depend "caustic-media".*tag "\([^"]*\)".*/\1/p' userspace/Causticfile)
 [ "$(cat $D/caustic-media/.caustic-tag 2>/dev/null)" = "$TAG" ] || need "caustic-media fetched at $TAG (userspace/Causticfile)"
-PATCHES="integration/caustic-std/wterm-scroll-shift.patch integration/caustic-media/files-refilter.patch integration/final/opt-levels.patch"
+PATCHES="integration/caustic-std/wterm-scroll-shift.patch integration/final/opt-levels.patch"
 for p in $PATCHES; do git apply --check "$p" 2>/dev/null || need "a tree $p applies to"; done
 git diff --quiet || need "a clean tree"
 [ $miss = 0 ] || exit 1

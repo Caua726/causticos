@@ -23,15 +23,15 @@ Branch `agent/night-os`, worktree `.agent-night-os`, base `19e1629`.
 
 | Estado | Qtde | % |
 |---|---:|---:|
-| FIXED | 43 | 63,2% |
+| FIXED | 45 | 66,2% |
 | PARTIAL | 2 | 2,9% |
 | UNRESOLVED | 0 | 0,0% |
-| BLOCKED | 9 | 13,2% |
+| BLOCKED | 7 | 10,3% |
 | NOT_APPLICABLE | 14 | 20,6% |
 | **Total** | **68** | |
 
-Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 59 de 68 (86,8%). Resolvidos
-(FIXED + NOT_APPLICABLE): 57 de 68 (83,8%). Contagem feita por script sobre
+Tratados (FIXED + PARTIAL + NOT_APPLICABLE): 61 de 68 (89,7%). Resolvidos
+(FIXED + NOT_APPLICABLE): 59 de 68 (86,8%). Contagem feita por script sobre
 as linhas `A*` abaixo. Os achados novos (N1–N22) estão fora dessa conta; todos
 foram corrigidos ou registrados.
 
@@ -147,10 +147,10 @@ trips de 8 B entre dois processos e depois entre duas threads, sob KVM.
 | A14.1 | Cópias de rede | FIXED | G14.2, G14.3 | `284ac40` |
 | A14.2 | Checksum | FIXED | G14.1 | `cad5451` |
 | A14.3 | Anel RX mapeado (zero-copy) | NOT_APPLICABLE | G14.4 | Não feito, mas medido. Um quadro recebido passa por três cópias: o buffer de DMA do driver vai para o ring da porta (`rx_push`), o ring para o `iobuf` do kernel (`rx_pop`) e o `iobuf` para o netd (`copy_to_user` do `read`). `[MEDIDO]` com contadores temporários no `test-shell-net` (KVM, quadros de ~1 KB, 64 seguidos): a cópia 1 custa ~398 ciclos, a cópia 2 ~168, e o `net_read` inteiro ~959 ciclos de CPU por quadro. As cópias são ~59% do `net_read`, sem contar a terceira. Quase todo RX entrou pelo `rx_pump` do próprio `net_read` (3 IRQs em 192 quadros). A cópia 1 é cara porque lê memória que o dispositivo acabou de escrever, fria no cache: um ring mapeado tira as cópias 2 e 3, mas a 1 só vira misses no netd. Falta o desenho: os buffers de RX mapeados no netd (um segmento por porta), índices produtor/consumidor no lugar do `read`, a vida dos buffers quando o netd morre ou outro pega a porta (`grab`), e a escrita que hoje só o kernel faz. Testei esse passo menor: um op opcional `read_user` no KObject, para o `sys_read` copiar do ring direto para o usuário, sem a página de rebote. `[MEDIDO]` `sys_read` inteiro sobre a porta nos primeiros 192 quadros do `test-shell-net` (KVM, A/B 2+2): antes 504–510 mil ciclos, depois 519–594 mil. Nenhum ganho (~2,6k ciclos por quadro no total), então foi revertido. O que pesa por quadro é o syscall, o pump e a primeira cópia, que lê memória fria; o ring mapeado continua sendo o desenho que poderia mudar isso. **Conclusão:** o zero-copy não tem o que ganhar aqui. Das duas cópias por quadro, a 2 (~168 ciclos) foi tirada e o `sys_read` não mudou de forma mensurável. A 1 (~398) custa por ler memória fria que acabou de chegar por DMA, e com o ring mapeado é o netd que leria esses mesmos bytes frios. O teto é ~170 ciclos (<0,05 µs) por quadro, abaixo do ruído de um `sys_read` de ~2,6k. Mapear o ring só trocaria o syscall por índices compartilhados, e isso é outra otimização (lote de leituras), não o zero-copy |
-| A15.1 | Damage do toolkit num bbox | BLOCKED | G15.1, G15.2 | caustic-media `backend.cst`. Conserto já existe no `agent/media-perf` (`e1874ce`, damage como lista de retângulos; `90222aa` teste com recorte e teto). O agente do media verificou no CausticOS (clone isolado de `19e1629` com a dependência trocada por `00be77f`): `test-clip-focus` PASS, 0 pixels diferentes entre capturas, área de COMMIT da mesma sessão −31%. Falta merge e release do caustic-media Já está no main do caustic-media (`03ffa64`), verificado na integração. Falta a tag (o Causticfile pede `v0.0.8`, que não existe no GitHub) e atualizar a dependência |
+| A15.1 | Damage do toolkit num bbox | FIXED | G15.1, G15.2 | caustic-media `backend.cst`. Conserto já existe no `agent/media-perf` (`e1874ce`, damage como lista de retângulos; `90222aa` teste com recorte e teto). O agente do media verificou no CausticOS (clone isolado de `19e1629` com a dependência trocada por `00be77f`): `test-clip-focus` PASS, 0 pixels diferentes entre capturas, área de COMMIT da mesma sessão −31%. Falta merge e release do caustic-media Já está no main do caustic-media (`03ffa64`), verificado na integração. Falta a tag (o Causticfile pede `v0.0.8`, que não existe no GitHub) e atualizar a dependência **Fechado (2026-11-24):** caustic-media v0.0.9 (`f82e977`, publicada), fixada em `userspace/Causticfile` no mesmo commit desta linha. A lista de damage é a medida acima (−31% de área de COMMIT, 0 pixels); `causticos_damage_test` passa na suíte do caustic-media. Com o pin, num clone limpo com as 5 dependências baixadas do GitHub: `verify` 6/6 ×3, `thumbs`, `clip-focus`, `snap-desk`, `wterm-output` PASS. As diferenças de pixel do desenho de bordas são intencionais (N22) |
 | A16.1 | Grade do files: 2 widgets/entrada, recriados por tecla | FIXED | G16.1, G16.2 | `133c74c`, `756b620` |
 | A16.2 | Truncamento silencioso em 4096 widgets | FIXED | G16.2 | `756b620`: tiles só das linhas visíveis |
-| A16.3 | `set_filter` relê a pasta por tecla | BLOCKED | G16.3 | caustic-media `dirmodel`. Conferido no `agent/media-perf` (`6baa23a`): `set_filter` ainda chama `reload(d)`. Requisito em §Dependências **Patch pronto** (`integration/caustic-media/dirmodel-refilter.patch`, sobre `03ffa64`): `refilter` filtra o que já foi lido; 88 checagens em -O0/-O2. `files-refilter.patch` é o uso daqui. `set_filter` continua relendo (o teste dele depende disso). Falta o caustic-media aceitar |
+| A16.3 | `set_filter` relê a pasta por tecla | FIXED | G16.3 | caustic-media `dirmodel`. Conferido no `agent/media-perf` (`6baa23a`): `set_filter` ainda chama `reload(d)`. Requisito em §Dependências **Patch pronto** (`integration/caustic-media/dirmodel-refilter.patch`, sobre `03ffa64`): `refilter` filtra o que já foi lido; 88 checagens em -O0/-O2. `files-refilter.patch` é o uso daqui. `set_filter` continua relendo (o teste dele depende disso). Falta o caustic-media aceitar **Fechado (2026-11-24):** `refilter` está na v0.0.9 (`45fd173`) e o files o usa. `[MEDIDO]` 1000 arquivos, KVM smp1, o padrão da busca crescendo letra a letra, 10 rodadas: 9,6–16,4 ms por tecla relendo, **0,14–0,18 ms** filtrando o que já foi lido, mesma contagem. Mesmos gates de A15.1 |
 | A17.1 | `read` + `poll` por mensagem | NOT_APPLICABLE | G17.2 | `[MEDIDO]` 280–430 `SYS_POLL`/s no sistema todo; sem padrão redundante |
 | A18.1 | `pump_job` de 256 B | FIXED | G3.3, G4.1 | = A4.3: `e696c56`, `228d518` |
 
@@ -231,7 +231,7 @@ Um item fica BLOCKED só quando o conserto mora em outro repositório. O goal pr
 | A4.4 | Caustic `term.cst` | scroll em modo pixel sem memmove da tela | idem A3.1 | Idem A3.1 |
 | A24.1 / N2 | Caustic `std/thread.cst` | `spawn` com caminho CausticOS (feito, `49dc558`) e pilha commitada sob demanda explícita (falta) | `thrt` de integração; RSS com 8 threads | N2 conferido com o std de `700a4cc` (smp1/2). A pilha de 2 MiB commitada continua |
 | A15.1 | caustic-media (toolkit) | damage como lista de retângulos, não bbox | contagem de pixels compostos no `bench-desktop` | Feito no `agent/media-perf` (`e1874ce`) e verificado no CausticOS pelo agente do media (−31% de área de COMMIT). Falta merge/release |
-| A16.3 | caustic-media (files) | `set_filter` filtra a lista em memória, sem reler a pasta | tempo por tecla no `bench-files` | Idem A15.1. O lado do kernel (`dir_list` em lote) já está feito |
+| A16.3 | caustic-media (files) | `set_filter` filtra a lista em memória, sem reler a pasta | tempo por tecla no `bench-files` | Feito: v0.0.9. O lado do kernel (`dir_list` em lote) já está feito |
 | G29 | caustic-media (files) + caustic-image | decodificar miniaturas fora do laço da UI (thread ou fatias) | latência por tecla com uma pasta de fotos (`bench-pics`) | `load.Job` no `agent/media-perf`; decoder progressivo em `agent/progressive-decode` (caustic-image) sem merge; o app ainda não usa. Medido ~204 ms por miniatura no laço |
 
 ## Dependências entre repositórios
