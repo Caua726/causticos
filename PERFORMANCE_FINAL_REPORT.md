@@ -14,7 +14,7 @@ resultados.
 | TODO / IN_PROGRESS | 0 |
 
 (Contagem do inventário derivado, de 81 itens, na época. A contagem atual, pelos 68 subitens da auditoria original,
-está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 14 NOT_APPLICABLE, 0 BLOCKED.)
+está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 13 NOT_APPLICABLE, 1 BLOCKED (A11.2, sem hardware).)
 
 Todo item do plano foi revisitado e classificado. `NOT_APPLICABLE` sempre traz
 uma medição (`[MEDIDO]`, em builds temporários com timers TSC marcados
@@ -447,9 +447,24 @@ Código igual ao `main`, toolchain instalado (Caustic 0.1.12, `term.cst` `9b1127
 | Scheduler e timers | `sleept` 44 casos, 0 acordadas antes da hora; atraso médio 128 µs em 1 ms e 153 µs em 3 ms, dentro da suíte (rodada a 100% de cota; isolado, ver A13.1). `ipct` e `latt` PASS |
 | FAT/AHCI | `fs-read` PASS byte a byte; `ahci-two` PASS; selftest do kernel com raiz no AHCI: 57 marcadores PASS, 0 FAIL, smp1 e smp2 |
 | Relógio | kvmclock estável; `clockt`: página 10 ns contra 17 ns do syscall, 0 fora, 0 para trás |
-| Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. PCID e páginas de 2 MiB: medições no status (A11.2, A20.1) |
+| Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. Páginas de 2 MiB: medição em A20.1. PCID: BLOCKED, sem hardware (A11.2) |
 | G29, clipboard, snap | `thumbs`, `clip-focus`, `snap-desk` PASS |
 | Fundo sem janelas | protótipo do A1.5: 0 pixels diferentes em 34 quadros, ganho de 0,6% de um núcleo |
 | Gates | `verify` 6/6 KVM smp1 e smp2; suíte 38/38 com o laço de 1 s |
 
 Os 57 marcadores são linhas distintas no smp de 2 boots; os "60" das seções antigas contavam de outro modo.
+
+### A/B de kernels, mesmos binários de userspace
+
+`integration/prototypes/abench.cst`, KVM, cota de 100%. `19e1629` como foi entregue (1 boot por smp; -O0) contra o kernel
+atual (smp1: 6 boots; smp2: 4, com e sem o patch de PCID, que ficou desligado). Medianas; o ganho junta as
+correções e o `-O2`.
+
+| Medida | smp1 antes | smp1 depois | smp2 antes | smp2 depois |
+|---|---:|---:|---:|---:|
+| atraso de um sleep de 1 ms | 4,30 ms | 22–28 µs | 4,45 ms | 20–22 µs |
+| commit por página | 8.847 ns | ~1.180 ns | 8.569 ns | ~630 ns |
+| ler 2 MiB (4 KiB por vez, AHCI) | 1.301 ms | 5,3 ms | 2.002 ms | 5,9–9,5 ms |
+| IPC entre processos, melhor | 345 µs | 2,4 µs | 475 µs | 14 µs |
+
+Terminal (`burstt`, 1.800 blocos): 0 errados nos dois caminhos. 800 linhas: 17,3 ms direto, 1,7 ms em rajada.
