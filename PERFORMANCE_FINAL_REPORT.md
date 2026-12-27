@@ -420,3 +420,18 @@ instalação nos outros repositórios.
   `-O2` no compositor, no WM e no resto do userspace, kernel `-O2 --no-sse`, patches de `integration/`.
 - Falhas no caminho: `verify` 5/6 ×3 na integração (N21, corrigido); suíte 36/38 e depois 37/38 (`kabi`, do teste;
   `latt`, carga do host).
+
+## Integração final (2026-11-25)
+
+Caustic 0.1.12 instalado em `~/.local` pelo agente dele (`86ccf44`, linker `f093661`, maker `87ea6cf`, assembler
+`d78015c`); caustic-media `v0.0.9` publicada; userspace inteiro em `-O2`, kernel em `-O2 --no-sse` (0 instruções com
+registrador vetorial), patches de `integration/` aplicados (`c8e32e5`).
+
+- **Candidato, em cópia isolada, antes da instalação:** estágios 2 e 3 idênticos; selftest 60/60 ×4, AHCI 60/60 ×3,
+  `verify` 6/6 ×3, suíte 38/38; `thumbs`, `clip-focus`, `snap-desk`, `power-button`, `tty-hold`, `wterm-output`,
+  `wterm-scroll` (movimento exigido), `fs-read`, `soundd`, `audio`, `hda`, `shell-net`, `scenet`, `blitt` smp2 e `stdt`
+  smp1/2. `latt` smp2 a 200%: 3/3. Capturas do files: 0 pixels de diferença entre os compiladores.
+- **Compilador instalado:** a mesma cópia dá os mesmos 128 arquivos, byte a byte, com o instalado e de novo depois da
+  atualização do assembler; por isso o selftest não foi repetido.
+- **Árvore, antes do `burst`:** `verify` 6/6 ×3, os testes de desktop, rede, som e disco, e suíte 37/38 (`latt`, N17).
+- **Árvore, com o `burst` (A4.4):** `verify` 6/6 ×3, `shell-interaction` (telas vistas), `power-button`, suíte 38/38.

@@ -1,5 +1,9 @@
 # The final integration
 
+**Done on 2026-11-25.** Caustic 0.1.12 is installed, the patches below are applied and
+the items closed; A4.4 was closed in this repository (`userspace/shell/burst.cst`). What
+follows is how it was prepared.
+
 `bash integration/final/apply.sh --check` says which prerequisite is missing;
 without `--check`, and with all of them, it applies the patches (no commit).
 
