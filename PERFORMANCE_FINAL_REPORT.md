@@ -446,7 +446,7 @@ Código igual ao `main`, toolchain instalado (Caustic 0.1.12, `term.cst` `9b1127
 |---|---|
 | Scheduler e timers | `sleept` 44 casos, 0 acordadas antes da hora; atraso médio 128 µs em 1 ms e 153 µs em 3 ms, dentro da suíte (rodada a 100% de cota; isolado, ver A13.1). `ipct` e `latt` PASS |
 | FAT/AHCI | `fs-read` PASS byte a byte; `ahci-two` PASS; selftest do kernel com raiz no AHCI: 57 marcadores PASS, 0 FAIL, smp1 e smp2 |
-| Relógio | kvmclock estável; `clockt`: página 10 ns contra 17 ns do syscall, 0 fora, 0 para trás |
+| Relógio | kvmclock estável; `clockt`: página 9 ns contra 57 ns do syscall cru, 0 fora, 0 para trás (o teste foi corrigido, N24); `clock=hpet` e TCG caem no syscall |
 | Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. Páginas de 2 MiB: medição em A20.1. PCID: BLOCKED, sem hardware (A11.2) |
 | G29, clipboard, snap | `thumbs`, `clip-focus`, `snap-desk` PASS |
 | Fundo sem janelas | protótipo do A1.5: 0 pixels diferentes em 34 quadros, ganho de 0,6% de um núcleo |
