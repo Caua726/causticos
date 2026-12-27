@@ -139,16 +139,16 @@ A second session in the same worktree rebuilt and re-ran the project gates on
 the committed tree. Its logs were read in this session; the results below are
 from those files, not taken on trust:
 
-- `build/night-logs/userspace-reverify.log`: `all: 122 built`.
-- `build/night-logs/kernel-reverify.log`: `up to date: build/kernel.elf`.
+- `audit/night-logs/userspace-reverify.log`: `all: 122 built`.
+- `audit/night-logs/kernel-reverify.log`: `up to date: build/kernel.elf`.
 - `build/night-verify.iso`: 24,055,808 bytes.
-- `build/night-logs/verify-postfix-live.log`: live gate `1/1`, interaction gate
+- `audit/night-logs/verify-postfix-live.log`: live gate `1/1`, interaction gate
   `PASS`, `2/2 checks passed` (ps, Backspace, help screens, red diagnostics,
   redirects, pipelines, partial lines, Ctrl+C, background output, history,
   fullscreen-shell exit/poweroff).
 - `build/verify/results/live-1-1.rc`: `pass`; `build/verify/live-smp1-1.log`
   ends with the compositor's `comp: wallpaper generated` and no fault markers.
-- `build/night-logs/clip-focus-verify.log`: `clip-focus: PASS`, with
+- `audit/night-logs/clip-focus-verify.log`: `clip-focus: PASS`, with
   `hunter2` returned by the focused probe and `0 bytes` in the background.
 
 ## Limits of this verification
@@ -217,8 +217,8 @@ gap is now closed with in-guest counters. Temporary counters were added to the
 worktree, the same test vehicles were run, and every temporary edit was then
 removed: `git diff --exit-code HEAD -- userspace scripts profiles` is clean, and
 the final binaries were rebuilt from the committed source at 04:28. Raw counter
-lines are kept in `build/night-logs/item1-dbg.txt` and
-`build/night-logs/item25-dbg.txt`.
+lines are kept in `audit/night-logs/item1-dbg.txt` and
+`audit/night-logs/item25-dbg.txt`.
 
 - **Item 1** (`wterm_grid.show`, clip-focus PASS): the serial log ends with
   `wterm: dbg show=16 skip=16 flush=0 eff=16`. The committed build skipped all
@@ -267,7 +267,7 @@ Its qualifications, recorded rather than hidden:
   floor is 96, so the report now says "about 6x" (6.0x–6.4x), not an exact 6.4x.
 - Items 3 and 4: the code paths were reviewed and support the reported counts,
   but the raw serial logs from the authoring session were not retained in
-  `build/night-logs/`, so those exact numbers are not independently replayed
+  `audit/night-logs/`, so those exact numbers are not independently replayed
   here. Their correctness is verified by build, boot and review.
 - The final restored-tree clip-focus retry failed under host load; the report
   states this and cites the earlier committed-source pass.
@@ -339,7 +339,7 @@ pre-fix baseline `19e1629` and on the fixes:
 
 6.5x fewer presents over the whole test and about 13x for `seq 5000` alone; the
 baseline sat exactly at ceil(23893/256) = 94. Logs:
-`build/night-logs/item5-baseline-dbg.txt`, `build/night-logs/item25-dbg.txt`.
+`audit/night-logs/item5-baseline-dbg.txt`, `audit/night-logs/item25-dbg.txt`.
 (The earlier "24,416 bytes of `seq 5000`" / "≥96" wording in this report used
 the cumulative count and a floor; the table above supersedes it.)
 
@@ -365,7 +365,7 @@ and the branch was checked out again and rebuilt.
   (`/tmp/causticos-interaction.2gEkM9`): 11 byte-identical; the 12th,
   `background-output.ppm`, renders the same text but captured one fewer ping
   reply and a shorter typed prefix (timing), so it is shifted two lines
-  (`build/night-logs/screens-ab.txt`). Items 2 and 5 change nothing visible.
+  (`audit/night-logs/screens-ab.txt`). Items 2 and 5 change nothing visible.
 - **Item 1 (wterm) and screens:** no screendump vehicle exists for the
   windowed terminal; the removed call wrote no pixel in TEXT mode
   (`_putpix` returns at its first branch), so it cannot change a frame. Its

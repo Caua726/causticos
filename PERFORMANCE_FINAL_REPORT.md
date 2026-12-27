@@ -1,7 +1,6 @@
 # CausticOS — relatório final da campanha de performance
 
-Branch: `agent/night-os`, worktree `.agent-night-os`. Nada foi mergeado nem
-pushado. A especificação é o `PERFORMANCE_MASTER_PLAN.md`; o estado item a item,
+Branch: `agent/night-os`, integrado ao `main` em `19a0322` (fast-forward, sem push). A especificação é o `PERFORMANCE_MASTER_PLAN.md`; o estado item a item,
 com evidência por linha, fica no `PERFORMANCE_STATUS.md`. Este arquivo resume os
 resultados.
 
@@ -13,6 +12,9 @@ resultados.
 | NOT_APPLICABLE (medido ou argumentado no código) | 39 |
 | BLOCKED (bloqueio concreto registrado) | 8 |
 | TODO / IN_PROGRESS | 0 |
+
+(Contagem do inventário derivado, de 81 itens, na época. A contagem atual, pelos 68 subitens da auditoria original,
+está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 14 NOT_APPLICABLE, 0 BLOCKED.)
 
 Todo item do plano foi revisitado e classificado. `NOT_APPLICABLE` sempre traz
 uma medição (`[MEDIDO]`, em builds temporários com timers TSC marcados
@@ -435,3 +437,19 @@ registrador vetorial), patches de `integration/` aplicados (`c8e32e5`).
   atualização do assembler; por isso o selftest não foi repetido.
 - **Árvore, antes do `burst`:** `verify` 6/6 ×3, os testes de desktop, rede, som e disco, e suíte 37/38 (`latt`, N17).
 - **Árvore, com o `burst` (A4.4):** `verify` 6/6 ×3, `shell-interaction` (telas vistas), `power-button`, suíte 38/38.
+
+## Verificação pós-merge (2026-11-25, sobre `19a0322`)
+
+Código igual ao `main`, toolchain instalado (Caustic 0.1.12, `term.cst` `9b112701`). Logs: `audit/night-logs/final-2026-11-25`.
+
+| Área | Evidência |
+|---|---|
+| Scheduler e timers | `sleept` 44 casos, 0 acordadas antes da hora; atraso médio 128 µs em 1 ms e 153 µs em 3 ms, dentro da suíte (rodada a 100% de cota; isolado, ver A13.1). `ipct` e `latt` PASS |
+| FAT/AHCI | `fs-read` PASS byte a byte; `ahci-two` PASS; selftest do kernel com raiz no AHCI: 57 marcadores PASS, 0 FAIL, smp1 e smp2 |
+| Relógio | kvmclock estável; `clockt`: página 10 ns contra 17 ns do syscall, 0 fora, 0 para trás |
+| Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. PCID e páginas de 2 MiB: medições no status (A11.2, A20.1) |
+| G29, clipboard, snap | `thumbs`, `clip-focus`, `snap-desk` PASS |
+| Fundo sem janelas | protótipo do A1.5: 0 pixels diferentes em 34 quadros, ganho de 0,6% de um núcleo |
+| Gates | `verify` 6/6 KVM smp1 e smp2; suíte 38/38 com o laço de 1 s |
+
+Os 57 marcadores são linhas distintas no smp de 2 boots; os "60" das seções antigas contavam de outro modo.

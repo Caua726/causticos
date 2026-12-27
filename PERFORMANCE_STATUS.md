@@ -306,7 +306,7 @@ cinco de código e três de docs.
 - **Build:** `caustic-mk build compositor -j 1` rc=0.
 - **Boot:** ISO `build/g25-1-043609.iso`, `timeout -s TERM 30s bash
   scripts/qemu.sh --no-build --iso ... --headless --smp 1`; log
-  `build/night-logs/g25-1-boot.log`: `boot: /init.cse launched pid=1`,
+  `audit/night-logs/g25-1-boot.log`: `boot: /init.cse launched pid=1`,
   `comp: wallpaper generated`, `wm: ready`, `background shown`; nenhum
   `EXCEPTION|panic:|#GP|#PF|FATAL|kernel halted`.
 - **Limite da verificação:** o QEMU sobe em 1280×720, então o caminho >2048 não
@@ -327,7 +327,7 @@ cinco de código e três de docs.
   `alloc_pages` deixaram de percorrer byte a byte.
 - **Build:** `caustic-mk build kernel -j 1` rc=0.
 - **Smoke:** ISO `--cmdline smoke`, boot `smp 1`; log
-  `build/night-logs/g6-1-smoke-boot.log`: `pmm.pzero_smoke: start` e
+  `audit/night-logs/g6-1-smoke-boot.log`: `pmm.pzero_smoke: start` e
   `pmm.pzero_smoke: PASS`; nenhum `EXCEPTION|panic:|#GP|#PF|FATAL`.
 - **Boot normal:** ISO `build/g6-1-044349.iso`, 30 s headless: `boot:
   /init.cse launched pid=1`, `wm: ready`, `comp: wallpaper generated`,
@@ -344,7 +344,7 @@ cinco de código e três de docs.
   iteração. `ring_move` (usado só no crescimento do ring) continua byte a byte.
 - **Build:** `caustic-mk build kernel -j 1` rc=0.
 - **Smoke:** ISO `build/g17-1-smoke-044853.iso` com `--cmdline smoke`, boot
-  `smp 1`; log `build/night-logs/g17-1-smoke-boot.log`: `channel_smoke: PASS`,
+  `smp 1`; log `audit/night-logs/g17-1-smoke-boot.log`: `channel_smoke: PASS`,
   `userspace.chan_smoke: PASS`, `chan_fdpass_smoke: PASS`; nenhum
   `EXCEPTION|panic:|#GP|#PF|FATAL`.
 - **Limite:** o smoke prova ordem/bytes, não throughput. Não houve A/B de
@@ -409,7 +409,7 @@ MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
   `memzero_asm`, `memcpy_asm`, `_ring_copy`, `_copy_block`.
 - `caustic-mk build all -j 1` rc=0, `all: 122 built`.
 - ISO `--cmdline smoke`, 70 s `smp 1`: 56 PASS, nenhum `FAIL|EXCEPTION|panic|#GP|#PF`
-  (`build/night-logs/reapply-smoke-boot.log`).
+  (`audit/night-logs/reapply-smoke-boot.log`).
 - `JOBS=1 bash scripts/verify.sh --live-only --smp 1 --timeout 40 --keep-logs`
   rc=0, **2/2** (live + shell-interaction) com todas as mudanças de kernel.
 
@@ -427,7 +427,7 @@ MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
     1,47 / 1,47 / 1,47 s — mediana **1,47 s**;
   - ~**2,3×** mais rápido; correção (oráculo do clipboard) PASS nas 8 execuções
     + 1 com `N=30000`.
-- Logs: `build/night-logs/wterm-output-{4096,256}-*.log`.
+- Logs: `audit/night-logs/wterm-output-{4096,256}-*.log`.
 - Limite: a resolução do tempo é a cadência de screendump (~0,1–0,25 s).
 
 ## Rodada G6.2/G14.2/G14.3 — cópias restantes do kernel (2026-11-22 20:30–20:50)
@@ -488,7 +488,7 @@ MemoryMax=2684354560 -p MemoryHigh=2147483648 -p CPUQuota=100%`):
 ## Rodada de medição do kernel (2026-11-22 21:25–22:00)
 
 Build temporário com contadores (`MEAS-TEMP`, módulo `kernel/lib/meas.cst`;
-patch guardado em `build/night-logs/meas-instrumentation.patch`; removido —
+patch guardado em `audit/night-logs/meas-instrumentation.patch`; removido —
 `grep -r MEAS-TEMP kernel` vazio, `git diff` limpo). TSC calibrado contra o
 HPET: 3,693 GHz (5 pares de relatórios, ±0,001). Contadores não atômicos:
 em smp2 podem subcontar um pouco.
@@ -573,7 +573,7 @@ comando AHCI. Isso virou o G5.1 (abaixo) e reclassificou G2.1, G21.2, G22.1.
 
 ## Rodada de medição 2 do kernel (2026-11-22 23:00–23:20)
 
-Mesmo método da rodada 1 (patch em `build/night-logs/meas2-instrumentation.patch`,
+Mesmo método da rodada 1 (patch em `audit/night-logs/meas2-instrumentation.patch`,
 removido depois; `rg MEAS-TEMP kernel` vazio). Novos contadores: `schedule`,
 `pick_next` (ciclos), `current_time_ns` (chamadas, ciclos), cargas de CR3,
 shootdowns, `kvmap` (chamadas, bytes, ciclos), flushes do write-behind, writes,

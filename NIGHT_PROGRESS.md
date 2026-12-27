@@ -30,7 +30,7 @@
 ## Baseline procedure (fail-fast)
 
 The previous wrapper could return 0 after a failed step. Baseline now runs each
-step directly, with output redirected to `build/night-logs/`, captures `$?`,
+step directly, with output redirected to `audit/night-logs/`, captures `$?`,
 prints it, and validates the expected artifact before continuing. No `| tail`,
 no unchecked subshells.
 
@@ -214,8 +214,8 @@ Measurements (temporary counters only; all reverted; source diff clean):
 - Item 5: shell-interaction PASS with a temporary `seq 5000` command,
   `bytes=24416 reads=16 eq256=103 flush=16`: 16 presents instead of 103 under
   the old 256-byte cadence (6.4x fewer), output correctness still checked.
-- Raw lines: `build/night-logs/item1-dbg.txt`,
-  `build/night-logs/item25-dbg.txt`.
+- Raw lines: `audit/night-logs/item1-dbg.txt`,
+  `audit/night-logs/item25-dbg.txt`.
 
 Final state: all temporary source edits reversed, tracked source diff empty,
 affected binaries rebuilt at 04:28, `verify.sh --live-only --smp 1` PASS 2/2.

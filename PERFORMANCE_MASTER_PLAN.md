@@ -2671,7 +2671,7 @@ Não deixar custo de medição no caminho quente.
    espera o UART a cada byte. Pode ou não ser relevante no boot.
 2. **Arquivos/funções.** `kernel/arch/serial.cst:257-330`
    (`putc_raw`/`flush_locked`/`emit`/`print`/`println`); log de baseline
-   `build/night-logs/verify-postfix-live.log` com 1704 bytes/38 linhas (medido
+   `audit/night-logs/verify-postfix-live.log` com 1704 bytes/38 linhas (medido
    com `wc` nesta sessão).
 3. **Evidência/confiança.** `[MEDIDO]` para o volume do log (1704 B/38 linhas);
    `[CÓDIGO]` para o custo por byte. Não há medição do tempo de boot atribuível
