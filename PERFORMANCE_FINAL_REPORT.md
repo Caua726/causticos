@@ -449,7 +449,7 @@ Código igual ao `main`, toolchain instalado (Caustic 0.1.12, `term.cst` `9b1127
 | Relógio | kvmclock estável; `clockt`: página 9 ns contra 57 ns do syscall cru, 0 fora, 0 para trás (o teste foi corrigido, N24); `clock=hpet` e TCG caem no syscall |
 | Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. Páginas de 2 MiB: medição em A20.1. PCID: BLOCKED, sem hardware (A11.2) |
 | G29, clipboard, snap | `thumbs`, `clip-focus`, `snap-desk` PASS |
-| Fundo sem janelas | protótipo do A1.5: 0 pixels diferentes em 34 quadros, ganho de 0,6% de um núcleo |
+| Fundo sem janelas | protótipo do A1.5 (condição corrigida): 0 pixels diferentes em 29 quadros, 2 boots; ganho de ~0,6% de um núcleo |
 | Gates | `verify` 6/6 KVM smp1 e smp2; suíte 38/38 com o laço de 1 s |
 
 Os 57 marcadores são linhas distintas no smp de 2 boots; os "60" das seções antigas contavam de outro modo.
@@ -468,3 +468,5 @@ correções e o `-O2`.
 | IPC entre processos, melhor | 345 µs | 2,4 µs | 475 µs | 14 µs |
 
 Terminal (`burstt`, 1.800 blocos): 0 errados nos dois caminhos. 800 linhas: 17,3 ms direto, 1,7 ms em rajada.
+
+Gates sobre `aad539e` (2026-11-25, compilador `ad606f6a`): `verify` 6/6 KVM smp1 e smp2, suíte 38/38 (291 s).
