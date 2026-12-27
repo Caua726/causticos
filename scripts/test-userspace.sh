@@ -113,13 +113,19 @@ trap cleanup EXIT
 # been silent — a run that is still printing is still working.
 LAST_SIZE=-1; LAST_CHANGE=$SECONDS
 while kill -0 $QPID 2>/dev/null; do
-    OUT=$(tr -d '\000' < "$LOG")
-    if echo "$OUT" | grep -qE "runall: DONE|EXCEPTION|panic:|kernel halted"; then break; fi
-    SIZE=$(wc -c < "$LOG")
-    if [ "$SIZE" != "$LAST_SIZE" ]; then LAST_SIZE=$SIZE; LAST_CHANGE=$SECONDS; fi
+    # Only what is new, with enough of what came before for a marker cut in two.
+    # The whole log, ten times a second, ran beside the guest: under a CPU quota
+    # it had the host stop the vCPU, and latt measured that. Once a second for
+    # the same reason.
+    SIZE=$(($(wc -c < "$LOG")))
+    if [ "$SIZE" != "$LAST_SIZE" ]; then
+        FROM=$((LAST_SIZE - 256)); if [ "$FROM" -lt 0 ]; then FROM=0; fi
+        if tail -c +$((FROM + 1)) "$LOG" | tr -d '\000' | grep -E "runall: DONE|EXCEPTION|panic:|kernel halted" >/dev/null; then break; fi
+        LAST_SIZE=$SIZE; LAST_CHANGE=$SECONDS
+    fi
     if [ $((SECONDS - LAST_CHANGE)) -ge "$STALL" ]; then HUNG=1; break; fi
     if [ $((SECONDS - START)) -ge "$CEILING" ]; then HUNG=1; break; fi
-    sleep 0.1
+    sleep 1
 done
 kill -9 $QPID 2>/dev/null || true
 wait $QPID 2>/dev/null || true
