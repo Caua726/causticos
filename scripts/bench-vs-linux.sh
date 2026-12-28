@@ -17,6 +17,9 @@
 # (-kernel), which skips its bootloader. The desktop's own boot is measured by
 # scripts/bench-desktop.sh.
 #
+# The port rows set causticos' port call against Linux's pipe round trip: the
+# IPC each system offers its services, not the same mechanism.
+#
 # A run is a measurement, not a verdict: the script fails only when a side does
 # not finish (no "bench: DONE").
 set -e
@@ -91,8 +94,11 @@ for smp in $SMPS; do
     echo
     echo "=== smp $smp, $MEM, KVM (-cpu host); median of 7 rounds ==="
     printf '%-12s %12s %12s %9s\n' "op" "causticos" "Linux" "cos/linux"
-    for op in syscall yield thread_rt proc_rt open_read read_4k spawn_wait; do
-        c=$(value "$cl" "$op"); l=$(value "$ll" "$op")
+    for op in syscall yield thread_rt proc_rt port_thread_rt port_proc_rt open_read read_4k spawn_wait; do
+        # Linux has no port: its IPC round trip is the pipe's.
+        lop="$op"
+        case "$op" in port_thread_rt) lop=thread_rt ;; port_proc_rt) lop=proc_rt ;; esac
+        c=$(value "$cl" "$op"); l=$(value "$ll" "$lop")
         ratio="-"
         if [ -n "$c" ] && [ -n "$l" ] && [ "$l" -gt 0 ]; then
             ratio=$(awk -v c="$c" -v l="$l" 'BEGIN { printf "%.2fx", c / l }')
