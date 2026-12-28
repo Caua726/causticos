@@ -1007,6 +1007,234 @@ fn wake_finish(cpu as i64, lapic_id as i64) as void {
     kick_idle_for(cpu);
 }
 
+// ============================================================
+// Port IPC: block one thread and wake another in one step
+// ============================================================
+
+// The port's hot path: the calling thread goes to sleep and `wake` runs in its
+// place, here, now — without the scheduler. The general path (wake it, then
+// schedule()) puts `wake` in this cpu's run tree, charges and re-files the
+// thread leaving, walks the deadline lists, picks, takes it back out of the
+// tree and re-arms the timer: measured, two thirds of a round trip. A thread
+// blocked in a call has nothing to choose between — its server is the work —
+// so the cpu goes to `wake` directly and the run queues are not touched
+// (Liedtke's lazy queueing): the one leaving was never queued, the one coming
+// in will be when something preempts it.
+//
+// With `migrate` 1 a `wake` asleep on another cpu is moved here first — a
+// server that sleeps on cpu 1 serves a caller on cpu 0 on cpu 0, where the
+// caller's data is warm and no cross-cpu wake is paid — when it can move: a
+// QoS thread that is not still that cpu's current thread on its way to sleep,
+// and whose FPU state is not live in that cpu's registers (ipcport.cst saves a
+// server's before it sleeps).
+//
+// Taken when `wake` is a QoS thread asleep on this cpu, or one it may pull
+// over, the caller is a QoS thread not being killed, and no deadline thread
+// waits here; otherwise the general path. Called with
+// the port's lock `pl` held (taken with acquire_irq, flags `pflags`) and drops
+// it; returns once the caller is woken again (or at once, killed).
+fn ipc_handoff(wake as i64, wp as *i64, migrate as i64, pl as *lock.TicketLock, pflags as i64) as void {
+    let is i64 as me = runq.current_tid();
+    let is *i64 as mp = cast(*i64, thread.thread_ptr(me));         // this cpu's current: no probe
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    while (1 == 1) {
+        a = mp[256 / 8];                                          // home_cpu
+        b = a;
+        if (wake >= 0) { b = wp[256 / 8]; }
+        let is i64 as lo with mut = a;
+        let is i64 as hi with mut = b;
+        if (b < a) { lo = b; hi = a; }
+        lock.acquire_raw(runq.sched_lock_ptr(lo));
+        if (hi != lo) { lock.acquire_raw(runq.sched_lock_ptr(hi)); }
+        let is i64 as nb with mut = a;
+        if (wake >= 0) { nb = wp[256 / 8]; }
+        if (mp[256 / 8] == a && nb == b) { break; }
+        if (hi != lo) { lock.release_raw(runq.sched_lock_ptr(hi)); }
+        lock.release_raw(runq.sched_lock_ptr(lo));
+    }
+    let is i64 as lo2 with mut = a;
+    let is i64 as hi2 with mut = b;
+    if (b < a) { lo2 = b; hi2 = a; }
+    let is i64 as killed with mut = 0;
+    if (mp[thread.THR_KILL / 8] != 0 || mp[8 / 8] != thread.THREAD_RUNNING) { killed = 1; }
+
+    let is i64 as direct with mut = 0;
+    if (wake >= 0 && killed == 0 && runq.dl_count(a) == 0
+        && mp[16 / 8] == thread.SCHED_CLASS_QOS) {
+        if (wp[8 / 8] == thread.THREAD_SLEEPING
+            && wp[16 / 8] == thread.SCHED_CLASS_QOS) {
+            if (b == a) { direct = 1; }
+            else if (migrate == 1) {
+                let is *smp.PerCpu as bp = smp.get_per_cpu(b);
+                if (bp.fpu_owner_tid != wake && bp.current_tid != wake) { direct = 1; }
+            }
+        }
+    }
+
+    if (direct == 1) {
+        mp[thread.THR_INTR_SLEEP / 8] = 1;
+        mp[8 / 8] = thread.THREAD_SLEEPING;
+        if (wp[272 / 8] > 0) { tsleep_remove(b, wake); }
+        wp[256 / 8] = a;                                   // home: here
+        // Not placed against the band's average (a walk of the band per call):
+        // only kept from lagging further behind its minimum than a sleeper may.
+        let is i64 as floor = runq.band_min_vruntime(a, wp[24 / 8]) - thread.SLEEPER_BONUS_NS;
+        if (wp[48 / 8] < floor) {
+            let is i64 as w with mut = wp[32 / 8];
+            let is i64 as sl with mut = wp[40 / 8];
+            if (w <= 0) { w = thread.BASE_WEIGHT; }
+            if (sl <= 0) { sl = thread.DEFAULT_SLICE_NS; }
+            wp[48 / 8] = floor;
+            wp[56 / 8] = floor + sl * thread.BASE_WEIGHT / w;
+        }
+        if (hi2 != lo2) {
+            // Keep a's lock (the switch hands it on), drop the other.
+            if (lo2 == a) { lock.release_raw(runq.sched_lock_ptr(hi2)); }
+            else { lock.release_raw(runq.sched_lock_ptr(lo2)); }
+        }
+        lock.release_raw(pl);
+        // The switch protocol's lock is held with the preempt count raised, as
+        // schedule() holds it: whichever side resumes drops both.
+        if (lock.preempt_track != 0) { lock.preempt_inc(); }
+        switch_direct(a, me, mp, wake, wp);
+        lock.restore_flags(pflags);
+        return;
+    }
+
+    // The general path: `wake` queued where it will run (here if it moved, or
+    // handed this cpu via PerCpu.handoff when it is here), this thread asleep,
+    // then schedule().
+    if (killed == 0) {
+        mp[thread.THR_INTR_SLEEP / 8] = 1;
+        mp[8 / 8] = thread.THREAD_SLEEPING;
+        runq.set_nr_running(a, runq.nr_running(a) - 1);
+    }
+    let is i64 as target with mut = b;
+    let is i64 as lid with mut = 0 - 1;
+    if (wake >= 0 && wp[8 / 8] == thread.THREAD_SLEEPING) {
+        if (migrate == 1 && b != a && wp[16 / 8] == thread.SCHED_CLASS_QOS) {
+            let is *smp.PerCpu as bp2 = smp.get_per_cpu(b);
+            if (bp2.fpu_owner_tid != wake && bp2.current_tid != wake) {
+                tsleep_remove(b, wake);
+                wp[256 / 8] = a;
+                target = a;
+            }
+        }
+        lid = wake_locked(wake, target);
+        if (target == runq.this_cpu()) {
+            let is *smp.PerCpu as tp = smp.get_per_cpu(target);
+            tp.handoff = wake + 1;
+        }
+    }
+    if (hi2 != lo2) { lock.release_raw(runq.sched_lock_ptr(hi2)); }
+    lock.release_raw(runq.sched_lock_ptr(lo2));
+    lock.release_irq(pl, pflags);
+    if (lid >= 0) { wake_finish(target, lid); }
+    if (killed == 0) { schedule(); }
+}
+
+// Switch from `prev` (this cpu's current thread, just set SLEEPING) to `next`
+// (asleep, homed here, in no run tree) with this cpu's sched_lock held and the
+// preempt count raised — the protocol schedule() switches under, so either
+// side can resume the other. Charges prev its slice (vruntime included, which
+// schedule() leaves to the wake placement for a thread that blocks).
+fn switch_direct(cpu as i64, prev as i64, pp as *i64, next as i64, np as *i64) as void {
+    let is i64 as now = timer.current_time_ns();
+    heartbeat_set(cpu, now);
+    switch_set(cpu, now);
+    thread.tid_quiesce(cpu);
+    let is i64 as ran = now - runq.current_start_ns();
+    if (ran > 0) {
+        smp.this_cpu_add_time(ran, 0);
+        let is i64 as w with mut = pp[32 / 8];
+        if (w <= 0) { w = thread.BASE_WEIGHT; }
+        if (w == thread.BASE_WEIGHT) {                         // the usual weight: no division
+            pp[48 / 8] = pp[48 / 8] + ran;
+            pp[56 / 8] = pp[48 / 8] + pp[40 / 8];
+        } else {
+            let is i64 as v = pp[48 / 8] + ran * thread.BASE_WEIGHT / w;
+            pp[48 / 8] = v;
+            pp[56 / 8] = v + pp[40 / 8] * thread.BASE_WEIGHT / w;
+        }
+        pp[88 / 8] = pp[88 / 8] + ran;
+    }
+    pp[120 / 8] = pp[120 / 8] + 1;                                // voluntary_sw
+
+    np[8 / 8] = thread.THREAD_RUNNING;
+    let is *smp.PerCpu as pc = smp.this_cpu_ptr();
+    pc.current_ptr = 0;                    // never a stale record under a new tid
+    pc.current_tid = next;
+    pc.current_ptr = cast(i64, np);
+    pc.current_start_ns = now;
+    np[264 / 8] = now;
+    runq.set_nr_switches(cpu, runq.nr_switches(cpu) + 1);
+
+    fpu.ts_for(next);
+    let is i64 as next_ktop = np[72 / 8] + thread.KSTACK_SIZE;
+    gdt.tss_set_rsp0(cpu, next_ktop);
+    smp.set_per_cpu_kstack(cpu, next_ktop);
+    let is i64 as next_pml4 = np[280 / 8];
+    if (next_pml4 != 0) {
+        smp.this_cpu_set_cur_pml4(next_pml4);
+        vmm.cr3_switch(cpu, next_pml4);
+    }
+    if (np[304 / 8] != 0) {
+        let is i64 as next_fs = np[thread.THR_USER_FS / 8];
+        if (smp.this_cpu_user_fs() != next_fs) {
+            smp.wrmsr(smp.IA32_FS_BASE, next_fs);
+            smp.this_cpu_set_user_fs(next_fs);
+        }
+    }
+    smp.this_cpu_set_ctx_old_rsp_ptr(cast(i64, pp) + 64);
+    smp.this_cpu_set_ctx_new_rsp(np[64 / 8]);
+    smp.this_cpu_ptr().direct_sw = 1;
+    asm("push r15\n");
+    asm("push r14\n");
+    asm("push r13\n");
+    asm("push r12\n");
+    asm("push rbx\n");
+    asm("push rbp\n");
+    asm("lea rax, [rip+.Lresume_ipc]\n");
+    asm("push rax\n");
+    asm(".byte 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00\n");
+    asm("mov QWORD PTR [rax], rsp\n");
+    asm(".byte 0x65, 0x48, 0x8B, 0x24, 0x25, 0x60, 0x00, 0x00, 0x00\n");
+    asm("ret\n");
+    asm(".Lresume_ipc:\n");
+    asm("pop rbp\n");
+    asm("pop rbx\n");
+    asm("pop r12\n");
+    asm("pop r13\n");
+    asm("pop r14\n");
+    asm("pop r15\n");
+    // Resumed — by schedule() or another handoff, maybe on another cpu: drop
+    // the lock of the cpu we are on, as schedule()'s own resume does.
+    smp.this_cpu_set_in_irq_context(0);
+    let is i64 as here = runq.this_cpu();
+    let is *smp.PerCpu as hc = smp.this_cpu_ptr();
+    if (hc.direct_sw == 0) { program_next_tick(here); }
+    hc.direct_sw = 0;
+    lock.release(runq.sched_lock_ptr(here));
+}
+
+// The calling thread's FPU state out of this cpu's registers and into its save
+// area, if it is there: before a port server sleeps, so ipc_handoff can move it.
+fn fpu_release_current() as void {
+    let is i64 as me = runq.current_tid();
+    if (me < 0 || runq.fpu_owner_tid() != me) { return; }
+    let is i64 as fl with mut = 0;
+    lock.save_cli_into(&fl);                             // no switch, no #NM under us
+    if (runq.fpu_owner_tid() == me) {
+        fpu.cr0_clear_ts();
+        let is i64 as area = thread.thr_get(me, 240);
+        if (area != 0) { fpu.fpu_save(area); }
+        runq.set_fpu_owner_tid(0 - 1);
+        fpu.cr0_set_ts();
+    }
+    lock.restore_flags(fl);
+}
+
 fn wakeup_thread(tid as i64) as void {
     let is i64 as cpu with mut = 0;
     let is i64 as saved_flags = runq.lock_home(tid, &cpu);
@@ -1254,6 +1482,22 @@ fn pick_next_in_band(cpu as i64, band as i64) as i64 {
 }
 
 fn pick_next(cpu as i64) as i64 {
+    // A thread handed this cpu (ipc_handoff): run it, unless a deadline thread is
+    // due — a caller blocked on its server lends the server its turn, whatever
+    // band the server is in, and nothing else is looked at.
+    let is *smp.PerCpu as pc = smp.this_cpu_ptr();
+    let is i64 as h = pc.handoff;
+    if (h != 0) {
+        pc.handoff = 0;
+        let is *i64 as hp = cast(*i64, thread.thread_ptr(h - 1));
+        if (cast(i64, hp) != 0 && runq.dl_count(cpu) == 0
+            && hp[8 / 8] == thread.THREAD_RUNNABLE
+            && hp[16 / 8] == thread.SCHED_CLASS_QOS
+            && hp[256 / 8] == cpu
+            && hp[thread.THR_QUEUED / 8] != 0) {
+            return h - 1;
+        }
+    }
     if (runq.dl_count(cpu) > 0) {
         let is i64 as dl = pick_next_deadline(cpu);
         if (dl >= 0) { return dl; }
@@ -1409,8 +1653,9 @@ fn schedule() as void {
                 pp[120 / 8] = pp[120 / 8] + 1;
             }
 
-            // FPU: set TS so next thread triggers #NM on first FPU use
-            fpu.cr0_set_ts();
+            // FPU: TS set so the next thread traps (#NM) on its first FPU
+            // use, unless the registers already hold its state.
+            fpu.ts_for(next);
 
             // Update TSS.RSP0 + per-cpu syscall_kstack = kstack of
             // the incoming thread. TSS.RSP0 covers IDT-style ring-3
@@ -1514,6 +1759,7 @@ fn schedule() as void {
     // Releasing the stale one would free a lock we do not hold and leak the
     // one we do.
     let is i64 as here = runq.this_cpu();
+    smp.this_cpu_ptr().direct_sw = 0;
 
     // Program LAPIC for next event under the cpu's lock — both
     // the deadline tree and the suspended-deadline scan are

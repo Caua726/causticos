@@ -40,6 +40,7 @@ use "vfswatch.cst" as vfswatch;
 use "dirkey.cst" as dirkey;
 use "hwkey.cst" as hwkey;
 use "tscclock.cst" as tscclock;
+use "ipcport.cst" as port;
 
 // ============================================================
 // SYS_KERN_INFO(buf, buf_size) — fill `buf` with the static KernInfo
@@ -1480,6 +1481,108 @@ fn sys_dir_list(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i
     return n;
 }
 
+// SYS_PORT_CREATE(out) — see abi.SYS_PORT_CREATE.
+fn sys_port_create(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    let is i64 as kr with mut = 0;
+    let is i64 as ks with mut = 0;
+    let is i64 as rc = port.port_create(&kr, &ks);
+    if (rc != 0) { return rc; }
+    let is i64 as fd_r = vma.fd_alloc(cast(*vma.Aspace, asp), kr);
+    if (fd_r < 0) { kobject.ko_unref(kr); kobject.ko_unref(ks); return abi.E_MFILE; }
+    let is i64 as fd_s = vma.fd_alloc(cast(*vma.Aspace, asp), ks);
+    if (fd_s < 0) {
+        vma.fd_close(cast(*vma.Aspace, asp), fd_r);
+        kobject.ko_unref(kr); kobject.ko_unref(ks);
+        return abi.E_MFILE;
+    }
+    let is [2]i64 as fds;
+    fds[0] = fd_r;
+    fds[1] = fd_s;
+    if (userspace.copy_to_user(thread.thr_aspace_pml4(tid), a, cast(*u8, &fds[0]), 16) != 0) {
+        vma.fd_close(cast(*vma.Aspace, asp), fd_r);
+        vma.fd_close(cast(*vma.Aspace, asp), fd_s);
+        kobject.ko_unref(kr); kobject.ko_unref(ks);
+        return abi.E_FAULT;
+    }
+    return 0;
+}
+
+// The port behind `fd` if it is an end of kind `kind`, held for this syscall.
+fn port_end(fd as i64, kind as i64) as i64 {
+    let is i64 as asp = thread.thr_aspace_ptr(runq.current_tid());
+    if (asp == 0) { return 0; }
+    let is i64 as ko = vma.fd_hold_light(cast(*vma.Aspace, asp), fd);
+    if (ko == 0) { return 0; }
+    if (kobject.ko_type(ko) != kind) { return 0; }
+    return kobject.ko_priv(ko);
+}
+
+// SYS_PORT_CALL(send_fd, w0..w4) — see abi.SYS_PORT_CALL.
+fn sys_port_call(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as p = port_end(a, kobject.KOBJ_PORT_SEND);
+    if (p == 0) { return abi.E_BADF; }
+    let is [5]i64 as w;
+    w[0] = b; w[1] = c; w[2] = d; w[3] = e; w[4] = f;
+    return port.port_call(cast(*port.Port, p), cast(*i64, &w[0]));
+}
+
+// SYS_PORT_REPLY_WAIT(recv_fd, w0..w4) — see abi.SYS_PORT_REPLY_WAIT.
+fn sys_port_reply_wait(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as p = port_end(a, kobject.KOBJ_PORT_RECV);
+    if (p == 0) { return abi.E_BADF; }
+    let is [5]i64 as w;
+    w[0] = b; w[1] = c; w[2] = d; w[3] = e; w[4] = f;
+    return port.port_reply_wait(cast(*port.Port, p), cast(*i64, &w[0]));
+}
+
+// The key a word of user memory is waited on by: where it is in RAM. 0 for an
+// address that is not an 8-aligned, mapped, user-readable word.
+fn word_key(pml4 as i64, va as i64) as i64 {
+    if ((va & 7) != 0) { return 0; }
+    if (userspace.user_range_ok(pml4, va, 8, cast(i32, 0)) == 0) { return 0; }
+    return vmm.virt_to_phys_walk(pml4, va);
+}
+
+// SYS_WORD_WAIT(addr, expect, timeout_ns) — see abi.SYS_WORD_WAIT.
+fn sys_word_wait(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if ((a & 7) != 0) { return abi.E_INVAL; }
+    let is i64 as pml4 = thread.thr_aspace_pml4(runq.current_tid());
+    let is [1]i64 as keys;
+    keys[0] = word_key(pml4, a);
+    if (keys[0] == 0) { return abi.E_FAULT; }
+    let is i64 as deadline with mut = 0;
+    if (c > 0) { deadline = timer.current_time_ns() + c; }
+    // The wake counter before the look: a wake between the look and the park
+    // moves it, and the park then returns at once (poll_park_keys).
+    let is i64 as seq = sched.poll_seq_read();
+    let is i64 as v with mut = 0;
+    if (userspace.copy_from_user(pml4, cast(*u8, &v), a, 8) != 0) { return abi.E_FAULT; }
+    if (v != b) { return 0; }
+    if (sched.kill_requested() != 0) { return abi.E_INTR; }
+    if (c == 0) { return abi.E_AGAIN; }
+    sched.poll_park_keys(deadline, seq, cast(*i64, &keys[0]), 1);
+    if (sched.kill_requested() != 0) { return abi.E_INTR; }
+    // Back: woken on the word, or something else woke as it parked, or a park's
+    // cap ran out. The caller looks at the word again either way; only the
+    // caller's own deadline passing with the word unchanged is E_AGAIN.
+    if (deadline > 0 && timer.current_time_ns() >= deadline) {
+        if (userspace.copy_from_user(pml4, cast(*u8, &v), a, 8) != 0) { return abi.E_FAULT; }
+        if (v == b) { return abi.E_AGAIN; }
+    }
+    return 0;
+}
+
+// SYS_WORD_WAKE(addr) — see abi.SYS_WORD_WAKE.
+fn sys_word_wake(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as k = word_key(thread.thr_aspace_pml4(runq.current_tid()), a);
+    if (k == 0) { return abi.E_FAULT; }
+    sched.poll_wake_key(k);
+    return 0;
+}
+
 // SYS_CLOCK_PAGE() — see abi.SYS_CLOCK_PAGE.
 fn sys_clock_page(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
     let is i64 as asp = thread.thr_aspace_ptr(runq.current_tid());
@@ -2150,6 +2253,11 @@ fn install_all() as void {
     install(abi.SYS_DIR_LIST,        cast(i64, fn_ptr(sys_dir_list)));
     install(abi.SYS_FILE_COPY,       cast(i64, fn_ptr(sys_file_copy)));
     install(abi.SYS_CLOCK_PAGE,      cast(i64, fn_ptr(sys_clock_page)));
+    install(abi.SYS_PORT_CREATE,     cast(i64, fn_ptr(sys_port_create)));
+    install(abi.SYS_PORT_CALL,       cast(i64, fn_ptr(sys_port_call)));
+    install(abi.SYS_PORT_REPLY_WAIT, cast(i64, fn_ptr(sys_port_reply_wait)));
+    install(abi.SYS_WORD_WAIT,       cast(i64, fn_ptr(sys_word_wait)));
+    install(abi.SYS_WORD_WAKE,       cast(i64, fn_ptr(sys_word_wake)));
     install(abi.SYS_DEV_OPEN,        cast(i64, fn_ptr(sys_dev_open)));
     install(abi.SYS_DEV_COUNT,       cast(i64, fn_ptr(sys_dev_count)));
     install(abi.SYS_PRESENT,         cast(i64, fn_ptr(sys_present)));

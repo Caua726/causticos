@@ -1,0 +1,231 @@
+// ringt — a byte ring in a shared segment between two processes
+// (std/causticos/ring.cst over SYS_WORD_WAIT / SYS_WORD_WAKE).
+//
+// This process writes a known pattern, a child reads it through the ring and
+// checks every byte against its position; the child's exit code is the
+// verdict. Twice:
+//   - a 4 KiB ring and writes of odd sizes: it is full and empty over and
+//     over, so both sides sleep and are woken thousands of times — a wake
+//     lost there hangs the test (each wait in it is bounded by the runner);
+//   - a 1 MiB ring and 64 KiB writes: the throughput, against the same bytes
+//     through a channel. A rate is a measurement, not a verdict.
+// Then the word wait itself: a word that does not hold the value returns at
+// once, a bounded wait on an unchanged word returns E_AGAIN in about its time,
+// and a misaligned word is refused.
+use "std/causticos/prog.cst" as prog;
+use "std/os/causticos.cst" as sys;
+use "std/causticos/ring.cst" as ring;
+
+let is i64 as fails with mut = 0;
+let is i64 as checks with mut = 0;
+let is i64 as KEY_RING with imut = 0x5002;
+let is i64 as KEY_CHAN with imut = 0x5003;
+
+fn say(t as *u8) as void {
+    prog.outs(t);
+    sys.write_serial(t, prog.slen(t));
+    return;
+}
+
+fn say_num(v as i64) as void {
+    prog.out_num(v);
+    let is i64 as x with mut = v;
+    if (x < 0) { sys.write_serial(cast(*u8, "-"), 1); x = 0 - x; }
+    if (x == 0) { sys.write_serial(cast(*u8, "0"), 1); return; }
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + (x % 10)); x = x / 10; }
+    sys.write_serial(cast(*u8, &b[i]), 24 - i);
+    return;
+}
+
+fn check(name as *u8, ok as i64) as void {
+    checks = checks + 1;
+    if (ok == 1) { say("  ok   "); } else { say("  FAIL "); fails = fails + 1; }
+    say(name);
+    say("\n");
+    return;
+}
+
+fn pat(i as i64) as u8 { return cast(u8, (i * 131 + (i >> 9)) & 255); }
+
+fn fill(buf as *u8, from as i64, n as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < n) { buf[k] = pat(from + k); k = k + 1; }
+}
+
+let is [65536]u8 as big with mut;
+
+// The child: read `total` bytes from the ring (or the channel) and check them.
+fn reader(total as i64, use_chan as i64) as i32 {
+    let is i64 as base with mut = 0;
+    let is i64 as fd with mut = 0;
+    if (use_chan == 1) { fd = sys.key(KEY_CHAN); }
+    else {
+        base = ring.attach(sys.key(KEY_RING));
+        if (base < 0) { return cast(i32, 3); }
+    }
+    let is i64 as got with mut = 0;
+    while (got < total) {
+        let is i64 as r with mut = 0;
+        if (use_chan == 1) { r = sys.read(fd, cast(*u8, &big[0]), 65536); }
+        else { r = ring.read(base, cast(*u8, &big[0]), 65536); }
+        if (r <= 0) { return cast(i32, 4); }
+        let is i64 as k with mut = 0;
+        while (k < r) {
+            if (big[k] != pat(got + k)) { return cast(i32, 5); }
+            k = k + 1;
+        }
+        got = got + r;
+    }
+    if (use_chan == 0) {
+        // Nothing after the end: the writer closes, and the read sees 0.
+        if (ring.read(base, cast(*u8, &big[0]), 1) != 0) { return cast(i32, 6); }
+    }
+    return cast(i32, 0);
+}
+
+fn self_path() as *u8 {
+    let is [4]i64 as st;
+    if (sys.stat("/ringt.cse", cast(*u8, &st[0])) == 0) { return "/ringt.cse"; }
+    return "/init.cse";
+}
+
+fn spawn_reader(role as *u8, key as i64, fd as i64) as i64 {
+    let is [2]i64 as acts;
+    acts[0] = key; acts[1] = fd;
+    let is [4]i64 as av;
+    av[0] = cast(i64, "ringt"); av[1] = 5;
+    av[2] = cast(i64, role); av[3] = prog.slen(role);
+    return sys.spawn_path(self_path(), cast(*u8, &acts[0]), 1, cast(*u8, &av[0]), 2);
+}
+
+// Write `total` bytes of the pattern in pieces of `piece`; ns taken, or < 0.
+fn pump_ring(base as i64, total as i64, piece as i64) as i64 {
+    let is i64 as t0 = sys.time_ns();
+    let is i64 as sent with mut = 0;
+    while (sent < total) {
+        let is i64 as k with mut = piece;
+        if (k > total - sent) { k = total - sent; }
+        fill(cast(*u8, &big[0]), sent, k);
+        if (ring.write(base, cast(*u8, &big[0]), k) != k) { return 0 - 1; }
+        sent = sent + k;
+    }
+    ring.close(base);
+    return sys.time_ns() - t0;
+}
+
+fn arg1(argv as *u8) as *u8 { return prog.arg(argv, 1); }
+
+fn mbps(bytes as i64, ns as i64) as i64 {
+    if (ns <= 0) { return 0; }
+    return bytes * 1000 / ns;          // bytes per us = MB/s
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    if (argc > 1) {
+        let is *u8 as r = arg1(argv);
+        if (r[0] == cast(u8, 115)) { return reader(2000003, 0); }      // "small"
+        if (r[0] == cast(u8, 98)) { return reader(16 * 1048576, 0); }  // "big"
+        if (r[0] == cast(u8, 99)) { return reader(16 * 1048576, 1); }  // "chan"
+        if (r[0] == cast(u8, 104)) {                                    // "hang": wait forever
+            let is i64 as hb = ring.attach(sys.key(KEY_RING));
+            if (hb < 0) { return cast(i32, 3); }
+            while (1 == 1) { sys.word_wait(hb + 4096, 0, 0 - 1); }
+        }
+        return cast(i32, 2);
+    }
+    say("ringt: a byte ring in shared memory between two processes\n");
+
+    // ---- a 4 KiB ring: full and empty over and over ----
+    let is i64 as base with mut = 0;
+    let is i64 as fd = ring.create(4096, &base);
+    check("ring created", fd >= 0);
+    let is i64 as pid = spawn_reader("small", KEY_RING, fd);
+    check("reader spawned", pid > 0);
+    let is i64 as sent with mut = 0;
+    let is i64 as piece with mut = 1;
+    let is i64 as bad with mut = 0;
+    while (sent < 2000003) {
+        let is i64 as k with mut = piece;
+        if (k > 2000003 - sent) { k = 2000003 - sent; }
+        fill(cast(*u8, &big[0]), sent, k);
+        if (ring.write(base, cast(*u8, &big[0]), k) != k) { bad = 1; sent = 2000003; }
+        else { sent = sent + k; }
+        piece = (piece * 7 + 13) % 9001 + 1;
+    }
+    ring.close(base);
+    let is i64 as st with mut = 0;
+    let is i64 as code = sys.wait(pid, &st);
+    check("2000003 bytes through a 4 KiB ring, every one in its place", bad == 0 && code == 0);
+    if (code != 0) { say("ringt: reader exit="); say_num(code); say("\n"); }
+    sys.close(fd);
+
+    // ---- a 1 MiB ring: throughput ----
+    let is i64 as base2 with mut = 0;
+    let is i64 as fd2 = ring.create(1048576, &base2);
+    let is i64 as pid2 = spawn_reader("big", KEY_RING, fd2);
+    let is i64 as ns_ring = pump_ring(base2, 16 * 1048576, 65536);
+    let is i64 as code2 = sys.wait(pid2, &st);
+    check("16 MiB through a 1 MiB ring, every byte in its place", ns_ring > 0 && code2 == 0);
+    sys.close(fd2);
+
+    // ---- the same bytes through a channel, to compare ----
+    let is [2]i64 as ch;
+    sys.channel_create(cast(*i64, &ch[0]));
+    let is i64 as pid3 = spawn_reader("chan", KEY_CHAN, ch[1]);
+    sys.close(ch[1]);
+    let is i64 as t0 = sys.time_ns();
+    let is i64 as cs with mut = 0;
+    let is i64 as cbad with mut = 0;
+    while (cs < 16 * 1048576) {
+        fill(cast(*u8, &big[0]), cs, 65536);
+        let is i64 as w with mut = 0;
+        while (w < 65536) {
+            let is i64 as r = sys.write(ch[0], cast(*u8, cast(i64, &big[0]) + w), 65536 - w);
+            if (r <= 0) { cbad = 1; w = 65536; cs = 16 * 1048576; }
+            else { w = w + r; }
+        }
+        cs = cs + 65536;
+    }
+    let is i64 as ns_chan = sys.time_ns() - t0;
+    sys.close(ch[0]);
+    let is i64 as code3 = sys.wait(pid3, &st);
+    check("16 MiB through a channel, every byte in its place", cbad == 0 && code3 == 0);
+    say("ringt: ring_MBps="); say_num(mbps(16 * 1048576, ns_ring));
+    say(" channel_MBps="); say_num(mbps(16 * 1048576, ns_chan)); say("\n");
+
+    // ---- the word wait itself ----
+    let is [2]i64 as w;
+    w[0] = 5; w[1] = 0;
+    check("a word that does not hold the value: back at once", sys.word_wait(cast(i64, &w[0]), 6, 0 - 1) == 0);
+    // As a caller must: a return of 0 with the word unchanged is a wake for
+    // someone else, and it waits again for what is left of its time.
+    let is i64 as ta = sys.time_ns();
+    let is i64 as rc with mut = 0;
+    while (rc == 0 && sys.time_ns() - ta < 200000000) {
+        let is i64 as left with mut = 20000000 - (sys.time_ns() - ta);
+        if (left < 1) { left = 1; }
+        rc = sys.word_wait(cast(i64, &w[0]), 5, left);
+    }
+    let is i64 as took = sys.time_ns() - ta;
+    check("a bounded wait on an unchanged word: E_AGAIN after its time", rc == sys.E_AGAIN && took >= 20000000 && took < 200000000);
+    check("a misaligned word is refused", sys.word_wait(cast(i64, &w[0]) + 4, 0, 0 - 1) < 0);
+    check("a wake with nobody waiting is fine", sys.word_wake(cast(i64, &w[0])) == 0);
+
+    // A process asleep on a word of a shared segment is killed: it leaves.
+    let is i64 as base4 with mut = 0;
+    let is i64 as fd4 = ring.create(4096, &base4);
+    let is i64 as pid4 = spawn_reader("hang", KEY_RING, fd4);
+    sys.sleep_ns(20000000);
+    let is i64 as krc = sys.kill(pid4);
+    let is i64 as kst with mut = 0;
+    check("a process asleep in word_wait is killed and waited for",
+          krc == 0 && sys.wait(pid4, &kst) == sys.EXIT_KILLED);
+    sys.close(fd4);
+
+    say("ringt: "); say_num(checks); say(" checks\n");
+    if (fails != 0) { say("ringt: FAIL n="); say_num(fails); say("\n"); return cast(i32, 1); }
+    say("ringt: ALL PASS\n");
+    return cast(i32, 0);
+}

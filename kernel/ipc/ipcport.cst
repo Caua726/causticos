@@ -1,0 +1,427 @@
+// ipcport.cst — the port (KOBJ_PORT_SEND / KOBJ_PORT_RECV): a call to a service
+// and its reply, in registers, without a scheduling decision in between.
+//
+// A channel is a byte stream: a request is copied into a ring, the server is
+// woken through the key machinery and chosen by the scheduler, it copies the
+// bytes out, and the reply goes the same way back. A port is a call. The
+// client's call (SYS_PORT_CALL) carries five words in registers and returns
+// with five words in registers; the server's reply_wait (SYS_PORT_REPLY_WAIT)
+// answers the call it holds and takes the next one in the same trip.
+//
+// The fast path, a server waiting when the call comes: the five words go from
+// the caller's syscall arguments into the server's thread record, the caller
+// goes to sleep and the server is handed the cpu (sched.ipc_handoff) — moved to
+// the caller's cpu first if it slept on another, so a call never waits for a
+// cross-cpu wake. The reply comes back the same way: into the caller's record,
+// the caller handed the cpu, the server asleep again for the next call. No
+// copy through memory, no queue walked, no choice of what to run next.
+//
+// Two endpoints, two kinds: the RECV end is the service (whoever holds it may
+// take calls), the SEND end is a client's right to call. Both are ordinary
+// fds: handed to a child at spawn like any other, closed like any other.
+//   - every SEND end closed: servers waiting get E_PIPE (no caller can come);
+//   - the RECV end closed: queued callers get E_PIPE (no server will come);
+//   - a server thread that ends owing a reply answers it E_PIPE (thread_leave);
+//   - a killed caller leaves its call (E_INTR) and the server's reply, if one
+//     is still owed, goes nowhere.
+//
+// The caller's pid comes to the server as reply_wait's result: who is asking,
+// told by the kernel, never by the message.
+//
+// State per thread lives in its record (thread.THR_IPC_*), and every change of
+// it is made under the port's lock, which ipc_handoff also holds while it puts
+// a thread to sleep: a message handed over and a server falling asleep are
+// ordered, so no wake is lost between them.
+
+use "abi.cst" as abi;
+use "heap.cst" as heap;
+use "lock.cst" as lock;
+use "kobject.cst" as kobject;
+use "sched.cst" as sched;
+use "thread.cst" as thread;
+use "runq.cst" as runq;
+use "process.cst" as proc;
+
+let is i64 as IPC_NONE        = 0;
+let is i64 as IPC_RECV_WAIT   = 1;   // a server on the port's queue of waiters
+let is i64 as IPC_GOT         = 2;   // a server handed a call (partner = caller)
+let is i64 as IPC_CALL_QUEUED = 3;   // a caller on the queue, no server free
+let is i64 as IPC_WAIT_REPLY  = 4;   // a caller a server took (partner = server)
+let is i64 as IPC_REPLIED     = 5;   // a caller whose result is in its record
+
+// All scalars i64 (see the note on vfs.VfsFile).
+struct Port {
+    lockw     as i64;      // a lock.TicketLock (one word)
+    recv_head as i64;      // waiting servers, tid + 1 (0 = none)
+    recv_tail as i64;
+    call_head as i64;      // waiting callers, tid + 1
+    call_tail as i64;
+    senders   as i64;      // 1 while the SEND end is open
+    receivers as i64;      // 1 while the RECV end is open
+    refs      as i64;      // ends open: the port goes with the last
+}
+
+let is i64 as port_pool with mut = 0;
+
+let is kobject.KObjectOps as send_ops with mut;
+let is kobject.KObjectOps as recv_ops with mut;
+let is i64 as ops_ready with mut = 0;
+
+fn plock(p as *Port) as *lock.TicketLock { return cast(*lock.TicketLock, &p.lockw); }
+
+fn tptr(tid as i64) as *i64 { return cast(*i64, thread.thread_ptr(tid)); }
+
+// ---- queues: singly linked through THR_IPC_NEXT, tid + 1 ----
+
+fn q_push(head as *i64, tail as *i64, tid as i64) as void {
+    let is *i64 as tp = tptr(tid);
+    tp[thread.THR_IPC_NEXT / 8] = 0;
+    if (tail[0] == 0) { head[0] = tid + 1; }
+    else {
+        let is *i64 as lp = tptr(tail[0] - 1);
+        lp[thread.THR_IPC_NEXT / 8] = tid + 1;
+    }
+    tail[0] = tid + 1;
+}
+
+fn q_pop(head as *i64, tail as *i64) as i64 {
+    let is i64 as h = head[0];
+    if (h == 0) { return 0 - 1; }
+    let is *i64 as hp = tptr(h - 1);
+    head[0] = hp[thread.THR_IPC_NEXT / 8];
+    if (head[0] == 0) { tail[0] = 0; }
+    hp[thread.THR_IPC_NEXT / 8] = 0;
+    return h - 1;
+}
+
+// Off the queue wherever it is in it (a killed waiter leaving).
+fn q_remove(head as *i64, tail as *i64, tid as i64) as void {
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = head[0];
+    while (cur != 0) {
+        let is *i64 as cp = tptr(cur - 1);
+        let is i64 as nx = cp[thread.THR_IPC_NEXT / 8];
+        if (cur - 1 == tid) {
+            if (prev == 0) { head[0] = nx; }
+            else {
+                let is *i64 as pp = tptr(prev - 1);
+                pp[thread.THR_IPC_NEXT / 8] = nx;
+            }
+            if (tail[0] == cur) { tail[0] = prev; }
+            cp[thread.THR_IPC_NEXT / 8] = 0;
+            return;
+        }
+        prev = cur;
+        cur = nx;
+    }
+}
+
+// ---- registers ----
+
+// The five words into the calling thread's saved syscall frame, where the
+// return to ring 3 loads rdi, rsi, rdx, r10 and r8 from (syscall_entry.s
+// pushes them last, below the fixed top of the kernel stack).
+fn put_regs(mp as *i64) as void {
+    let is *i64 as fr = cast(*i64, mp[72 / 8] + thread.KSTACK_SIZE - 120);   // the saved r9
+    fr[5] = mp[thread.THR_IPC_W / 8];          // rdi
+    fr[4] = mp[thread.THR_IPC_W / 8 + 1];      // rsi
+    fr[3] = mp[thread.THR_IPC_W / 8 + 2];      // rdx
+    fr[2] = mp[thread.THR_IPC_W / 8 + 3];      // r10
+    fr[1] = mp[thread.THR_IPC_W / 8 + 4];      // r8
+}
+
+fn copy_w(dst as *i64, src as *i64) as void {
+    let is i64 as o = thread.THR_IPC_W / 8;
+    dst[o] = src[o]; dst[o + 1] = src[o + 1]; dst[o + 2] = src[o + 2];
+    dst[o + 3] = src[o + 3]; dst[o + 4] = src[o + 4];
+}
+
+fn pid_of(tid as i64) as i64 {
+    let is i64 as p = thread.thr_process_ptr(tid);
+    if (p == 0) { return 0; }
+    return proc.proc_pid(p);
+}
+
+// ---- creation and the ends' lifetimes ----
+
+fn port_unref(p as *Port) as void {
+    let is i64 as old = lock.atomic_add(&p.refs, cast(i64, 0 - 1));
+    if (old == 1) { heap.kpool_free(port_pool, cast(i64, p)); }
+}
+
+// The last SEND end gone: no call can come any more, so the servers waiting
+// for one are told.
+fn send_close(priv as i64) as i64 {
+    let is *Port as p = cast(*Port, priv);
+    let is i64 as f = lock.acquire_irq(plock(p));
+    p.senders = 0;
+    let is i64 as t with mut = q_pop(&p.recv_head, &p.recv_tail);
+    while (t >= 0) {
+        let is *i64 as tp = tptr(t);
+        tp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+        tp[thread.THR_IPC_STATUS / 8] = abi.E_PIPE;
+        sched.wakeup_thread(t);
+        t = q_pop(&p.recv_head, &p.recv_tail);
+    }
+    lock.release_irq(plock(p), f);
+    port_unref(p);
+    return abi.E_OK;
+}
+
+// The RECV end gone: no server will take the calls queued, so their callers
+// are told. Calls a server already holds are still its to answer.
+fn recv_close(priv as i64) as i64 {
+    let is *Port as p = cast(*Port, priv);
+    let is i64 as f = lock.acquire_irq(plock(p));
+    p.receivers = 0;
+    let is i64 as t with mut = q_pop(&p.call_head, &p.call_tail);
+    while (t >= 0) {
+        let is *i64 as tp = tptr(t);
+        tp[thread.THR_IPC_STATE / 8] = IPC_REPLIED;
+        tp[thread.THR_IPC_STATUS / 8] = abi.E_PIPE;
+        sched.wakeup_thread(t);
+        t = q_pop(&p.call_head, &p.call_tail);
+    }
+    lock.release_irq(plock(p), f);
+    port_unref(p);
+    return abi.E_OK;
+}
+
+fn port_key(priv as i64) as i64 { return priv; }
+
+fn ops_init() as void {
+    if (ops_ready == 1) { return; }
+    send_ops.close = fn_ptr(send_close);
+    send_ops.wait_key = fn_ptr(port_key);
+    recv_ops.close = fn_ptr(recv_close);
+    recv_ops.wait_key = fn_ptr(port_key);
+    ops_ready = 1;
+}
+
+// A new port: its RECV end in recv_out[0], its SEND end in send_out[0], each a
+// KObject with one reference. 0, or E_NOMEM.
+fn port_create(recv_out as *i64, send_out as *i64) as i64 {
+    ops_init();
+    let is i64 as addr = heap.kpool_alloc_ensure(cast(i64, &port_pool), sizeof(Port), 1);
+    if (addr == 0) { return abi.E_NOMEM; }
+    let is *Port as p = cast(*Port, addr);
+    p.lockw = 0;
+    p.recv_head = 0; p.recv_tail = 0;
+    p.call_head = 0; p.call_tail = 0;
+    p.senders = 1; p.receivers = 1;
+    p.refs = 2;
+    let is i64 as kr = kobject.ko_alloc(kobject.KOBJ_PORT_RECV, &recv_ops, addr);
+    if (kr == 0) { heap.kpool_free(port_pool, addr); return abi.E_NOMEM; }
+    let is i64 as ks = kobject.ko_alloc(kobject.KOBJ_PORT_SEND, &send_ops, addr);
+    if (ks == 0) {
+        p.refs = 1;
+        kobject.ko_unref(kr);
+        return abi.E_NOMEM;
+    }
+    recv_out[0] = kr;
+    send_out[0] = ks;
+    return abi.E_OK;
+}
+
+// ---- the call ----
+
+// The calling thread calls through the port `p` with the five words in w.
+// Returns the server's status (0) with its five words in this thread's saved
+// rdi..r8, or E_PIPE (no server, or the server ended owing the reply), or
+// E_INTR (killed while waiting).
+fn port_call(p as *Port, w as *i64) as i64 {
+    let is i64 as me = runq.current_tid();
+    let is *i64 as mp = tptr(me);
+    if (mp[thread.THR_KILL / 8] != 0) { return abi.E_INTR; }
+    let is i64 as o = thread.THR_IPC_W / 8;
+    mp[o] = w[0]; mp[o + 1] = w[1]; mp[o + 2] = w[2]; mp[o + 3] = w[3]; mp[o + 4] = w[4];
+    mp[thread.THR_IPC_PORT / 8] = cast(i64, p);
+    mp[thread.THR_IPC_STATUS / 8] = 0;
+
+    let is i64 as f with mut = lock.acquire_irq(plock(p));
+    if (p.receivers == 0) {
+        lock.release_irq(plock(p), f);
+        return abi.E_PIPE;
+    }
+    let is i64 as r = q_pop(&p.recv_head, &p.recv_tail);
+    if (r >= 0) {
+        let is *i64 as rp = tptr(r);
+        copy_w(rp, mp);
+        rp[thread.THR_IPC_PARTNER / 8] = me + 1;
+        let is i64 as myproc = mp[248 / 8];                   // process_ptr
+        if (myproc != 0) { rp[thread.THR_IPC_STATUS / 8] = proc.proc_pid(myproc); }
+        else { rp[thread.THR_IPC_STATUS / 8] = 0; }
+        rp[thread.THR_IPC_STATE / 8] = IPC_GOT;
+        mp[thread.THR_IPC_PARTNER / 8] = r + 1;
+        mp[thread.THR_IPC_STATE / 8] = IPC_WAIT_REPLY;
+        sched.ipc_handoff(r, rp, 1, plock(p), f);
+    } else {
+        q_push(&p.call_head, &p.call_tail, me);
+        mp[thread.THR_IPC_STATE / 8] = IPC_CALL_QUEUED;
+        sched.ipc_handoff(0 - 1, cast(*i64, 0), 0, plock(p), f);
+    }
+
+    while (1 == 1) {
+        // Answered: the server wrote the result and REPLIED under the lock
+        // before it woke this thread or handed it the cpu, and nothing writes
+        // a caller's record after that — so it is read without the lock.
+        if (mp[thread.THR_IPC_STATE / 8] == IPC_REPLIED) {
+            mp[thread.THR_INTR_SLEEP / 8] = 0;
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            mp[thread.THR_IPC_PARTNER / 8] = 0;
+            let is i64 as rc0 = mp[thread.THR_IPC_STATUS / 8];
+            if (rc0 == 0) { put_regs(mp); }
+            return rc0;
+        }
+        f = lock.acquire_irq(plock(p));
+        mp[thread.THR_INTR_SLEEP / 8] = 0;
+        let is i64 as st = mp[thread.THR_IPC_STATE / 8];
+        if (st == IPC_REPLIED) {
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            mp[thread.THR_IPC_PARTNER / 8] = 0;
+            let is i64 as rc = mp[thread.THR_IPC_STATUS / 8];
+            lock.release_irq(plock(p), f);
+            if (rc == 0) { put_regs(mp); }
+            return rc;
+        }
+        if (mp[thread.THR_KILL / 8] != 0) {
+            if (st == IPC_CALL_QUEUED) { q_remove(&p.call_head, &p.call_tail, me); }
+            if (st == IPC_WAIT_REPLY) {
+                // The server's reply now goes nowhere.
+                let is i64 as sv = mp[thread.THR_IPC_PARTNER / 8];
+                if (sv != 0) {
+                    let is *i64 as sp = tptr(sv - 1);
+                    if (sp[thread.THR_IPC_PARTNER / 8] == me + 1) { sp[thread.THR_IPC_PARTNER / 8] = 0; }
+                }
+            }
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            mp[thread.THR_IPC_PARTNER / 8] = 0;
+            lock.release_irq(plock(p), f);
+            return abi.E_INTR;
+        }
+        sched.ipc_handoff(0 - 1, cast(*i64, 0), 0, plock(p), f);
+    }
+    return abi.E_INTR;
+}
+
+// Answer the call the calling thread holds, if any, with status 0 and its five
+// words; under the port's lock. Returns the caller woken (or -1).
+fn answer(mp as *i64, me as i64, out_rec as *i64) as i64 {
+    let is i64 as c = mp[thread.THR_IPC_PARTNER / 8];
+    if (c == 0) { return 0 - 1; }
+    mp[thread.THR_IPC_PARTNER / 8] = 0;
+    let is *i64 as cp = tptr(c - 1);
+    if (cast(i64, cp) == 0) { return 0 - 1; }
+    if (cp[thread.THR_IPC_STATE / 8] != IPC_WAIT_REPLY || cp[thread.THR_IPC_PARTNER / 8] != me + 1) {
+        return 0 - 1;
+    }
+    copy_w(cp, mp);
+    cp[thread.THR_IPC_STATUS / 8] = 0;
+    cp[thread.THR_IPC_STATE / 8] = IPC_REPLIED;
+    out_rec[0] = cast(i64, cp);
+    return c - 1;
+}
+
+// The server's turn: answer the call it holds with the five words in w (none
+// held: w is ignored), then take the next call. Returns the caller's pid (> 0)
+// with the call's five words in this thread's saved rdi..r8; E_PIPE when no
+// call can come any more (every SEND end closed, none queued); E_INTR when
+// killed while waiting.
+fn port_reply_wait(p as *Port, w as *i64) as i64 {
+    let is i64 as me = runq.current_tid();
+    let is *i64 as mp = tptr(me);
+    let is i64 as o = thread.THR_IPC_W / 8;
+    mp[o] = w[0]; mp[o + 1] = w[1]; mp[o + 2] = w[2]; mp[o + 3] = w[3]; mp[o + 4] = w[4];
+    // Its FPU state out of the registers before it can sleep, so a call can
+    // move it to the caller's cpu (sched.ipc_handoff).
+    sched.fpu_release_current();
+
+    let is i64 as f with mut = lock.acquire_irq(plock(p));
+    mp[thread.THR_IPC_PORT / 8] = cast(i64, p);
+    let is i64 as arec with mut = 0;
+    let is i64 as answered = answer(mp, me, &arec);
+
+    let is i64 as c = q_pop(&p.call_head, &p.call_tail);
+    if (c >= 0) {
+        let is *i64 as cp = tptr(c);
+        copy_w(mp, cp);
+        cp[thread.THR_IPC_PARTNER / 8] = me + 1;
+        cp[thread.THR_IPC_STATE / 8] = IPC_WAIT_REPLY;
+        mp[thread.THR_IPC_PARTNER / 8] = c + 1;
+        mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+        let is i64 as pid = pid_of(c);
+        if (answered >= 0) { sched.wakeup_thread(answered); }
+        lock.release_irq(plock(p), f);
+        put_regs(mp);
+        return pid;
+    }
+    if (p.senders == 0 || mp[thread.THR_KILL / 8] != 0) {
+        if (answered >= 0) { sched.wakeup_thread(answered); }
+        lock.release_irq(plock(p), f);
+        if (p.senders == 0) { return abi.E_PIPE; }
+        return abi.E_INTR;
+    }
+    q_push(&p.recv_head, &p.recv_tail, me);
+    mp[thread.THR_IPC_STATE / 8] = IPC_RECV_WAIT;
+    mp[thread.THR_IPC_STATUS / 8] = 0;
+    sched.ipc_handoff(answered, cast(*i64, arec), 0, plock(p), f);
+
+    while (1 == 1) {
+        // Handed a call: as for a caller's REPLIED, written before the wake
+        // and not touched by the caller after (a caller that leaves its call
+        // clears only this thread's partner, under the lock).
+        if (mp[thread.THR_IPC_STATE / 8] == IPC_GOT) {
+            mp[thread.THR_INTR_SLEEP / 8] = 0;
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            let is i64 as pid1 = mp[thread.THR_IPC_STATUS / 8];
+            put_regs(mp);
+            return pid1;
+        }
+        f = lock.acquire_irq(plock(p));
+        mp[thread.THR_INTR_SLEEP / 8] = 0;
+        let is i64 as st = mp[thread.THR_IPC_STATE / 8];
+        if (st == IPC_GOT) {
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            let is i64 as pid2 = mp[thread.THR_IPC_STATUS / 8];
+            lock.release_irq(plock(p), f);
+            put_regs(mp);
+            return pid2;
+        }
+        if (st == IPC_NONE) {                  // told by send_close
+            let is i64 as rc = mp[thread.THR_IPC_STATUS / 8];
+            lock.release_irq(plock(p), f);
+            return rc;
+        }
+        if (mp[thread.THR_KILL / 8] != 0) {
+            q_remove(&p.recv_head, &p.recv_tail, me);
+            mp[thread.THR_IPC_STATE / 8] = IPC_NONE;
+            lock.release_irq(plock(p), f);
+            return abi.E_INTR;
+        }
+        sched.ipc_handoff(0 - 1, cast(*i64, 0), 0, plock(p), f);
+    }
+    return abi.E_INTR;
+}
+
+// A thread leaving (lifecycle.thread_leave): a call it holds is answered
+// E_PIPE, or its caller would wait for a reply that cannot come.
+fn thread_leave(tid as i64) as void {
+    let is *i64 as mp = tptr(tid);
+    if (cast(i64, mp) == 0) { return; }
+    if (mp[thread.THR_IPC_PARTNER / 8] == 0) { return; }
+    let is *Port as p = cast(*Port, mp[thread.THR_IPC_PORT / 8]);
+    if (cast(i64, p) == 0) { return; }
+    let is i64 as f = lock.acquire_irq(plock(p));
+    let is i64 as c = mp[thread.THR_IPC_PARTNER / 8];
+    mp[thread.THR_IPC_PARTNER / 8] = 0;
+    if (c != 0 && mp[thread.THR_IPC_STATE / 8] == IPC_NONE) {
+        let is *i64 as cp = tptr(c - 1);
+        if (cast(i64, cp) != 0 && cp[thread.THR_IPC_STATE / 8] == IPC_WAIT_REPLY
+            && cp[thread.THR_IPC_PARTNER / 8] == tid + 1) {
+            cp[thread.THR_IPC_STATUS / 8] = abi.E_PIPE;
+            cp[thread.THR_IPC_STATE / 8] = IPC_REPLIED;
+            sched.wakeup_thread(c - 1);
+        }
+    }
+    lock.release_irq(plock(p), f);
+}
