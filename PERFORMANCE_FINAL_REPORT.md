@@ -482,3 +482,11 @@ Logs em `audit/night-logs/final-2026-11-25/pcid`.
 Em `06c7f3a` com `15bac8d3`: `verify` smp1 6/6; suíte **37/38**, `stream` com 1 underrun (N26, causa não provada).
 
 Depois: bug do `aplay --direct` com fonte em pausa consertado (N26); com `c1b40b1b`, `verify` 6/6 smp1 e smp2 e suíte 39/39.
+
+## Fechamento (2026-11-25)
+
+- **N17:** isolado em A/B dentro de um boot; a cota e a carga do host param o vCPU, e a diferença entre imagens não se sustenta.
+- **A11.2 (PCID):** no kernel, opt-in, detecção em tempo de execução e fallback. Correção verificada em emulação e modelo;
+  o desempenho nativo não foi validado, por falta de hardware (PARTIAL).
+- **N26:** conserto mantido; o elo com a falha histórica continua inferência. **N20:** causa não provada.
+- **68 itens:** 54 FIXED, 13 NOT_APPLICABLE, 1 PARTIAL. Recusados com ganho pequeno medido: A1.5 (0,5-0,6% de um núcleo), A2.6 e A20.1.
