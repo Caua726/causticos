@@ -13,6 +13,9 @@ resultados.
 | BLOCKED (bloqueio concreto registrado) | 8 |
 | TODO / IN_PROGRESS | 0 |
 
+Os placares, "BLOCKED" e "não implementado" das seções abaixo são de quando foram escritos; o estado atual é o do
+`ORIGINAL_AUDIT_STATUS.md`.
+
 (Contagem do inventário derivado, de 81 itens, na época. A contagem atual, pelos 68 subitens da auditoria original,
 está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 13 NOT_APPLICABLE, 1 PARTIAL (A11.2, falta hardware).)
 
