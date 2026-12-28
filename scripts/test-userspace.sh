@@ -231,9 +231,10 @@ TIMED=(
 # One rooted ISO for the whole fan-out, built once HERE rather than by each test
 # that runs at the same time. The disk each of them seeds is what the kernel
 # must mount, and root= is what says so — the live root inside the ISO outranks
-# a disk otherwise.
+# a disk otherwise. proclog: several of them count processes by the kernel's
+# per-process lines, which are off by default (kernel/sys/cmdline.cst).
 ROOTED_ISO=build/rooted.iso
-bash scripts/mkiso.sh --cmdline "root=ahci-p0" --out "$ROOTED_ISO" >/dev/null
+bash scripts/mkiso.sh --cmdline "root=ahci-p0 proclog" --out "$ROOTED_ISO" >/dev/null
 export ROOTED_ISO
 
 NJOBS="${JOBS:-}"

@@ -34,7 +34,7 @@ PROBE=userspace/build/cliprobe.cse
 # disk rather than the live root inside the ISO.
 ISO="${ROOTED_ISO:-$WORK/boot.iso}"
 if [[ -z "${ROOTED_ISO:-}" ]]; then
-    bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0' --out "$ISO" >/dev/null
+    bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0 proclog' --out "$ISO" >/dev/null
 fi
 
 QEMU_ISO="$ISO"

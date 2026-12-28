@@ -33,7 +33,7 @@ trap cleanup EXIT
 # reference without the hint, say).
 "$PY" scripts/mkroot.py --profile desktop --img "$WORK/root.img" ${WTERM:+--add "$WTERM:/wterm.cse"} -q
 ISO="$WORK/boot.iso"
-bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0' --out "$ISO" >/dev/null
+bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0 proclog' --out "$ISO" >/dev/null
 
 QEMU_ISO="$ISO"
 QEMU_DISK="$WORK/root.img"

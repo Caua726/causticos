@@ -67,8 +67,10 @@ let is i64 as FLAG_FAULTED = 4;   // ended by a CPU exception in ring 3; the fau
 // 144  fault_rip        i64
 // 152  fault_addr       i64   (cr2 for a page fault, else 0)
 // 160  end_reason       i64   (END_REASON_* the process stated; 0 = it just exited)
-// Total: 168
-let is i64 as PROC_SIZE = 168;
+// 168  sched_threads    i64   (its threads the reaper has not freed yet; thread_count
+//                             drops when a thread LEAVES, this when it is FREED)
+// Total: 176
+let is i64 as PROC_SIZE = 176;
 // Typed pool (Phase B sub-phase 2). Created lazily on first use under heap_lock.
 let is i64 as proc_pool with mut = 0;
 
@@ -77,6 +79,11 @@ let is i64 as proc_pool with mut = 0;
 let is i64 as next_pid with mut = 0;
 
 let is i64 as root_proc with mut = 0;
+
+// A serial line per process created and per exit: the `proclog` word on the
+// kernel command line (cmdline.cst says why it is off by default). Set by
+// main.cst once the command line is read.
+let is i64 as log_lifecycle with mut = 0;
 
 // Child-exit hook, wired by main.cst to eventfd.event_post. Kept as a raw
 // fn-pointer (0 until wired) so process.cst carries no eventfd import edge —
@@ -296,9 +303,11 @@ fn process_create(parent as i64, aspace as i64, flags as i64) as i64 {
         tree_unlock();
     }
 
-    serial.print("proc: created pid=", 18);
-    util.print_num(pid);
-    serial.println("", 0);
+    if (log_lifecycle != 0) {
+        serial.print("proc: created pid=", 18);
+        util.print_num(pid);
+        serial.println("", 0);
+    }
     return proc;
 }
 
@@ -433,6 +442,50 @@ fn has_orphan_zombie(parent as i64) as i64 {
     }
     tree_unlock();
     return 0;
+}
+
+// ============================================================
+// Live threads, and the wake a parent waits on
+// ============================================================
+// A zombie may be collected once every thread it had is off its cpu and freed
+// (its address space is still some cpu's CR3 until then). That used to be asked
+// by scanning the whole thread table, and the parent asked it every 10 ms: a
+// spawn+wait of a program that does nothing took 10 ms whenever the child ran on
+// another cpu. Now the process counts its scheduler threads — up when one is
+// created for it, down when the reaper frees one — and the reap that takes the
+// count to 0 wakes whoever waits on the parent's child_exit_key.
+
+// What a parent's wait parks on, and what the last reap of a child wakes. The
+// parent's address + 1: a Process is 8-aligned, so this can never be the address
+// of another object that is used as a key.
+fn child_exit_key(parent as i64) as i64 { return parent + 1; }
+
+// A thread was created for `proc`.
+fn thread_attached(proc as i64) as void {
+    if (proc == 0) { return; }
+    lock.atomic_add(cast(*i64, proc + 168), 1);
+}
+
+// How many of its threads the reaper has not freed yet: 0 = the zombie's
+// address space is no cpu's CR3 any more.
+fn proc_sched_threads(proc as i64) as i64 { return lock.load_word(cast(*i64, proc + 168)); }
+
+// A thread of `proc` was freed by the reaper. Returns the key to wake when that
+// was its last one, else 0. Under the tree lock, so the parent it names is the
+// parent the zombie will be claimed from (an exit reparenting it to the root
+// takes the same lock), and so a claim, which asks threads_gone under that lock
+// too, can only see 0 once the parent to wake is known.
+fn thread_reaped(proc as i64) as i64 {
+    if (proc == 0) { return 0; }
+    tree_lock();
+    let is i64 as before = lock.atomic_add(cast(*i64, proc + 168), 0 - 1);   // returns the old value
+    let is i64 as key with mut = 0;
+    if (before == 1) {
+        let is i64 as parent = proc_parent(proc);
+        if (parent != 0) { key = child_exit_key(parent); }
+    }
+    tree_unlock();
+    return key;
 }
 
 // Is there a child matching pid at all (in any state)? wait() uses it to

@@ -104,7 +104,7 @@ if [ -n "${ROOTED_ISO:-}" ]; then
     QEMU_ISO="$ROOTED_ISO"
 else
     QEMU_ISO=build/test-cse-forms.iso
-    bash scripts/mkiso.sh --cmdline "root=ahci-p0" --out "$QEMU_ISO" >/dev/null
+    bash scripts/mkiso.sh --cmdline "root=ahci-p0 proclog" --out "$QEMU_ISO" >/dev/null
 fi
 source scripts/qemu-args.sh
 

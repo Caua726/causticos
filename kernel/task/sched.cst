@@ -28,6 +28,7 @@ use "thread.cst" as thread;
 use "runq.cst" as runq;
 use "qos.cst" as qos;
 use "fpu.cst" as fpu;
+use "process.cst" as proc;
 
 // ============================================================
 // Termination — the scheduler's half of the request thread.cst describes at
@@ -322,6 +323,7 @@ fn create_user_thread_ex(kentry as i64, band as i64, aspace_pml4 as i64,
     thread.thr_set(tid, 296, user_rsp);      // ring-3 RSP
     thread.thr_set(tid, 304, aspace_ptr);    // *vma.Aspace (for syscall handlers)
     thread.thr_set(tid, 248, process_ptr);   // owning Process (0 for none)
+    proc.thread_attached(process_ptr);       // counted until the reaper frees it
     thread.thr_set(tid, 312, stack_base);  // kstack VA — kvunmap'd by the reaper
     // Suspended: created but parked. The state line above set RUNNABLE;
     // override to SUSPENDED and skip the runqueue insert. proc_start /
@@ -357,7 +359,10 @@ fn make_runnable(tid as i64) as void {
     let is i64 as cpu with mut = 0;
     let is i64 as f = runq.lock_home(tid, &cpu);
     let is i64 as band = thread.thr_band(tid);
+    let is i64 as lid with mut = 0 - 1;
+    let is i64 as started with mut = 0;
     if (thread.thr_state(tid) == thread.THREAD_SUSPENDED) {
+        started = 1;
         thread.thr_set(tid, 8, thread.THREAD_RUNNABLE);
         if (thread.thr_class(tid) == thread.SCHED_CLASS_DEADLINE) {
             // Out of budget and being killed: it runs to its exit now, off the
@@ -372,9 +377,17 @@ fn make_runnable(tid as i64) as void {
         }
         runq.set_nr_running(cpu, runq.nr_running(cpu) + 1);
         let is *smp.PerCpu as pc = smp.get_per_cpu(cpu);
-        if (cast(i64, pc) != 0) { pc.need_resched = 1; }
+        if (cast(i64, pc) != 0) {
+            pc.need_resched = 1;
+            // Another cpu, possibly halted: it is told now, as a wake tells it
+            // (wake_locked). The flag alone waited for that cpu's next tick, and
+            // a spawned child on the other cpu of a two-cpu machine started
+            // about 4 ms late: spawn+wait of a program that does nothing took 5 ms.
+            if (cpu != runq.this_cpu()) { lid = pc.lapic_id; }
+        }
     }
     lock.release_irq(runq.sched_lock_ptr(cpu), f);
+    if (started == 1) { wake_finish(cpu, lid); }
 }
 
 // ============================================================
@@ -1866,6 +1879,7 @@ fn reap_one(tid as i64) as void {
     let is i64 as io_buf = thread.thr_get(tid, 320);       // per-thread I/O staging (0 if never used)
     let is i64 as fpu = thread.thr_get(tid, 240);    // fpu_state_addr
     let is i64 as kernel = thread.is_kernel_thread(tid);
+    let is i64 as owner = thread.thr_get(tid, 248);         // process_ptr (0 for none)
     // Under tid_lock: a thread being created on another cpu writes the same
     // table, and this ran without it.
     let is i64 as tf = lock.acquire_irq(&thread.tid_lock);
@@ -1877,6 +1891,10 @@ fn reap_one(tid as i64) as void {
     if (io_buf != 0) { heap.kfree(io_buf); }
     heap.kpool_free(thread.thread_pool, tptr);
     if (kstack_va != 0) { vmm.kvunmap(kstack_va); }   // guarded kstack via kvmap
+    // Last: the process may be collected from the moment its count reaches 0,
+    // and everything of this thread is already gone by then.
+    let is i64 as key = proc.thread_reaped(owner);
+    if (key != 0) { poll_wake_key(key); }
 }
 
 // Drain this cpu's reap list. Pops each tid under the cpu's sched_lock

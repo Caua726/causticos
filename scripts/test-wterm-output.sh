@@ -33,7 +33,7 @@ PROBE=userspace/build/cliprobe.cse
 [[ -f "$PROBE" ]] || { echo "FAIL: $PROBE is not built (cd userspace && caustic-mk build cliprobe)"; exit 1; }
 "$PY" scripts/mkroot.py --profile desktop --img "$WORK/root.img" --add "$PROBE:/cliprobe.cse" -q
 ISO="$WORK/boot.iso"
-bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0' --out "$ISO" >/dev/null
+bash scripts/mkiso.sh --no-live --cmdline 'root=ahci-p0 proclog' --out "$ISO" >/dev/null
 
 QEMU_ISO="$ISO"
 QEMU_DISK="$WORK/root.img"

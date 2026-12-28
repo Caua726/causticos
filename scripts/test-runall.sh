@@ -22,7 +22,7 @@ caustic -q --target=caustic-x86_64 userspace/tests/runall_wait_child.cst -o "$WO
     --add "$WORK/slow.cse:/u64t.cse" -q
 ISO="${ROOTED_ISO:-$WORK/test.iso}"
 if [[ -z "${ROOTED_ISO:-}" ]]; then
-    bash scripts/mkiso.sh --cmdline 'root=ahci-p0' --out "$ISO" >/dev/null
+    bash scripts/mkiso.sh --cmdline 'root=ahci-p0 proclog' --out "$ISO" >/dev/null
 fi
 QEMU_ISO="$ISO"
 QEMU_DISK="$WORK/root.img"
