@@ -892,6 +892,107 @@ fn wake_locked(tid as i64, cpu as i64) as i64 {
     return target_lapic_id;
 }
 
+// ============================================================
+// Idle: how a cpu with nothing to run waits, and how it is woken
+// ============================================================
+// Every wake of a thread homed on another cpu used to cost an IPI, and the
+// woken cpu's way back out of HLT. Under KVM that pair is several microseconds
+// each way — a byte bounced between two threads on two cpus took 13 us, against
+// 2 us when both were on one. So an idle cpu that can be woken by a plain store
+// says so (PerCpu.idle_listen), and the waker, having stored need_resched, skips
+// the IPI. Three ways to wait, chosen once at boot (main.cst):
+//
+//   IDLE_MWAIT  MONITOR on need_resched's cache line, MWAIT C1. The store ends
+//               it. Bare metal, and a VM that passes MWAIT through.
+//   IDLE_POLL   under a hypervisor without MWAIT: spin on need_resched for a
+//               while before HLT — the guest haltpoll Linux uses. The window
+//               adapts per cpu (idle_wait): it grows while wakes keep arriving
+//               just after the cpu halted, and shrinks while the cpu stays
+//               halted for longer than the cap. A spinning guest cpu is a host
+//               cpu busy, so it is bounded: POLL_MAX_NS, and none at all on a
+//               cpu whose wakes never come that soon.
+//   IDLE_HALT   HLT, and an IPI to leave it. Bare metal without MWAIT.
+//
+// `idle=halt|poll|mwait` on the command line overrides the choice.
+let is i64 as IDLE_HALT  = 0;
+let is i64 as IDLE_POLL  = 1;
+let is i64 as IDLE_MWAIT = 2;
+let is i64 as idle_mode with mut = 0;
+
+let is i64 as POLL_MAX_NS   = 200000;
+let is i64 as POLL_START_NS = 10000;
+
+fn _sti_hlt() as void { asm("call smp_sti_hlt\n"); }
+fn _monitor(addr as i64) as void { asm("call smp_monitor\n"); }
+fn _sti_mwait() as void { asm("call smp_sti_mwait\n"); }
+fn _pause() as void { asm("call smp_pause\n"); }
+fn _mfence() as void { asm(".byte 0x0F, 0xAE, 0xF0\n"); }
+
+// Tell `cpu` it has something to look at, after its need_resched was stored:
+// an IPI, unless it is listening for that store.
+fn resched_cpu(cpu as i64, lapic_id as i64) as void {
+    if (lapic_id < 0) { return; }
+    let is *smp.PerCpu as pc = smp.get_per_cpu(cpu);
+    if (cast(i64, pc) != 0) {
+        _mfence();                          // need_resched stored before listen is read
+        if (pc.idle_listen != 0) { return; }
+    }
+    lapic.send_resched_ipi_to(lapic_id);
+}
+
+// The idle loop's wait, entered with nothing to run. Returns when there may
+// be: need_resched set, or after an interrupt.
+fn idle_wait() as void {
+    let is *smp.PerCpu as pc = smp.this_cpu_ptr();
+    asm(".byte 0xFA\n");                    // cli: the last look and the wait are one
+    if (pc.need_resched != 0) { asm(".byte 0xFB\n"); return; }
+    if (idle_mode == IDLE_MWAIT) {
+        pc.idle_listen = 1;
+        _mfence();
+        _monitor(cast(i64, &pc.need_resched));
+        if (pc.need_resched == 0) { _sti_mwait(); }
+        else { asm(".byte 0xFB\n"); }
+        pc.idle_listen = 0;
+        return;
+    }
+    if (idle_mode == IDLE_POLL && pc.idle_poll_ns > 0) {
+        let is i64 as t0 = timer.current_time_ns();
+        pc.idle_listen = 1;
+        _mfence();
+        asm(".byte 0xFB\n");                // sti: interrupts are taken while it spins
+        while (pc.need_resched == 0 && timer.current_time_ns() - t0 < pc.idle_poll_ns) { _pause(); }
+        asm(".byte 0xFA\n");
+        pc.idle_listen = 0;
+        _mfence();                           // listen cleared before the last look
+        if (pc.need_resched != 0) { asm(".byte 0xFB\n"); return; }
+        _sti_hlt();
+        idle_adapt(pc, timer.current_time_ns() - t0);
+        return;
+    }
+    if (idle_mode == IDLE_POLL) {
+        let is i64 as t1 = timer.current_time_ns();
+        _sti_hlt();
+        idle_adapt(pc, timer.current_time_ns() - t1);
+        return;
+    }
+    _sti_hlt();
+}
+
+// After a halt that the poll did not avoid, `blocked` ns from the start of the
+// wait: a wake that came within the cap would have been caught by a longer
+// poll, so the window grows; one past the cap would not have, so it shrinks.
+fn idle_adapt(pc as *smp.PerCpu, blocked as i64) as void {
+    let is i64 as w with mut = pc.idle_poll_ns;
+    if (blocked > POLL_MAX_NS) {
+        w = w / 2;
+        if (w < POLL_START_NS) { w = 0; }
+    } else if (blocked > w) {
+        if (w < POLL_START_NS) { w = POLL_START_NS; } else { w = w * 2; }
+        if (w > POLL_MAX_NS) { w = POLL_MAX_NS; }
+    }
+    pc.idle_poll_ns = w;
+}
+
 // After wake_locked, with the lock dropped. Targeted reschedule IPI — wake the
 // home cpu's idle/HLT (or preempt whatever lower-priority thread it's running)
 // so the freshly-runnable thread starts in microseconds instead of waiting for
@@ -902,7 +1003,7 @@ fn wake_locked(tid as i64, cpu as i64) as i64 {
 // contention exposed a codegen race); a single targeted delivery to a
 // runqueue we don't own has none of that.
 fn wake_finish(cpu as i64, lapic_id as i64) as void {
-    if (lapic_id >= 0) { lapic.send_resched_ipi_to(lapic_id); }
+    resched_cpu(cpu, lapic_id);
     kick_idle_for(cpu);
 }
 
@@ -942,7 +1043,10 @@ fn kick_idle_for(cpu as i64) as void {
             let is *smp.PerCpu as pc = smp.get_per_cpu(c);
             if (cast(i64, pc) != 0 && pc.is_online != 0
                 && pc.current_tid == pc.idle_tid && runq.nr_running(c) == 0) {
-                lapic.send_resched_ipi_to(pc.lapic_id);
+                // need_resched is what a listening idle cpu watches; its loop
+                // then steals the work on the way round.
+                pc.need_resched = 1;
+                resched_cpu(c, pc.lapic_id);
                 return;
             }
         }
@@ -1968,7 +2072,12 @@ fn idle_fn() as void {
             if (pmm.pzero_refill_one() == cast(i32, 0)) { rf = 8; }
             else { rf = rf + 1; }
         }
-        asm(".byte 0xF4\n");   // hlt
+        // Wait for need_resched (idle_wait returns at once when it is set).
+        // Not for nr_running: a thread can be counted and not be pickable (a
+        // throttled band), and a loop that called schedule() for it re-armed
+        // the timer on every pass, pushing a 1 ms sleeper's wake out by
+        // hundreds of milliseconds.
+        idle_wait();
     }
 }
 

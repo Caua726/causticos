@@ -81,6 +81,35 @@ smp_mfence:
     .byte   0x0F, 0xAE, 0xF0              # mfence
     ret
 
+# void smp_sti_hlt(void) — sti; hlt as one: the sti shadow keeps an interrupt
+# from being taken between them, so one that arrives after the caller last
+# looked (with interrupts off) ends the hlt instead of being taken before it
+# and leaving the cpu asleep until the next one.
+.globl smp_sti_hlt
+smp_sti_hlt:
+    .byte   0xFB                          # sti
+    .byte   0xF4                          # hlt
+    ret
+
+# void smp_monitor(uint64_t addr /*rdi*/) — arm MONITOR on addr's line.
+.globl smp_monitor
+smp_monitor:
+    .byte   0x48, 0x89, 0xF8              # mov rax, rdi
+    .byte   0x31, 0xC9                    # xor ecx, ecx
+    .byte   0x31, 0xD2                    # xor edx, edx
+    .byte   0x0F, 0x01, 0xC8              # monitor rax, ecx, edx
+    ret
+
+# void smp_sti_mwait(void) — sti; mwait C1, as one (the sti shadow): a write to
+# the monitored line, or an interrupt, ends it.
+.globl smp_sti_mwait
+smp_sti_mwait:
+    .byte   0x31, 0xC0                    # xor eax, eax   (hint: C1)
+    .byte   0x31, 0xC9                    # xor ecx, ecx
+    .byte   0xFB                          # sti
+    .byte   0x0F, 0x01, 0xC9              # mwait eax, ecx
+    ret
+
 .globl smp_pause
 smp_pause:
     .byte   0xF3, 0x90                    # pause (rep nop)
