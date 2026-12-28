@@ -480,3 +480,5 @@ com o instalado no fim (`15bac8d3`, std novo), `verify` smp2 6/6. Equivalência:
 Logs em `audit/night-logs/final-2026-11-25/pcid`.
 
 Em `06c7f3a` com `15bac8d3`: `verify` smp1 6/6; suíte **37/38**, `stream` com 1 underrun (N26, causa não provada).
+
+Depois: bug do `aplay --direct` com fonte em pausa consertado (N26); com `c1b40b1b`, `verify` 6/6 smp1 e smp2 e suíte 39/39.

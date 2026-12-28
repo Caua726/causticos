@@ -179,7 +179,7 @@ class Handler(socketserver.StreamRequestHandler):
             if not is_head:
                 self.wfile.write(body)
 
-        elif path == "/stream-paced.wav":
+        elif path in ("/stream-paced.wav", "/stream-stall.wav"):
             # A real WAV, with a pause after enough bytes to parse its header
             # and subsequent delivery just above 48 kHz mono's 96 kB/s. The
             # player must prepare before taking the DAC and must not reapply
@@ -196,7 +196,14 @@ class Handler(socketserver.StreamRequestHandler):
                     time.sleep(0.25)
                     at = 4096
                     deadline = time.monotonic()
+                    # -stall: the source goes quiet once for 300 ms, longer than
+                    # the 149 ms ring and shorter than the half second the
+                    # player keeps in hand, then catches up.
+                    stall_at = 150000 if path == "/stream-stall.wav" else 0
                     while at < len(data):
+                        if stall_at and at >= stall_at:
+                            stall_at = 0
+                            time.sleep(0.3)
                         n = min(4096, len(data) - at)
                         self.wfile.write(data[at:at + n])
                         self.wfile.flush()
