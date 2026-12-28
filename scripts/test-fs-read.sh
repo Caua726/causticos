@@ -66,7 +66,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mon() { printf '%s\n' "$1" | socat - "unix-connect:$MON" >/dev/null 2>&1 || true; }
+mon() { qemu_hmp "$MON" "$1"; }
 
 for _ in $(seq 1 300); do
     if tr -d '\000' < "$LOG" | grep -qE "shell: (netd up|no netd)"; then break; fi

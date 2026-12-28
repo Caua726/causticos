@@ -63,3 +63,38 @@ hostpath() {
         printf '%s' "$1"
     fi
 }
+
+# qemu_hmp <socket> <command> — one command to a QEMU human monitor on a unix
+# socket, and back once QEMU has taken it (its prompt again). Python, which the
+# scripts already need, rather than socat: the tests piped into socat with the
+# errors thrown away, so on a host without socat every key a test "typed" went
+# nowhere, and a shell that never saw its input failed as if the guest were at
+# fault. A monitor that is gone (QEMU already quit) is not an error — the last
+# command of a test is often `quit`.
+qemu_hmp() {
+    "$PY" - "$1" "$2" <<'PYEOF'
+import socket, sys, time
+path, cmd = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(path)
+except OSError:
+    sys.exit(0)
+s.settimeout(5)
+def until_prompt(buf=b""):
+    while b"(qemu)" not in buf:
+        try:
+            chunk = s.recv(4096)
+        except OSError:
+            return buf
+        if not chunk:
+            return buf
+        buf += chunk
+    return buf
+until_prompt()
+s.sendall(cmd.encode() + b"\n")
+if cmd.strip() != "quit":
+    until_prompt()
+s.close()
+PYEOF
+}

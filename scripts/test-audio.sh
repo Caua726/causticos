@@ -70,7 +70,7 @@ qemu-system-x86_64 "${QEMU_ARGS[@]}" \
     -serial stdio -display none > "$LOG" 2>&1 &
 QPID=$!
 
-mon() { printf '%s\n' "$1" | socat - "unix-connect:$MON" >/dev/null 2>&1 || true; }
+mon() { qemu_hmp "$MON" "$1"; }
 cleanup() {
     kill -9 $QPID 2>/dev/null || true; wait $QPID 2>/dev/null || true
     rm -f "$MON"

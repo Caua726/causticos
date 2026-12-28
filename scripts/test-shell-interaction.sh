@@ -47,7 +47,7 @@ qemu-system-x86_64 "${QEMU_ARGS[@]}" \
 QPID=$!
 
 mon() {
-    printf '%s\n' "$1" | socat - "unix-connect:$MON" >/dev/null 2>&1 || true
+    qemu_hmp "$MON" "$1"
 }
 
 fail() {
