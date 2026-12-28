@@ -296,5 +296,8 @@ de várias rodadas e não foram refeitas para este fechamento.
 | A11.2, validação nativa | CPUID do host (PCID=0, INVPCID=1), KVM (recusa), TCG (não tem), Bochs 3.1 (erro de `idiv`) e 3.0 (aceita as tags e não retém a TLB), modelo exaustivo (6 de 6 mutantes) | Uma CPU com PCID: boot com `smoke selftest pcid`, `pcid_smoke` PASS com os mutantes reprovando, e `ipct` com e sem `pcid` |
 | N20, causa do 5/6 | Logs da noite, transcript, reconstrução com o toolchain salvo (6/6 em 3/3) | O log original, sobrescrito. A colisão de porta de um 5/6 da mesma tarde é hipótese |
 
-**Cache local:** `userspace/.caustic/deps/caustic-media` do checkout do `main` está em `12761b8`, anterior à v0.0.9 do
-`Causticfile`; os gates rodaram com o cache da worktree. Não testado: se o `caustic-mk` o atualiza sozinho.
+**Cache local, resolvido (2026-11-25):** `userspace/.caustic/deps/caustic-media` do checkout do `main` estava em `12761b8`
+com a marca `v0.0.8`. O `caustic-mk` compara `.caustic-tag` com o pin e reclona: `caustic-mk build files` trocou
+caustic-media para v0.0.9 (`f82e977`), caustic-image e caustic-compact para v0.2.0, e compilou `files.cse` com o `refilter`.
+Não há defeito na invalidação. As 16 edições sem commit que o cache tinha existem na história publicada (v0.0.9 e v0.2.0).
+Só o alvo `files` e o que ele depende foram compilados nesse checkout.
