@@ -478,3 +478,5 @@ recurso. Gates com o kernel que o contém: com o compilador `46802e76`, `verify`
 com o instalado no fim (`15bac8d3`, std novo), `verify` smp2 6/6. Equivalência: a mesma árvore e o mesmo std com `46802e76` e com
 `15bac8d3` dão 130 arquivos idênticos, kernel incluído; o que muda nos programas vem do std (`bins.cst`).
 Logs em `audit/night-logs/final-2026-11-25/pcid`.
+
+Em `06c7f3a` com `15bac8d3`: `verify` smp1 6/6; suíte **37/38**, `stream` com 1 underrun (N26, causa não provada).
