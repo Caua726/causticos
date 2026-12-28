@@ -14,7 +14,7 @@ resultados.
 | TODO / IN_PROGRESS | 0 |
 
 (Contagem do inventário derivado, de 81 itens, na época. A contagem atual, pelos 68 subitens da auditoria original,
-está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 13 NOT_APPLICABLE, 1 BLOCKED (A11.2, sem hardware).)
+está no `ORIGINAL_AUDIT_STATUS.md`: 54 FIXED, 13 NOT_APPLICABLE, 1 PARTIAL (A11.2, falta hardware).)
 
 Todo item do plano foi revisitado e classificado. `NOT_APPLICABLE` sempre traz
 uma medição (`[MEDIDO]`, em builds temporários com timers TSC marcados
@@ -447,7 +447,7 @@ Código igual ao `main`, toolchain instalado (Caustic 0.1.12, `term.cst` `9b1127
 | Scheduler e timers | `sleept` 44 casos, 0 acordadas antes da hora; atraso médio 128 µs em 1 ms e 153 µs em 3 ms, dentro da suíte (rodada a 100% de cota; isolado, ver A13.1). `ipct` e `latt` PASS |
 | FAT/AHCI | `fs-read` PASS byte a byte; `ahci-two` PASS; selftest do kernel com raiz no AHCI: 57 marcadores PASS, 0 FAIL, smp1 e smp2 |
 | Relógio | kvmclock estável; `clockt`: página 9 ns contra 57 ns do syscall cru, 0 fora, 0 para trás (o teste foi corrigido, N24); `clock=hpet` e TCG caem no syscall |
-| Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. Páginas de 2 MiB: medição em A20.1. PCID: BLOCKED, sem hardware (A11.2) |
+| Páginas globais, MSI | 1.609 folhas globais; MSI-X e MSI ligados no boot. Páginas de 2 MiB: medição em A20.1. PCID: implementado, opt-in (A11.2) |
 | G29, clipboard, snap | `thumbs`, `clip-focus`, `snap-desk` PASS |
 | Fundo sem janelas | protótipo do A1.5 (condição corrigida): 0 pixels diferentes em 29 quadros, 2 boots; ganho de ~0,6% de um núcleo |
 | Gates | `verify` 6/6 KVM smp1 e smp2; suíte 38/38 com o laço de 1 s |
@@ -470,3 +470,11 @@ correções e o `-O2`.
 Terminal (`burstt`, 1.800 blocos): 0 errados nos dois caminhos. 800 linhas: 17,3 ms direto, 1,7 ms em rajada.
 
 Gates sobre `aad539e` (2026-11-25, compilador `ad606f6a`): `verify` 6/6 KVM smp1 e smp2, suíte 38/38 (291 s).
+
+## PCID e gates finais (2026-11-25)
+
+PCID implementado e desligado por padrão; detalhes e limites em A11.2. Nenhum número de ganho nativo: este host não tem o
+recurso. Gates com o kernel que o contém: com o compilador `46802e76`, `verify` 6/6 KVM smp1 e smp2 e suíte 38/38 (301 s);
+com o instalado no fim (`15bac8d3`, std novo), `verify` smp2 6/6. Equivalência: a mesma árvore e o mesmo std com `46802e76` e com
+`15bac8d3` dão 130 arquivos idênticos, kernel incluído; o que muda nos programas vem do std (`bins.cst`).
+Logs em `audit/night-logs/final-2026-11-25/pcid`.

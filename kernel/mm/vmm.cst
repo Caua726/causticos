@@ -162,7 +162,82 @@ fn cr3_load_if_different(new_pml4_phys as i64) as void {
     }
 }
 
+// ============================================================
+// PCID: an address space's TLB entries kept across a switch away and back.
+//
+// A cpu has PCID_SLOTS tags; a PML4 hashes to one. pcid_seq counts the
+// invalidations of the whole system — every unmap, remap, table freed or
+// address space made or destroyed adds one, after its PTE store and before
+// anything is freed. A switch keeps the tag's entries only if the tag's last
+// user was this PML4 and the count is what it was when those entries started
+// to fill; otherwise the load flushes the tag, as every load did before. So a
+// cpu never has to be told about an address space it is not running.
+//
+// The race is with an invalidation on another cpu. The switch publishes
+// cur_pml4, fences, then reads the count; the invalidator adds to the count (a
+// locked op, so a fence) and then reads cur_pml4 (tlb.tlb_shootdown). One of
+// them sees the other: the switch flushes, or the cpu gets the shootdown. A
+// shootdown served after the cpu moved on invalidates under the wrong tag,
+// and the count it already added to makes the return flush.
+//
+// Off unless `pcid` is on the command line and the cpu has it: with it off the
+// tag is 0 and every load flushes, as before. It is not the default because no
+// cpu that really keeps entries across a CR3 load has run it yet: the protocol
+// is checked by integration/prototypes/pcid-model.py and the code by booting
+// under Bochs, which accepts the tags but flushes anyway. pcid_smoke is the
+// check to run first on such a cpu.
+let is i64 as PCID_SLOTS = 16;
+let is i64 as pcid_on with mut = 0;
+let is i64 as pcid_seq with mut = 1;
+let is [256]i64 as pcid_pml4 with mut;     // 16 cpus (runq.MAX_CPUS_RQ) x PCID_SLOTS
+let is [256]i64 as pcid_seen with mut;
+let is [16]i64 as pcid_kept with mut;      // switches that kept the entries, per cpu
+
+fn pcid_bump() as void {
+    if (pcid_on != 0) { lock.atomic_add(&pcid_seq, 1); }
+    return;
+}
+
+// This cpu: CR4.PCIDE on. CR3 must have tag 0, which it has at boot.
+fn pcid_enable() as void {
+    if (pcid_on == 0) { return; }
+    asm(".byte 0x0F, 0x20, 0xE0\n");                     // mov rax, cr4
+    asm(".byte 0x48, 0x0D, 0x00, 0x00, 0x02, 0x00\n");   // or rax, 0x20000 (PCIDE)
+    asm(".byte 0x0F, 0x22, 0xE0\n");                     // mov cr4, rax
+}
+
+// Once, on the boot cpu, before the others start.
+fn pcid_init(enable as i64) as void {
+    if (enable == 0) { serial.println("vmm: pcid off", 13); return; }
+    pcid_on = 1;
+    pcid_enable();
+    serial.println("vmm: pcid on", 12);
+}
+
+// The scheduler's CR3 switch: cr3_load_if_different with the entries kept when
+// they can be. cur_pml4 is already published.
+fn cr3_switch(cpu as i64, pml4_phys as i64) as void {
+    if (pcid_on == 0 || cpu >= 16) { cr3_load_if_different(pml4_phys); return; }
+    let is i64 as want = pml4_phys & 0xFFFFFFFFFFFFF000;
+    if ((read_cr3() & 0xFFFFFFFFFFFFF000) == want) { return; }
+    let is i64 as slot = (want >> 12) & (PCID_SLOTS - 1);
+    let is i64 as k = cpu * PCID_SLOTS + slot;
+    lock.mfence();
+    let is i64 as seq = lock.load_word(&pcid_seq);
+    let is i64 as v with mut = want | (slot + 1);
+    if (pcid_pml4[k] == want && pcid_seen[k] == seq) {
+        v = v | (1 << 63);                  // keep this tag's entries
+        pcid_kept[cpu] = pcid_kept[cpu] + 1;
+    } else {
+        pcid_pml4[k] = want;
+        pcid_seen[k] = seq;
+    }
+    write_cr3(v);
+    return;
+}
+
 fn flush_tlb_range(vaddr as i64, count as i64) as void {
+    pcid_bump();
     let is i64 as i with mut = 0;
     while (i < count) {
         invlpg(vaddr + i * pmm.PAGE_SIZE);
@@ -375,6 +450,7 @@ fn vmm_unmap_page(pml4_phys as i64, vaddr as i64) as i64 {
 
     let is i64 as old_phys = pte_addr(pte1);
     pte_write(pt_phys, p1, 0);
+    pcid_bump();
     invlpg(vaddr);
     return old_phys;
 }
@@ -398,6 +474,7 @@ fn vmm_remap_page(pml4_phys as i64, vaddr as i64, new_flags as i64) as void {
 
     let is i64 as phys = pte_addr(pte1);
     pte_write(pt_phys, p1, phys | new_flags);
+    pcid_bump();
     invlpg(vaddr);
 }
 
@@ -512,6 +589,7 @@ fn as_create() as i64 {
     let is i64 as pml4_phys = alloc_table_page(cast(i32, 0));
     if (pml4_phys < 0) { return 0 - 1; }
     let is i64 as pml4_virt = pmm.phys_to_virt(pml4_phys);
+    pcid_bump();       // a tag may remember this page as another address space's root
 
     // Lock: copy kernel entries + register atomically to prevent
     // race with kernel_pml4_sync (new entry could be missed otherwise)
@@ -587,6 +665,7 @@ fn as_free_user_tables(pml4_phys as i64) as void {
 }
 
 fn as_destroy(pml4_phys as i64) as void {
+    pcid_bump();       // the tables below go; a cpu may still have them cached under a tag
     as_free_user_tables(pml4_phys);
     // Free PML4 page itself
     pmm.free_pages(pmm.phys_to_pfn(pml4_phys), cast(i32, 0));
@@ -1139,6 +1218,99 @@ fn kvmap_init() as void {
 // the same phys N times must reuse the VA, not march a cursor off the window.
 // Single-threaded at boot; pat_init already ran for the BSP (KV_WC needs
 // PA1=WC). Fail-loud.
+// pcid_smoke: address spaces that map one address to different frames, switched
+// between while their pages are changed from outside. With tags on, an entry
+// that outlives its page is read as the wrong value. It passes with them off.
+let is i64 as PS_VA = 0x10000000;
+fn _ps_page(val as i64) as i64 {
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_ZERO, cast(i32, 0), pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { pmm.panic("pcid_smoke: no memory", 21); }
+    let is i64 as ph = pmm.pfn_to_phys(pfn);
+    *cast(*i64, pmm.phys_to_virt(ph)) = val;
+    return ph;
+}
+fn _ps_map(as_ as i64, ph as i64) as void {
+    vmm_map_page(as_, PS_VA, ph, PTE_PRESENT | PTE_WRITE | PTE_NX);
+    return;
+}
+fn _ps_see(as_ as i64, va as i64) as i64 {
+    cr3_switch(0, as_);
+    return *cast(*i64, va);
+}
+fn _ps_free(ph as i64) as void { pmm.free_pages(pmm.phys_to_pfn(ph), cast(i32, 0)); return; }
+
+fn pcid_smoke() as void {
+    serial.println("pcid_smoke: start", 17);
+    let is i64 as bad with mut = 0;
+    let is [40]i64 as sp;
+    let is [40]i64 as pg;
+    let is i64 as i with mut = 0;
+    // 40 address spaces, 16 tags: every tag is shared.
+    while (i < 40) {
+        sp[i] = as_create();
+        pg[i] = _ps_page(1000 + i);
+        _ps_map(sp[i], pg[i]);
+        i = i + 1;
+    }
+    let is i64 as r with mut = 0;
+    while (r < 50) {
+        i = 0;
+        while (i < 40) { if (_ps_see(sp[i], PS_VA) != 1000 + i) { bad = bad | 1; } i = i + 1; }
+        r = r + 1;
+    }
+    // Two that keep their entries. Then: a page taken from the one not running.
+    r = 0;
+    while (r < 200) {
+        if (_ps_see(sp[0], PS_VA) != 1000) { bad = bad | 2; }
+        if (_ps_see(sp[1], PS_VA) != 1001) { bad = bad | 2; }
+        r = r + 1;
+    }
+    let is i64 as pc = _ps_page(7777);
+    vmm_unmap_page(sp[0], PS_VA);
+    _ps_map(sp[0], pc);
+    if (_ps_see(sp[0], PS_VA) != 7777) { bad = bad | 4; }
+    // Its protection changed while the other runs: the entry kept would still
+    // be writable, and a write through it would leave the page dirty.
+    if (_ps_see(sp[1], PS_VA) != 1001) { bad = bad | 8; }
+    let is i64 as s0 = pcid_seq;
+    vmm_remap_page(sp[0], PS_VA, PTE_PRESENT | PTE_NX);
+    if (pcid_on != 0 && pcid_seq == s0) { bad = bad | 8; }
+    if (_ps_see(sp[0], PS_VA) != 7777) { bad = bad | 8; }
+    // A kernel page (kvmap: not global) read under one tag, replaced under another.
+    cr3_switch(0, sp[0]);
+    let is i64 as kv = kvmap(4096, KV_DATA, 0, 0);
+    *cast(*i64, kv) = 1;
+    if (_ps_see(sp[0], kv) != 1) { bad = bad | 16; }
+    if (_ps_see(sp[1], kv) != 1) { bad = bad | 16; }
+    kvunmap(kv);
+    let is i64 as hold = _ps_page(0);          // so that the next frame is another one
+    let is i64 as kw = kvmap(4096, KV_DATA, 0, 0);
+    *cast(*i64, kw) = 2;
+    if (kw != kv || _ps_see(sp[0], kw) != 2) { bad = bad | 16; }
+    kvunmap(kw);
+    // A PML4 page reused: the new address space must not see the old one's page.
+    if (_ps_see(sp[2], PS_VA) != 1002) { bad = bad | 32; }
+    cr3_switch(0, sp[1]);
+    let is i64 as was = sp[2];
+    as_destroy(sp[2]);
+    sp[2] = as_create();
+    let is i64 as pn = _ps_page(8888);
+    _ps_map(sp[2], pn);
+    if (_ps_see(sp[2], PS_VA) != 8888) { bad = bad | 32; }
+    cr3_switch(0, kas_pml4_phys);
+    i = 0;
+    while (i < 40) { as_destroy(sp[i]); _ps_free(pg[i]); i = i + 1; }
+    _ps_free(pc); _ps_free(pn); _ps_free(hold);
+    if (pcid_on != 0 && pcid_kept[0] < 350) { bad = bad | 64; }
+    serial.print("pcid_smoke: on=", 15); util.print_num(pcid_on);
+    serial.print(" kept=", 6); util.print_num(pcid_kept[0]);
+    serial.print(" pml4 reused=", 13); util.print_num(cast(i64, was == sp[2]));
+    serial.print(" bad=", 5); util.print_num(bad); serial.println("", 0);
+    if (bad == 0) { serial.println("pcid_smoke: PASS", 16); }
+    else { serial.println("pcid_smoke: FAIL", 16); }
+    return;
+}
+
 fn kvmap_smoke() as void {
     serial.println("kvmap_smoke: start", 18);
     let is i32 as ok with mut = cast(i32, 1);

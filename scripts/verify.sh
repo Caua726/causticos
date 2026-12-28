@@ -130,6 +130,7 @@ PERSIST_MARKERS=(
 SMOKE_MARKERS=(
     'KB back from the bootloader'
     'kvmap_smoke: PASS'
+    'pcid_smoke: PASS'
     'heap_smoke: PASS'
     'random_smoke: PASS'
     'surface_smoke: PASS'
