@@ -226,6 +226,9 @@ Um item fica BLOCKED só quando o conserto mora em outro repositório. O goal pr
 
 ### Bloqueios por ID
 
+**Registro histórico:** os "falta merge", "sem instalar" e "bloqueado" desta seção e das linhas abaixo, e do começo das linhas da tabela, são de quando foram escritos. Vale o "Fechado" no fim da linha de cada item na tabela dos 68.
+
+
 | ID | Repositório | Requisito exato | Oráculo | Alternativa tentada aqui |
 |---|---|---|---|---|
 | A3.1 | Caustic `std/causticos/term.cst` | `_glyph_c`/`_cursor` em modo TEXT sem `_putpix` | `test-wterm-output`, suíte | Feito em `0d2b6a1` (agent/night-caustic) e integrado aqui (verify 6/6 ×3, suíte 37/37). O que falta é merge e instalação, e N15 impede instalar. Cópia local do std rejeitada (fork) |
