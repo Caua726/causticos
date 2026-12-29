@@ -1,0 +1,226 @@
+// pct — the page cache (kernel/fs/pagecache.cst) never hands back bytes the
+// file no longer holds.
+//
+// Each case reads a file first, so its pages are in the cache, then changes
+// the file, then reads again and compares every byte with what the file must
+// hold now:
+//   - a write through another handle, in the middle of a cached page and
+//     across a page boundary;
+//   - an append that grows the last, partly valid page;
+//   - a write past the end, leaving a hole that must read as zeros;
+//   - O_TRUNC, then new bytes;
+//   - unlink and a new file — which FAT may well give the same first cluster;
+//   - a rename onto a cached file;
+//   - a file bigger than the cache may hold (QEMU's -m sets RAM; a quarter of
+//     it is the cap), read twice and checked both times.
+use "std/causticos/prog.cst" as prog;
+use "std/os/causticos.cst" as sys;
+
+let is i64 as fails with mut = 0;
+let is i64 as checks with mut = 0;
+
+fn say(t as *u8) as void {
+    prog.outs(t);
+    sys.write_serial(t, prog.slen(t));
+    return;
+}
+
+fn say_num(v as i64) as void {
+    prog.out_num(v);
+    let is i64 as x with mut = v;
+    if (x < 0) { sys.write_serial(cast(*u8, "-"), 1); x = 0 - x; }
+    if (x == 0) { sys.write_serial(cast(*u8, "0"), 1); return; }
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + (x % 10)); x = x / 10; }
+    sys.write_serial(cast(*u8, &b[i]), 24 - i);
+    return;
+}
+
+fn check(name as *u8, ok as i64) as void {
+    checks = checks + 1;
+    if (ok == 1) { say("  ok   "); } else { say("  FAIL "); fails = fails + 1; }
+    say(name);
+    say("\n");
+    return;
+}
+
+// What the file must hold, kept here as it is changed.
+let is [65536]u8 as want with mut;
+let is i64 as want_len with mut = 0;
+let is [65536]u8 as got with mut;
+let is [65536]u8 as tmp with mut;
+
+fn pat(seed as i64, i as i64) as u8 { return cast(u8, ((i * 7 + seed * 131 + (i >> 8)) & 255) | 1); }
+
+// Read the whole file and compare it with want[0..want_len).
+fn matches(path as *u8) as i64 {
+    let is i64 as fd = sys.open_read(path);
+    if (fd < 0) { return 0; }
+    let is i64 as n with mut = 0;
+    let is i64 as r with mut = 1;
+    while (r > 0 && n < 65536) {
+        r = sys.read(fd, cast(*u8, cast(i64, &got[0]) + n), 65536 - n);
+        if (r > 0) { n = n + r; }
+    }
+    sys.close(fd);
+    if (n != want_len) { say("pct: length "); say_num(n); say(" want "); say_num(want_len); say("\n"); return 0; }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (got[i] != want[i]) { say("pct: byte "); say_num(i); say(" differs\n"); return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Write [off, off+n) of the file from pattern `seed`, through a handle opened
+// without O_TRUNC (O_RDWR), and mirror it in want.
+fn write_at(path as *u8, off as i64, n as i64, seed as i64) as i64 {
+    let is i64 as fd = sys._open(path, 2);                       // O_RDWR
+    if (fd < 0) { return fd; }
+    if (sys.lseek(fd, off, 0) != off) { sys.close(fd); return 0 - 1; }
+    let is i64 as i with mut = 0;
+    while (i < n) { tmp[i] = pat(seed, off + i); i = i + 1; }
+    let is i64 as w = sys.write(fd, cast(*u8, &tmp[0]), n);
+    sys.close(fd);
+    if (w != n) { return 0 - 1; }
+    // A write past the end leaves zeros between.
+    while (want_len < off) { want[want_len] = cast(u8, 0); want_len = want_len + 1; }
+    i = 0;
+    while (i < n) { want[off + i] = tmp[i]; i = i + 1; }
+    if (off + n > want_len) { want_len = off + n; }
+    return n;
+}
+
+fn fresh(path as *u8, n as i64, seed as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < n) { tmp[i] = pat(seed, i); want[i] = tmp[i]; i = i + 1; }
+    want_len = n;
+    let is i64 as fd = sys.open_write(path);
+    if (fd < 0) { return fd; }
+    let is i64 as w = sys.write(fd, cast(*u8, &tmp[0]), n);
+    sys.close(fd);
+    return w;
+}
+
+// A big file, written and read back in 64 KiB pieces of a position pattern.
+fn big_write(path as *u8, total as i64) as i64 {
+    let is i64 as fd = sys.open_write(path);
+    if (fd < 0) { return 0; }
+    let is i64 as pos with mut = 0;
+    while (pos < total) {
+        let is i64 as i with mut = 0;
+        while (i < 65536) { tmp[i] = pat(9, pos + i); i = i + 1; }
+        if (sys.write(fd, cast(*u8, &tmp[0]), 65536) != 65536) { sys.close(fd); return 0; }
+        pos = pos + 65536;
+    }
+    sys.close(fd);
+    return 1;
+}
+
+fn big_check(path as *u8, total as i64) as i64 {
+    let is i64 as fd = sys.open_read(path);
+    if (fd < 0) { return 0; }
+    let is i64 as pos with mut = 0;
+    while (pos < total) {
+        let is i64 as n with mut = 0;
+        while (n < 65536) {
+            let is i64 as r = sys.read(fd, cast(*u8, cast(i64, &got[0]) + n), 65536 - n);
+            if (r <= 0) { sys.close(fd); return 0; }
+            n = n + r;
+        }
+        let is i64 as i with mut = 0;
+        while (i < 65536) {
+            if (got[i] != pat(9, pos + i)) { sys.close(fd); return 0; }
+            i = i + 1;
+        }
+        pos = pos + 65536;
+    }
+    let is i64 as tail = sys.read(fd, cast(*u8, &got[0]), 1);
+    sys.close(fd);
+    return tail == 0;
+}
+
+// File pages in the kernel's cache now (SYS_CACHE_INFO).
+fn cached() as i64 {
+    let is [6]i64 as ci;
+    if (sys.cache_info(cast(*i64, &ci[0])) != 0) { return 0 - 1; }
+    return ci[0];
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    say("pct: the page cache follows the file\n");
+    sys.unlink("/pct-a"); sys.unlink("/pct-b"); sys.unlink("/pct-c"); sys.unlink("/pct-big");
+
+    // ---- writes over cached pages ----
+    check("a 10000-byte file written", fresh("/pct-a", 10000, 1) == 10000);
+    check("read whole: right", matches("/pct-a") == 1);
+    check("100 bytes rewritten inside page 0", write_at("/pct-a", 1000, 100, 2) == 100);
+    check("read: right", matches("/pct-a") == 1);
+    check("300 bytes across the page 0/1 boundary", write_at("/pct-a", 3950, 300, 3) == 300);
+    check("read: right", matches("/pct-a") == 1);
+    check("appended 5000 (the last page grows, a new one starts)", write_at("/pct-a", 10000, 5000, 4) == 5000);
+    check("read: right", matches("/pct-a") == 1);
+    check("written 20 bytes at 30000: a hole of zeros before", write_at("/pct-a", 30000, 20, 5) == 20);
+    check("read: right, zeros in the hole", matches("/pct-a") == 1);
+    check("small writes, buffered, then read back at once", write_at("/pct-a", 12, 3, 6) == 3 && write_at("/pct-a", 15, 3, 7) == 3);
+    check("read: right", matches("/pct-a") == 1);
+
+    // ---- O_TRUNC ----
+    // The file is 30020 bytes, 8 pages, all just read; O_TRUNC frees its
+    // clusters, so its pages leave the cache. (The FAT allocates next-fit, so
+    // the rewrite below would not reuse the old first cluster and a stale page
+    // would never be read back: the count is what shows it.)
+    let is i64 as before_trunc = cached();
+    check("O_TRUNC'd and rewritten, 777 bytes", fresh("/pct-a", 777, 8) == 777);
+    check("its 8 cached pages went with the old contents", before_trunc - cached() == 8);
+    check("read: the new 777, nothing of before", matches("/pct-a") == 1);
+
+    // ---- unlink and a new file in the freed clusters ----
+    check("read before unlink", matches("/pct-a") == 1);
+    let is i64 as before_unlink = cached();
+    check("unlinked", sys.unlink("/pct-a") == 0);
+    check("its cached page went with it", before_unlink - cached() == 1);
+    check("a new file, 9000 bytes", fresh("/pct-b", 9000, 10) == 9000);
+    check("read: its own bytes", matches("/pct-b") == 1);
+    check("and the old name is gone", sys.open_read("/pct-a") < 0);
+
+    // ---- a rename onto a cached file ----
+    check("c, 5000 bytes", fresh("/pct-c", 5000, 11) == 5000);
+    check("read c", matches("/pct-c") == 1);
+    fresh("/pct-b", 6000, 12);
+    check("read b", matches("/pct-b") == 1);
+    let is i64 as before_rename = cached();
+    check("b renamed onto c", sys.rename("/pct-b", "/pct-c") == 0);
+    check("c's 2 cached pages went with c's old clusters", before_rename - cached() == 2);
+    check("c reads b's 6000 bytes", matches("/pct-c") == 1);
+    sys.unlink("/pct-c");
+
+    // ---- bigger than the cache may hold ----
+    // A quarter of RAM is the cap; 8 MiB more than that goes past it. On a
+    // volume without the room (the live root is small), 8 MiB: the bytes are
+    // still checked, the eviction is not exercised, and the run says so.
+    let is [4]i64 as mi;
+    let is [4]i64 as fs;
+    sys.mem_info(cast(*i64, &mi[0]));
+    sys.statfs(cast(*i64, &fs[0]));
+    let is i64 as big with mut = (mi[0] * mi[2] / 4 + 8 * 1048576) / 65536 * 65536;
+    if (fs[1] < big + 1048576) {
+        big = 8 * 1048576;
+        say("pct: (the volume has no room for a file bigger than the cache: 8 MiB, no eviction)\n");
+    } else {
+        say("pct: big file of "); say_num(big / 1048576); say(" MiB, past the cache's cap\n");
+    }
+    check("a big file written", big_write("/pct-big", big) == 1);
+    check("read back, every byte", big_check("/pct-big", big) == 1);
+    check("read again, every byte", big_check("/pct-big", big) == 1);
+    let is [4]i64 as mi2;
+    sys.mem_info(cast(*i64, &mi2[0]));
+    check("the cache stayed within a quarter of RAM", cached() <= mi2[0] / 4 + 1);
+    sys.unlink("/pct-big");
+
+    say("pct: "); say_num(checks); say(" checks\n");
+    if (fails != 0) { say("pct: FAIL n="); say_num(fails); say("\n"); return cast(i32, 1); }
+    say("pct: ALL PASS\n");
+    return cast(i32, 0);
+}

@@ -1,0 +1,265 @@
+// namecache.cst — what a path resolved to, kept: open and stat without the
+// directory walk.
+//
+// Resolving "/bench.dat" on the FAT root of the live system read and parsed
+// every directory slot in front of it — 30 000 to 100 000 cycles, for a name
+// asked for again a moment later. This remembers the answer: per (mount, path
+// as the filesystem was asked), the whole result of FileSystemOps.resolve
+// (parent, first cluster, size, attributes, where the entry sits), or that
+// there is no such entry. A hit is a hash and a compare.
+//
+// Keys are the spelling, not the file: on a mount that folds case the bytes
+// are folded (ASCII) first, and two spellings of one file — a long name and
+// its 8.3 alias — are two entries. So nothing here is invalidated by name
+// alone; changes reach the entries by what they cannot get wrong:
+//   - update_entry rewrote an entry's first cluster and size (a write, an
+//     O_TRUNC): every cached spelling of that entry is patched, found by
+//     where the entry sits on the volume (a second hash on that place);
+//   - unlink: every spelling of the entry goes, the same way;
+//   - create, mkdir: whatever said "no such file" may be wrong now — a
+//     generation counter retires every negative entry at once;
+//   - rename, rmdir: every path below may have moved or gone — the mount's
+//     entries are dropped.
+// Errors other than "not found" are not kept.
+//
+// Locking: every caller holds vfs.fs_lock, so this has none of its own.
+// Bounded: at most NC_MAX entries, least recently used out first.
+use "heap.cst" as heap;
+
+let is i64 as NC_MAX with imut = 2048;
+let is i64 as NC_BUCKETS with imut = 1024;           // power of two
+let is i64 as NC_PATH_MAX with imut = 256;
+
+// One entry, followed in the same allocation by its key bytes. All i64.
+struct NcEnt {
+    hnext as i64;        // chain of its path bucket
+    enext as i64;        // chain of its entry-place bucket (positives only)
+    lprev as i64;        // LRU, most recent at lru_head
+    lnext as i64;
+    mount as i64;
+    hash as i64;
+    len as i64;
+    ngen as i64;         // neg_gen when a negative entry was made
+    rc as i64;           // 0, or the not-found error it caches
+    parent as i64;
+    first as i64;
+    size as i64;
+    attr as i64;
+    ent_cluster as i64;
+    ent_off as i64;
+    pad as i64;
+}
+let is i64 as NC_HDR with imut = 128;
+
+// What a lookup hands back.
+struct NcRes {
+    rc as i64;
+    parent as i64;
+    first as i64;
+    size as i64;
+    attr as i64;
+    ent_cluster as i64;
+    ent_off as i64;
+}
+
+let is [1024]i64 as hb with mut;          // path buckets
+let is [1024]i64 as eb with mut;          // entry-place buckets
+let is i64 as lru_head with mut = 0;
+let is i64 as lru_tail with mut = 0;
+let is i64 as count with mut = 0;
+let is i64 as neg_gen with mut = 1;
+let is i64 as hits with mut = 0;
+let is i64 as misses with mut = 0;
+
+fn fold_byte(c as u8, fold as i64) as u8 {
+    if (fold != 0 && c >= cast(u8, 65) && c <= cast(u8, 90)) { return cast(u8, cast(i64, c) + 32); }
+    return c;
+}
+
+fn key_hash(mount as i64, p as *u8, n as i64, fold as i64) as i64 {
+    let is i64 as h with mut = 0x4BF29CE484222325 ^ mount;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        h = (h ^ cast(i64, fold_byte(p[i], fold))) * 0x100000001B3;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn place_hash(mount as i64, ec as i64, eo as i64) as i64 {
+    let is i64 as h = (mount ^ (ec * 0x1E3779B97F4A7C15) ^ (eo * 0x42B2AE3D27D4EB4F)) * 0x100000001B3;
+    return (h ^ (h >> 29)) & (NC_BUCKETS - 1);
+}
+
+fn key_of(e as *NcEnt) as *u8 { return cast(*u8, cast(i64, e) + NC_HDR); }
+
+fn lru_unlink(e as *NcEnt) as void {
+    if (e.lprev != 0) { let is *NcEnt as a = cast(*NcEnt, e.lprev); a.lnext = e.lnext; } else { lru_head = e.lnext; }
+    if (e.lnext != 0) { let is *NcEnt as b = cast(*NcEnt, e.lnext); b.lprev = e.lprev; } else { lru_tail = e.lprev; }
+    e.lprev = 0;
+    e.lnext = 0;
+}
+
+fn lru_front(e as *NcEnt) as void {
+    e.lprev = 0;
+    e.lnext = lru_head;
+    if (lru_head != 0) { let is *NcEnt as h = cast(*NcEnt, lru_head); h.lprev = cast(i64, e); }
+    lru_head = cast(i64, e);
+    if (lru_tail == 0) { lru_tail = cast(i64, e); }
+}
+
+// Out of both chains and the LRU, and freed.
+fn drop(e as *NcEnt) as void {
+    let is i64 as me = cast(i64, e);
+    let is i64 as b = e.hash & (NC_BUCKETS - 1);
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = hb[b];
+    while (cur != 0 && cur != me) { prev = cur; let is *NcEnt as c = cast(*NcEnt, cur); cur = c.hnext; }
+    if (cur == me) {
+        if (prev == 0) { hb[b] = e.hnext; } else { let is *NcEnt as pe = cast(*NcEnt, prev); pe.hnext = e.hnext; }
+    }
+    if (e.rc == 0) {
+        let is i64 as pb = place_hash(e.mount, e.ent_cluster, e.ent_off);
+        prev = 0;
+        cur = eb[pb];
+        while (cur != 0 && cur != me) { prev = cur; let is *NcEnt as c2 = cast(*NcEnt, cur); cur = c2.enext; }
+        if (cur == me) {
+            if (prev == 0) { eb[pb] = e.enext; } else { let is *NcEnt as pe2 = cast(*NcEnt, prev); pe2.enext = e.enext; }
+        }
+    }
+    lru_unlink(e);
+    count = count - 1;
+    heap.kfree(me);
+}
+
+fn key_eq(e as *NcEnt, mount as i64, h as i64, p as *u8, n as i64, fold as i64) as i64 {
+    if (e.hash != h || e.mount != mount || e.len != n) { return 0; }
+    let is *u8 as k = key_of(e);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (k[i] != fold_byte(p[i], fold)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// 1 and *out filled when the answer for (mount, path) is known, else 0.
+fn lookup(mount as i64, p as *u8, n as i64, fold as i64, out as *NcRes) as i64 {
+    if (n <= 0 || n > NC_PATH_MAX) { return 0; }
+    let is i64 as h = key_hash(mount, p, n, fold);
+    let is i64 as cur with mut = hb[h & (NC_BUCKETS - 1)];
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        if (key_eq(e, mount, h, p, n, fold) == 1) {
+            if (e.rc != 0 && e.ngen != neg_gen) {           // a negative from before a create
+                drop(e);
+                misses = misses + 1;
+                return 0;
+            }
+            out.rc = e.rc;
+            out.parent = e.parent;
+            out.first = e.first;
+            out.size = e.size;
+            out.attr = e.attr;
+            out.ent_cluster = e.ent_cluster;
+            out.ent_off = e.ent_off;
+            if (lru_head != cur) { lru_unlink(e); lru_front(e); }
+            hits = hits + 1;
+            return 1;
+        }
+        cur = e.hnext;
+    }
+    misses = misses + 1;
+    return 0;
+}
+
+// Remember what (mount, path) resolved to. r.rc is 0 or the not-found error.
+fn insert(mount as i64, p as *u8, n as i64, fold as i64, r as *NcRes) as void {
+    if (n <= 0 || n > NC_PATH_MAX) { return; }
+    let is i64 as h = key_hash(mount, p, n, fold);
+    // Already there (a lookup raced nothing — fs_lock — but a caller may
+    // resolve twice): replace, so the newest answer is the one kept.
+    let is i64 as cur with mut = hb[h & (NC_BUCKETS - 1)];
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        cur = e.hnext;
+        if (key_eq(e, mount, h, p, n, fold) == 1) { drop(e); }
+    }
+    while (count >= NC_MAX && lru_tail != 0) { drop(cast(*NcEnt, lru_tail)); }
+    let is i64 as mem = heap.kmalloc(NC_HDR + n, cast(i32, 0));
+    if (mem == 0) { return; }                         // not remembering is always correct
+    let is *NcEnt as e = cast(*NcEnt, mem);
+    e.mount = mount;
+    e.hash = h;
+    e.len = n;
+    e.ngen = neg_gen;
+    e.rc = r.rc;
+    e.parent = r.parent;
+    e.first = r.first;
+    e.size = r.size;
+    e.attr = r.attr;
+    e.ent_cluster = r.ent_cluster;
+    e.ent_off = r.ent_off;
+    e.pad = 0;
+    let is *u8 as k = key_of(e);
+    let is i64 as i with mut = 0;
+    while (i < n) { k[i] = fold_byte(p[i], fold); i = i + 1; }
+    let is i64 as b = h & (NC_BUCKETS - 1);
+    e.hnext = hb[b];
+    hb[b] = mem;
+    e.enext = 0;
+    if (e.rc == 0) {
+        let is i64 as pb = place_hash(mount, e.ent_cluster, e.ent_off);
+        e.enext = eb[pb];
+        eb[pb] = mem;
+    }
+    e.lprev = 0;
+    e.lnext = 0;
+    lru_front(e);
+    count = count + 1;
+}
+
+// A new name exists somewhere: every "no such file" may be wrong now.
+fn created() as void {
+    neg_gen = neg_gen + 1;
+}
+
+// The entry at (ent_cluster, ent_off) now says this first cluster and size.
+// (0, 0) is "no patchable slot" (the root): nothing to find.
+fn entry_changed(mount as i64, ec as i64, eo as i64, first as i64, size as i64) as void {
+    if (ec == 0 && eo == 0) { return; }
+    let is i64 as cur with mut = eb[place_hash(mount, ec, eo)];
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        if (e.mount == mount && e.ent_cluster == ec && e.ent_off == eo) {
+            e.first = first;
+            e.size = size;
+        }
+        cur = e.enext;
+    }
+}
+
+// The entry at (ent_cluster, ent_off) was removed: every spelling of it goes.
+fn entry_gone(mount as i64, ec as i64, eo as i64) as void {
+    if (ec == 0 && eo == 0) { return; }
+    let is i64 as cur with mut = eb[place_hash(mount, ec, eo)];
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        cur = e.enext;
+        if (e.mount == mount && e.ent_cluster == ec && e.ent_off == eo) { drop(e); }
+    }
+}
+
+// Paths on this mount may now lead elsewhere (rename, rmdir): forget them all.
+fn flush(mount as i64) as void {
+    let is i64 as cur with mut = lru_head;
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        cur = e.lnext;
+        if (e.mount == mount) { drop(e); }
+    }
+}
+
+fn entries() as i64 { return count; }
+fn hit_count() as i64 { return hits; }
+fn miss_count() as i64 { return misses; }

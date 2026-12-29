@@ -1,0 +1,343 @@
+// pagecache.cst — file contents kept in memory, a 4 KiB page at a time:
+// reading a file read before does not go back to the disk.
+//
+// On an AHCI root the battery's open_read (open a 4 KiB file, read it, close)
+// took 63-75 us, nearly all of it the disk command behind the read: the
+// volume's one run buffer is a read-ahead window, not a cache, and the next
+// file read moves it. Linux answers the same read from its page cache in
+// about 2 us. This is that cache.
+//
+// A page is named by (mount, first cluster, page index) — the first cluster is
+// the identity FAT gives a file's data, and the VFS already keys the image
+// cache and its handles by it. Pages of one file hang off a file node, so a
+// file's pages go together when it is truncated, removed or replaced.
+//
+// The cache follows the volume because every change to a file's bytes goes
+// through the VFS, which tells it (vfs.cst):
+//   - a write (direct or the write-behind flush) patches the cached pages it
+//     covers, after the filesystem took it; a page the write does not reach
+//     from its valid start (a hole between) is dropped instead;
+//   - O_TRUNC, unlink, and a rename onto a file drop the pages of the file
+//     whose clusters are freed — before a later file can be given the same
+//     first cluster.
+// Directories are not cached here (their reads do not come through vfs.read).
+//
+// Bounded: at most a quarter of RAM; least recently used out first. Pure
+// cache, so pmm's reclaim (wired by main.cst) takes pages back when an
+// allocation would otherwise fail.
+//
+// Locking: callers hold vfs.fs_lock for everything except reclaim. The cache
+// has its own mutex as well, for reclaim, which pmm calls from whatever thread
+// ran out — perhaps one inside this cache's own fill, holding fs_lock — so it
+// only TRIES the lock and gives back nothing when it is busy. Frames are
+// allocated outside the cache lock for the same reason.
+use "heap.cst"  as heap;
+use "pmm.cst"   as pmm;
+use "mutex.cst" as mutex;
+
+let is i64 as PC_PAGE with imut = 4096;
+let is i64 as PC_BUCKETS with imut = 4096;           // power of two
+let is i64 as PC_FILE_BUCKETS with imut = 512;       // power of two
+let is i64 as PC_MIN_PAGES with imut = 256;
+
+struct PcFile {
+    hnext as i64;
+    mount as i64;
+    first as i64;
+    head as i64;         // its pages, any order
+    pages as i64;
+}
+
+struct PcPage {
+    hnext as i64;        // page hash chain
+    fnext as i64;        // the file's pages
+    fprev as i64;
+    lprev as i64;        // LRU, most recent at lru_head
+    lnext as i64;
+    file as i64;         // *PcFile
+    idx as i64;
+    frame as i64;        // HHDM address of the 4 KiB frame
+    valid as i64;        // bytes of the page that hold file data
+}
+
+let is [4096]i64 as pb with mut;
+let is [512]i64 as fb with mut;
+let is i64 as lru_head with mut = 0;
+let is i64 as lru_tail with mut = 0;
+let is i64 as npages with mut = 0;
+let is i64 as cap with mut = 0;
+let is mutex.Mutex as _lk with mut;
+let is i64 as hits with mut = 0;
+let is i64 as misses with mut = 0;
+
+fn mix(a as i64, b as i64, c as i64) as i64 {
+    let is i64 as h with mut = (a * 0x1E3779B97F4A7C15) ^ (b * 0x42B2AE3D27D4EB4F) ^ (c * 0x165667B19E3779F9);
+    h = h ^ (h >> 31);
+    h = h * 0x7FB5D329728EA185;
+    return h ^ (h >> 27);
+}
+
+fn page_bucket(mount as i64, first as i64, idx as i64) as i64 { return mix(mount, first, idx) & (PC_BUCKETS - 1); }
+fn file_bucket(mount as i64, first as i64) as i64 { return mix(mount, first, 0x55) & (PC_FILE_BUCKETS - 1); }
+
+fn limit() as i64 {
+    if (cap == 0) {
+        cap = pmm.total_bytes() / PC_PAGE / 4;
+        if (cap < PC_MIN_PAGES) { cap = PC_MIN_PAGES; }
+    }
+    return cap;
+}
+
+fn file_find(mount as i64, first as i64) as *PcFile {
+    let is i64 as cur with mut = fb[file_bucket(mount, first)];
+    while (cur != 0) {
+        let is *PcFile as f = cast(*PcFile, cur);
+        if (f.mount == mount && f.first == first) { return f; }
+        cur = f.hnext;
+    }
+    return cast(*PcFile, 0);
+}
+
+fn page_find(mount as i64, first as i64, idx as i64) as *PcPage {
+    let is i64 as cur with mut = pb[page_bucket(mount, first, idx)];
+    while (cur != 0) {
+        let is *PcPage as p = cast(*PcPage, cur);
+        let is *PcFile as f = cast(*PcFile, p.file);
+        if (p.idx == idx && f.first == first && f.mount == mount) { return p; }
+        cur = p.hnext;
+    }
+    return cast(*PcPage, 0);
+}
+
+fn lru_unlink(p as *PcPage) as void {
+    if (p.lprev != 0) { let is *PcPage as a = cast(*PcPage, p.lprev); a.lnext = p.lnext; } else { lru_head = p.lnext; }
+    if (p.lnext != 0) { let is *PcPage as b = cast(*PcPage, p.lnext); b.lprev = p.lprev; } else { lru_tail = p.lprev; }
+    p.lprev = 0;
+    p.lnext = 0;
+}
+
+fn lru_front(p as *PcPage) as void {
+    p.lprev = 0;
+    p.lnext = lru_head;
+    if (lru_head != 0) { let is *PcPage as h = cast(*PcPage, lru_head); h.lprev = cast(i64, p); }
+    lru_head = cast(i64, p);
+    if (lru_tail == 0) { lru_tail = cast(i64, p); }
+}
+
+// A frame from frame_alloc that was not handed to insert.
+fn frame_free(va as i64) as void {
+    pmm.free_pages(pmm.phys_to_pfn(va - pmm.hhdm), cast(i32, 0));
+}
+
+// Out of every list, its frame back to pmm. Under _lk.
+fn drop_locked(p as *PcPage) as void {
+    let is i64 as me = cast(i64, p);
+    let is *PcFile as f = cast(*PcFile, p.file);
+    let is i64 as b = page_bucket(f.mount, f.first, p.idx);
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = pb[b];
+    while (cur != 0 && cur != me) { prev = cur; let is *PcPage as c = cast(*PcPage, cur); cur = c.hnext; }
+    if (cur == me) {
+        if (prev == 0) { pb[b] = p.hnext; } else { let is *PcPage as pp = cast(*PcPage, prev); pp.hnext = p.hnext; }
+    }
+    if (p.fprev != 0) { let is *PcPage as a = cast(*PcPage, p.fprev); a.fnext = p.fnext; } else { f.head = p.fnext; }
+    if (p.fnext != 0) { let is *PcPage as z = cast(*PcPage, p.fnext); z.fprev = p.fprev; }
+    f.pages = f.pages - 1;
+    if (f.pages == 0) {
+        let is i64 as fbk = file_bucket(f.mount, f.first);
+        let is i64 as fme = cast(i64, f);
+        let is i64 as fprev with mut = 0;
+        let is i64 as fcur with mut = fb[fbk];
+        while (fcur != 0 && fcur != fme) { fprev = fcur; let is *PcFile as cf = cast(*PcFile, fcur); fcur = cf.hnext; }
+        if (fcur == fme) {
+            if (fprev == 0) { fb[fbk] = f.hnext; } else { let is *PcFile as pf = cast(*PcFile, fprev); pf.hnext = f.hnext; }
+        }
+        heap.kfree(fme);
+    }
+    lru_unlink(p);
+    npages = npages - 1;
+    frame_free(p.frame);
+    heap.kfree(me);
+}
+
+// Copy bytes [in_off, in_off + n) of the page into dst, if the page is here and
+// holds them. Returns n, or 0 when it does not (a miss: fill, then ask again).
+fn read(mount as i64, first as i64, idx as i64, in_off as i64, dst as *u8, n as i64) as i64 {
+    mutex.acquire(&_lk);
+    let is *PcPage as p = page_find(mount, first, idx);
+    if (cast(i64, p) == 0 || p.valid < in_off + n) {
+        mutex.release(&_lk);
+        misses = misses + 1;
+        return 0;
+    }
+    _copy(cast(i64, dst), p.frame + in_off, n);
+    if (lru_head != cast(i64, p)) { lru_unlink(p); lru_front(p); }
+    mutex.release(&_lk);
+    hits = hits + 1;
+    return n;
+}
+
+fn has(mount as i64, first as i64, idx as i64, need as i64) as i64 {
+    mutex.acquire(&_lk);
+    let is *PcPage as p = page_find(mount, first, idx);
+    let is i64 as r with mut = 0;
+    if (cast(i64, p) != 0 && p.valid >= need) { r = 1; }
+    mutex.release(&_lk);
+    return r;
+}
+
+// A frame for a page about to be filled: its HHDM address, or 0. Taken before
+// the cache lock (an allocation may reclaim from this cache).
+fn frame_alloc() as i64 {
+    let is i32 as pfn = pmm.alloc_pages(cast(i32, 0), cast(i32, 0), pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { return 0; }
+    return pmm.pfn_to_phys(pfn) + pmm.hhdm;
+}
+
+// Keep `frame` (from frame_alloc, `valid` bytes of file data) as page idx of
+// the file. The cache owns the frame from here, whatever happens: it replaces
+// an older copy of the page, and if memory for the bookkeeping is short the
+// frame is simply given back.
+fn insert(mount as i64, first as i64, idx as i64, frame as i64, valid as i64) as void {
+    let is i64 as pmem = heap.kmalloc(sizeof(PcPage), cast(i32, 0));
+    let is i64 as fmem with mut = heap.kmalloc(sizeof(PcFile), cast(i32, 0));
+    mutex.acquire(&_lk);
+    let is *PcPage as old = page_find(mount, first, idx);
+    if (cast(i64, old) != 0) { drop_locked(old); }
+    if (pmem == 0) {
+        mutex.release(&_lk);
+        frame_free(frame);
+        if (fmem != 0) { heap.kfree(fmem); }
+        return;
+    }
+    let is *PcFile as f with mut = file_find(mount, first);
+    if (cast(i64, f) == 0) {
+        if (fmem == 0) {
+            mutex.release(&_lk);
+            frame_free(frame);
+            heap.kfree(pmem);
+            return;
+        }
+        f = cast(*PcFile, fmem);
+        fmem = 0;
+        f.mount = mount;
+        f.first = first;
+        f.head = 0;
+        f.pages = 0;
+        let is i64 as fbk = file_bucket(mount, first);
+        f.hnext = fb[fbk];
+        fb[fbk] = cast(i64, f);
+    }
+    while (npages >= limit() && lru_tail != 0) { drop_locked(cast(*PcPage, lru_tail)); }
+    // The drops above may have freed f itself (its last page went): find it again.
+    if (cast(i64, file_find(mount, first)) == 0) {
+        let is *PcFile as nf = cast(*PcFile, heap.kmalloc(sizeof(PcFile), cast(i32, 0)));
+        if (cast(i64, nf) == 0) {
+            mutex.release(&_lk);
+            frame_free(frame);
+            heap.kfree(pmem);
+            if (fmem != 0) { heap.kfree(fmem); }
+            return;
+        }
+        nf.mount = mount;
+        nf.first = first;
+        nf.head = 0;
+        nf.pages = 0;
+        let is i64 as nbk = file_bucket(mount, first);
+        nf.hnext = fb[nbk];
+        fb[nbk] = cast(i64, nf);
+        f = nf;
+    }
+    let is *PcPage as p = cast(*PcPage, pmem);
+    p.file = cast(i64, f);
+    p.idx = idx;
+    p.frame = frame;
+    p.valid = valid;
+    let is i64 as b = page_bucket(mount, first, idx);
+    p.hnext = pb[b];
+    pb[b] = pmem;
+    p.fprev = 0;
+    p.fnext = f.head;
+    if (f.head != 0) { let is *PcPage as h = cast(*PcPage, f.head); h.fprev = pmem; }
+    f.head = pmem;
+    f.pages = f.pages + 1;
+    p.lprev = 0;
+    p.lnext = 0;
+    lru_front(p);
+    npages = npages + 1;
+    mutex.release(&_lk);
+    if (fmem != 0) { heap.kfree(fmem); }
+}
+
+// The file's bytes [off, off + n) are now `data` on the volume: the cached
+// pages that cover them follow. A page whose valid bytes end before the write
+// starts would need the hole between filled — it is dropped instead, and read
+// back from the volume if it is wanted.
+fn wrote(mount as i64, first as i64, off as i64, data as *u8, n as i64) as void {
+    if (first < 2 || n <= 0) { return; }
+    mutex.acquire(&_lk);
+    if (cast(i64, file_find(mount, first)) == 0) { mutex.release(&_lk); return; }
+    let is i64 as pos with mut = off;
+    let is i64 as end = off + n;
+    while (pos < end) {
+        let is i64 as idx = pos / PC_PAGE;
+        let is i64 as in_off = pos - idx * PC_PAGE;
+        let is i64 as k with mut = PC_PAGE - in_off;
+        if (k > end - pos) { k = end - pos; }
+        let is *PcPage as p = page_find(mount, first, idx);
+        if (cast(i64, p) != 0) {
+            if (in_off <= p.valid) {
+                _copy(p.frame + in_off, cast(i64, data) + (pos - off), k);
+                if (in_off + k > p.valid) { p.valid = in_off + k; }
+            } else {
+                drop_locked(p);
+            }
+        }
+        pos = pos + k;
+        if (cast(i64, file_find(mount, first)) == 0) { pos = end; }
+    }
+    mutex.release(&_lk);
+}
+
+// The file's clusters are being freed (or its contents thrown away): every
+// cached page of it goes.
+fn forget(mount as i64, first as i64) as void {
+    if (first < 2) { return; }
+    mutex.acquire(&_lk);
+    let is *PcFile as f = file_find(mount, first);
+    if (cast(i64, f) != 0) {
+        let is i64 as left with mut = f.pages;
+        while (left > 0) {
+            left = left - 1;
+            drop_locked(cast(*PcPage, f.head));      // the last one frees f too
+        }
+    }
+    mutex.release(&_lk);
+}
+
+// pmm is out of memory: give back the least recently used quarter of the
+// cache (at least 64 pages). Never waits for the lock — see the header.
+fn reclaim() as i64 {
+    if (mutex.try_acquire(&_lk) == 0) { return 0; }
+    let is i64 as want with mut = npages / 4;
+    if (want < 64) { want = 64; }
+    let is i64 as freed with mut = 0;
+    while (freed < want && lru_tail != 0) {
+        drop_locked(cast(*PcPage, lru_tail));
+        freed = freed + 1;
+    }
+    mutex.release(&_lk);
+    return freed;
+}
+
+fn reclaim_ptr() as i64 { return cast(i64, fn_ptr(reclaim)); }
+
+fn pages() as i64 { return npages; }
+fn hit_count() as i64 { return hits; }
+fn miss_count() as i64 { return misses; }
+
+// The CPU's string engine (memcpy_asm in random_asm.s).
+fn _copy(dst as i64, src as i64, n as i64) as void {
+    asm("call memcpy_asm\n");
+    return;
+}

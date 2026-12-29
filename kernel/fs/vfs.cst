@@ -32,6 +32,8 @@ use "vfswatch.cst" as vfswatch;
 use "dirkey.cst"  as dirkey;
 use "mutex.cst"   as mutex;
 use "heap.cst"    as heap;
+use "namecache.cst" as namecache;
+use "pagecache.cst" as pagecache;
 
 // Serialises filesystem operations. The backing FS (fat32) keeps shared
 // scratch buffers with no internal lock, so two processes doing file I/O on
@@ -253,6 +255,13 @@ struct VfsFile {
     readdir_pos_idx as i64;
     readdir_pos_a as i64;
     readdir_pos_b as i64;
+    // The page a read through the page cache would continue at: a miss there
+    // is a sequential reader, and fills ahead (pc_fill).
+    pc_next as i64;
+    // 1 once this handle changed the file (a write, O_TRUNC): close then makes
+    // it durable (FileSystemOps.sync, a device cache flush). A handle that only
+    // read has nothing to make durable, and closing it touches no disk.
+    wrote as i64;
 }
 
 // ============================================================
@@ -442,6 +451,8 @@ fn pool_alloc() as *VfsFile {
             file_pool[i].hint3 = 0;
             file_pool[i].wb_err = 0;
             file_pool[i].disk_size = 0;
+            file_pool[i].pc_next = 0;
+            file_pool[i].wrote = 0;
             return &file_pool[i];
         }
         i = i + 1;
@@ -504,9 +515,12 @@ fn wb_flush() as i64 {
         if (f.wb_err == 0) { f.wb_err = new_size; }
         return new_size;
     }
+    pagecache.wrote(cast(i64, f.mount), new_first, wb_off, cast(*u8, wb_buf), len);
     let is i32 as ue = call(f.mount.ops.update_entry,
                             f.mount.priv, f.ent_cluster, f.ent_off,
                             new_first, new_size);
+    if (ue == 0) { namecache.entry_changed(cast(i64, f.mount), f.ent_cluster, f.ent_off, new_first, new_size); }
+    else { namecache.flush(cast(i64, f.mount)); }
     f.first_cluster = new_first;
     f.disk_size = new_size;
     if (ue != 0) {
@@ -591,6 +605,43 @@ fn img_busy(vol as i64, first_cluster as i64) as i32 {
     return call(cast(fn(i64, i64) as i32, img_live_fn), vol, first_cluster);
 }
 
+// FileSystemOps.resolve through the name cache (namecache.cst): the answer
+// kept from the last time, or the filesystem's, remembered when it is a file,
+// a directory, or "no such entry". Caller holds fs_lock.
+fn nc_resolve(mnt as *VfsMount, path as *u8, path_len as i64,
+              out_parent as *i64, out_first as *i64, out_size as *i64,
+              out_attr as *i32, out_ec as *i64, out_eo as *i64) as i32 {
+    let is i64 as fold = mnt.flags & MOUNT_FOLD_CASE;
+    let is namecache.NcRes as r;
+    if (namecache.lookup(cast(i64, mnt), path, path_len, fold, &r) == 0) {
+        let is i64 as pc with mut = 0;
+        let is i64 as fc with mut = 0;
+        let is i64 as sz with mut = 0;
+        let is i32 as at with mut = 0;
+        let is i64 as ec with mut = 0;
+        let is i64 as eo with mut = 0;
+        let is i32 as rc = call(mnt.ops.resolve, mnt.priv, path, path_len,
+                                &pc, &fc, &sz, &at, &ec, &eo);
+        if (rc != 0 && rc != VFS_ENOENT) { return rc; }
+        r.rc = cast(i64, rc);
+        r.parent = pc;
+        r.first = fc;
+        r.size = sz;
+        r.attr = cast(i64, at);
+        r.ent_cluster = ec;
+        r.ent_off = eo;
+        namecache.insert(cast(i64, mnt), path, path_len, fold, &r);
+    }
+    if (r.rc != 0) { return cast(i32, r.rc); }
+    *out_parent = r.parent;
+    *out_first = r.first;
+    *out_size = r.size;
+    *out_attr = cast(i32, r.attr);
+    *out_ec = r.ent_cluster;
+    *out_eo = r.ent_off;
+    return 0;
+}
+
 fn open_inner(path as *u8, path_len as i64, flags as i32) as *VfsFile {
     if (path_len <= 0) { return cast(*VfsFile, 0); }
     let is i64 as rel_off with mut = 0;
@@ -613,10 +664,9 @@ fn open_inner(path as *u8, path_len as i64, flags as i32) as *VfsFile {
     let is i32 as attr with mut = 0;
     let is i64 as ent_cluster with mut = 0;
     let is i64 as ent_off with mut = 0;
-    let is i32 as rc with mut = call(mnt.ops.resolve,
-                                     mnt.priv, effective_path, effective_len,
-                                     &parent_cluster, &first_cluster, &size, &attr,
-                                     &ent_cluster, &ent_off);
+    let is i32 as rc with mut = nc_resolve(mnt, effective_path, effective_len,
+                                           &parent_cluster, &first_cluster, &size, &attr,
+                                           &ent_cluster, &ent_off);
 
     if (rc != 0) {
         if ((flags & O_CREAT) == 0) { return cast(*VfsFile, 0); }
@@ -625,10 +675,10 @@ fn open_inner(path as *u8, path_len as i64, flags as i32) as *VfsFile {
         let is i32 as cc = call(mnt.ops.create,
                                 mnt.priv, effective_path, effective_len);
         if (cc != 0) { return cast(*VfsFile, 0); }
-        rc = call(mnt.ops.resolve,
-                  mnt.priv, effective_path, effective_len,
-                  &parent_cluster, &first_cluster, &size, &attr,
-                  &ent_cluster, &ent_off);
+        namecache.created();
+        rc = nc_resolve(mnt, effective_path, effective_len,
+                        &parent_cluster, &first_cluster, &size, &attr,
+                        &ent_cluster, &ent_off);
         if (rc != 0) { return cast(*VfsFile, 0); }
     } else {
         // Exists; honour O_EXCL.
@@ -668,6 +718,8 @@ fn open_inner(path as *u8, path_len as i64, flags as i32) as *VfsFile {
     if ((flags & O_TRUNC) != 0 && f.is_dir == 0 &&
         (flags & O_ACCMODE) != O_RDONLY) {
         let is i64 as new_first with mut = 0;
+        f.wrote = 1;
+        pagecache.forget(cast(i64, mnt), f.first_cluster);
         let is i32 as tc = call(mnt.ops.truncate,
                                 mnt.priv,
                                 f.first_cluster, f.size, cast(i64, 0),
@@ -675,9 +727,11 @@ fn open_inner(path as *u8, path_len as i64, flags as i32) as *VfsFile {
         if (tc == 0) {
             // Always, even when the file was already empty: opening with
             // O_TRUNC is a modification, and the entry is where its time is.
-            call(mnt.ops.update_entry,
-                 mnt.priv, f.ent_cluster, f.ent_off,
-                 new_first, cast(i64, 0));
+            let is i32 as tue = call(mnt.ops.update_entry,
+                                     mnt.priv, f.ent_cluster, f.ent_off,
+                                     new_first, cast(i64, 0));
+            if (tue == 0) { namecache.entry_changed(cast(i64, mnt), f.ent_cluster, f.ent_off, new_first, 0); }
+            else { namecache.flush(cast(i64, mnt)); }
             f.first_cluster = new_first;
             f.size = 0;
             f.disk_size = 0;
@@ -697,9 +751,9 @@ fn close_inner(f as *VfsFile) as i32 {
     if (cast(i64, f) == 0) { return VFS_EBADF; }
     if (f.in_use == 0)     { return VFS_EBADF; }
     let is i64 as deferred = wb_settle(f, 1);
-    // Reader/writer synchronisation barrier — let the FS flush any
-    // per-mount caches before the handle dissolves.
-    if (cast(i64, f.mount) != 0 && cast(i64, f.mount.ops.sync) != 0) {
+    // Durability barrier for what this handle wrote — let the FS flush any
+    // per-mount caches and the device's before the handle dissolves.
+    if (f.wrote != 0 && cast(i64, f.mount) != 0 && cast(i64, f.mount.ops.sync) != 0) {
         call(f.mount.ops.sync, f.mount.priv);
     }
     pool_release(f);
@@ -717,6 +771,12 @@ fn read_inner(f as *VfsFile, buf as *u8, n as i64) as i64 {
     if (f.offset >= f.size)                  { return 0; }
     let is i64 as to_read with mut = n;
     if (f.offset + to_read > f.size) { to_read = f.size - f.offset; }
+    if (f.first_cluster >= 2) {
+        let is i64 as pg = pc_read(f, buf, to_read);
+        if (pg < 0) { return pg; }
+        f.offset = f.offset + pg;
+        return pg;
+    }
     let is i64 as got = call(f.mount.ops.read,
                              f.mount.priv,
                              f.first_cluster, f.size, f.offset,
@@ -726,11 +786,106 @@ fn read_inner(f as *VfsFile, buf as *u8, n as i64) as i64 {
     return got;
 }
 
+// ============================================================
+// Reads through the page cache (pagecache.cst)
+// ============================================================
+
+// Pages filled ahead of a sequential reader on a miss: 64 KiB, the run the
+// filesystem reads in one disk command (fat32_vol.RUN_BYTES).
+let is i64 as PC_AHEAD with imut = 16;
+
+// Page idx of f into the cache, with `need` bytes of it at least, and — for a
+// reader that is going through the file in order — the pages after it. 0, or
+// an error from the filesystem when even page idx could not be read; < need
+// bytes in the file's chain is not an error (the caller reads what is there).
+// Caller holds fs_lock.
+fn pc_fill(f as *VfsFile, idx as i64) as i64 {
+    let is i64 as mnt = cast(i64, f.mount);
+    let is i64 as last = (f.size + 4095) / 4096;          // pages in the file
+    let is i64 as count with mut = 1;
+    if (idx == 0 || idx == f.pc_next) { count = PC_AHEAD; }
+    let is i64 as j with mut = 0;
+    let is i64 as going with mut = 1;
+    while (going == 1 && j < count && idx + j < last) {
+        let is i64 as i = idx + j;
+        let is i64 as want with mut = f.size - i * 4096;
+        if (want > 4096) { want = 4096; }
+        if (j > 0 && pagecache.has(mnt, f.first_cluster, i, want) == 1) {
+            j = j + 1;
+        } else {
+            let is i64 as frame = pagecache.frame_alloc();
+            if (frame == 0) {
+                if (j == 0) { return cast(i64, VFS_ENOMEM); }
+                going = 0;
+            } else {
+                let is i64 as got = call(f.mount.ops.read, f.mount.priv,
+                                         f.first_cluster, f.size, i * 4096,
+                                         cast(*u8, frame), want, &f.hint0);
+                if (got <= 0) {
+                    pagecache.frame_free(frame);
+                    if (j == 0) {
+                        if (got < 0) { return got; }
+                        return 0;
+                    }
+                    going = 0;
+                } else {
+                    pagecache.insert(mnt, f.first_cluster, i, frame, got);
+                    if (got < want) { going = 0; }
+                    j = j + 1;
+                }
+            }
+        }
+    }
+    f.pc_next = idx + j;
+    return 0;
+}
+
+// read_inner for a file with data: n bytes (already bounded by the size) from
+// f.offset into buf, page by page out of the cache, filling what is missing.
+// Returns the bytes copied (fewer only where the filesystem's chain ends) or
+// an error. Leaves f.offset to the caller.
+fn pc_read(f as *VfsFile, buf as *u8, n as i64) as i64 {
+    let is i64 as mnt = cast(i64, f.mount);
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as pos = f.offset + done;
+        let is i64 as idx = pos / 4096;
+        let is i64 as in_off = pos - idx * 4096;
+        let is i64 as k with mut = 4096 - in_off;
+        if (k > n - done) { k = n - done; }
+        let is *u8 as dst = cast(*u8, cast(i64, buf) + done);
+        let is i64 as r with mut = pagecache.read(mnt, f.first_cluster, idx, in_off, dst, k);
+        if (r == 0) {
+            let is i64 as fr = pc_fill(f, idx);
+            if (fr < 0 && fr != cast(i64, VFS_ENOMEM)) {
+                if (done > 0) { return done; }
+                return fr;
+            }
+            r = pagecache.read(mnt, f.first_cluster, idx, in_off, dst, k);
+            if (r == 0) {
+                // Not cacheable now (no memory) or the chain is shorter than
+                // the size says: read it straight, as before the cache.
+                r = call(f.mount.ops.read, f.mount.priv,
+                         f.first_cluster, f.size, pos, dst, k, &f.hint0);
+                if (r <= 0) {
+                    if (done > 0) { return done; }
+                    return r;
+                }
+                done = done + r;
+                return done;
+            }
+        }
+        done = done + r;
+    }
+    return done;
+}
+
 fn write_inner(f as *VfsFile, buf as *u8, n as i64) as i64 {
     if (cast(i64, f) == 0 || f.in_use == 0)    { return cast(i64, VFS_EBADF); }
     if (f.is_dir == 1)                          { return cast(i64, VFS_EISDIR); }
     if ((f.flags & O_ACCMODE) == O_RDONLY)      { return cast(i64, VFS_EBADF); }
     if (n <= 0)                                 { return 0; }
+    f.wrote = 1;
 
     let is i64 as write_off with mut = f.offset;
     if ((f.flags & O_APPEND) != 0) { write_off = f.size; }
@@ -767,12 +922,15 @@ fn write_inner(f as *VfsFile, buf as *u8, n as i64) as i64 {
                                   f.first_cluster, f.disk_size,
                                   write_off, buf, n, &new_first, &f.hint0);
     if (new_size < 0) { return new_size; }
+    pagecache.wrote(cast(i64, f.mount), new_first, write_off, buf, n);
 
     // Persist the new (first_cluster, size) into our directory entry's
     // stable slot — correct even when first_cluster was 0 before this write.
     let is i32 as ue = call(f.mount.ops.update_entry,
                             f.mount.priv, f.ent_cluster, f.ent_off,
                             new_first, new_size);
+    if (ue == 0) { namecache.entry_changed(cast(i64, f.mount), f.ent_cluster, f.ent_off, new_first, new_size); }
+    else { namecache.flush(cast(i64, f.mount)); }
     if (ue != 0) { return cast(i64, ue); }
 
     f.first_cluster = new_first;
@@ -804,7 +962,20 @@ fn stat_path_inner(path as *u8, path_len as i64, out as *VfsStat) as i32 {
     let is i64 as ef_len with mut = rel_len;
     let is *u8 as ef_path with mut = rel;
     if (rel_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
-    return call(mnt.ops.stat, mnt.priv, ef_path, ef_len, out);
+    // The resolve answer is the stat answer (fat32's stat is its resolve).
+    let is i64 as pc with mut = 0;
+    let is i64 as fc with mut = 0;
+    let is i64 as sz with mut = 0;
+    let is i32 as at with mut = 0;
+    let is i64 as ec with mut = 0;
+    let is i64 as eo with mut = 0;
+    let is i32 as rc = nc_resolve(mnt, ef_path, ef_len, &pc, &fc, &sz, &at, &ec, &eo);
+    if (rc != 0) { return rc; }
+    out.size = sz;
+    out.first_cluster = fc;
+    out.attr = cast(i64, at);
+    if ((at & ATTR_DIR) != 0) { out.is_dir = 1; } else { out.is_dir = 0; }
+    return 0;
 }
 
 // ============================================================
@@ -823,9 +994,9 @@ fn _busy_or_retire(mnt as *VfsMount, path as *u8, path_len as i64) as i32 {
     let is i32 as attr with mut = 0;
     let is i64 as ent_cluster with mut = 0;
     let is i64 as ent_off with mut = 0;
-    if (call(mnt.ops.resolve, mnt.priv, path, path_len,
-             &parent_cluster, &first_cluster, &size, &attr,
-             &ent_cluster, &ent_off) != 0) { return 0; }
+    if (nc_resolve(mnt, path, path_len,
+                   &parent_cluster, &first_cluster, &size, &attr,
+                   &ent_cluster, &ent_off) != 0) { return 0; }
     if (img_busy(cast(i64, mnt.priv), first_cluster) != 0) { return 1; }
     img_invalidate(cast(i64, mnt.priv), first_cluster);
     return 0;
@@ -841,7 +1012,22 @@ fn unlink_inner(path as *u8, path_len as i64) as i32 {
     let is *u8 as ef_path with mut = rel;
     if (rel_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
     if (_busy_or_retire(mnt, ef_path, ef_len) != 0) { return VFS_ETXTBSY; }
-    return call(mnt.ops.unlink, mnt.priv, ef_path, ef_len);
+    let is i64 as pc with mut = 0;
+    let is i64 as fc with mut = 0;
+    let is i64 as sz with mut = 0;
+    let is i32 as at with mut = 0;
+    let is i64 as ec with mut = 0;
+    let is i64 as eo with mut = 0;
+    let is i32 as found = nc_resolve(mnt, ef_path, ef_len, &pc, &fc, &sz, &at, &ec, &eo);
+    let is i32 as r = call(mnt.ops.unlink, mnt.priv, ef_path, ef_len);
+    if (r == 0) {
+        if (found == 0) {
+            namecache.entry_gone(cast(i64, mnt), ec, eo);
+            if ((at & ATTR_DIR) == 0) { pagecache.forget(cast(i64, mnt), fc); }
+        }
+        else { namecache.flush(cast(i64, mnt)); }
+    }
+    return r;
 }
 
 fn mkdir_inner(path as *u8, path_len as i64) as i32 {
@@ -853,7 +1039,9 @@ fn mkdir_inner(path as *u8, path_len as i64) as i32 {
     let is i64 as ef_len with mut = rel_len;
     let is *u8 as ef_path with mut = rel;
     if (rel_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
-    return call(mnt.ops.mkdir, mnt.priv, ef_path, ef_len);
+    let is i32 as r = call(mnt.ops.mkdir, mnt.priv, ef_path, ef_len);
+    if (r == 0) { namecache.created(); }
+    return r;
 }
 
 fn rmdir_inner(path as *u8, path_len as i64) as i32 {
@@ -873,9 +1061,10 @@ fn rmdir_inner(path as *u8, path_len as i64) as i32 {
     let is i32 as at with mut = 0;
     let is i64 as ec with mut = 0;
     let is i64 as eo with mut = 0;
-    let is i32 as found = call(mnt.ops.resolve, mnt.priv, ef_path, ef_len,
-                               &pc, &first, &sz, &at, &ec, &eo);
+    let is i32 as found = nc_resolve(mnt, ef_path, ef_len,
+                                     &pc, &first, &sz, &at, &ec, &eo);
     let is i32 as r = call(mnt.ops.rmdir, mnt.priv, ef_path, ef_len);
+    if (r == 0) { namecache.flush(cast(i64, mnt)); }
     if (r == 0 && found == 0) { dirkey.forget(cast(i64, mnt), first); }
     return r;
 }
@@ -894,9 +1083,23 @@ fn rename_inner(src as *u8, src_len as i64,
     // renaming ONTO the destination replaces them.
     if (_busy_or_retire(m1, rs, src_len - src_off) != 0) { return VFS_ETXTBSY; }
     if (_busy_or_retire(m1, rd, dst_len - dst_off) != 0) { return VFS_ETXTBSY; }
-    return call(m1.ops.rename, m1.priv,
-                rs, src_len - src_off,
-                rd, dst_len - dst_off);
+    // A file the rename replaces has its clusters freed: its cached pages go.
+    let is i64 as dpc with mut = 0;
+    let is i64 as dfc with mut = 0;
+    let is i64 as dsz with mut = 0;
+    let is i32 as dat with mut = 0;
+    let is i64 as dec with mut = 0;
+    let is i64 as deo with mut = 0;
+    let is i32 as dfound = nc_resolve(m1, rd, dst_len - dst_off, &dpc, &dfc, &dsz, &dat, &dec, &deo);
+    let is i32 as r = call(m1.ops.rename, m1.priv,
+                           rs, src_len - src_off,
+                           rd, dst_len - dst_off);
+    if (r == 0 && dfound == 0 && (dat & ATTR_DIR) == 0) { pagecache.forget(cast(i64, m1), dfc); }
+    // Whatever went where, every path on the mount may lead elsewhere now:
+    // under a renamed directory, and onto the replaced destination.
+    namecache.flush(cast(i64, m1));
+    namecache.created();
+    return r;
 }
 
 fn readdir_inner(f as *VfsFile, out as *VfsDirEntry) as i32 {
@@ -1241,8 +1444,8 @@ fn dir_locate(path as *u8, path_len as i64, out_mount as *i64, out_first as *i64
             let is i32 as at with mut = 0;
             let is i64 as ec with mut = 0;
             let is i64 as eo with mut = 0;
-            r = call(mnt.ops.resolve, mnt.priv, ef_path, ef_len,
-                     &pc, &first, &sz, &at, &ec, &eo);
+            r = nc_resolve(mnt, ef_path, ef_len,
+                           &pc, &first, &sz, &at, &ec, &eo);
             if (r == 0) {
                 if ((at & ATTR_DIR) == 0) { r = VFS_ENOTDIR; }
                 else { *out_mount = cast(i64, mnt); *out_first = first; }
