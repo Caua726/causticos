@@ -27,6 +27,7 @@ use "util.cst" as util;
 use "timer.cst" as timer;
 use "abi.cst" as abi;
 use "lock.cst" as lock;
+use "rcu.cst" as rcu;
 
 // ============================================================
 // Process states
@@ -72,8 +73,10 @@ let is i64 as FLAG_FOREGROUND = 8;  // in the foreground (SYS_PROC_FOREGROUND): 
 // 160  end_reason       i64   (END_REASON_* the process stated; 0 = it just exited)
 // 168  sched_threads    i64   (its threads the reaper has not freed yet; thread_count
 //                             drops when a thread LEAVES, this when it is FREED)
-// Total: 176
-let is i64 as PROC_SIZE = 176;
+// 176  rcu link         3 x i64 (rcu.retire; no reader reads it)
+// Total: 200
+let is i64 as PROC_SIZE = 200;
+let is i64 as PROC_RCU_LINK = 176;
 // Typed pool (Phase B sub-phase 2). Created lazily on first use under heap_lock.
 let is i64 as proc_pool with mut = 0;
 
@@ -283,8 +286,8 @@ fn process_create(parent as i64, aspace as i64, flags as i64) as i64 {
     let is i64 as zi with mut = 0;
     while (zi < PROC_SIZE) { zp[zi] = 0; zi = zi + 1; }
 
-    let is i64 as pid = next_pid;
-    next_pid = next_pid + 1;
+    // Two spawns on two cpus at once: one atomic step, or both take one pid.
+    let is i64 as pid = lock.atomic_add(&next_pid, 1);
 
     proc_set(proc, 0, pid);                     // pid
     proc_set(proc, 40, PROC_ALIVE);             // state
@@ -300,15 +303,16 @@ fn process_create(parent as i64, aspace as i64, flags as i64) as i64 {
     // a blank row in ps.
     proc_set_name_default(proc, pid, flags);
 
+    tree_lock();
+    pid_put_locked(pid, proc);
     if (parent != 0) {
-        tree_lock();
         add_child(parent, proc);
         // Started by the foreground: part of it (lifecycle.foreground marks a
         // whole subtree, under this same lock, so either it sees this child or
         // the child sees the mark).
         if ((proc_flags(parent) & FLAG_FOREGROUND) != 0) { proc_set(proc, 88, proc_flags(proc) | FLAG_FOREGROUND); }
-        tree_unlock();
     }
+    tree_unlock();
 
     if (log_lifecycle != 0) {
         serial.print("proc: created pid=", 18);
@@ -405,8 +409,132 @@ fn process_free(parent as i64, child as i64) as void {
     tree_lock();
     proc_set(child, 40, PROC_DEAD);
     remove_child(proc_parent(child), child);
+    pid_del_locked(proc_pid(child));
     tree_unlock();
-    heap.kpool_free(proc_pool, child);
+    // A lookup by pid (pid_find) may still hold it: freed after a grace period.
+    rcu.retire(child, PROC_RCU_LINK, cast(i64, fn_ptr(proc_free_now)));
+}
+
+fn proc_free_now(p as i64) as void { heap.kpool_free(proc_pool, p); }
+
+// ============================================================
+// pid -> Process. Open addressing {pid, ptr} behind one pointer, like the
+// thread table (thread.cst): a lookup reads with no lock — under
+// rcu.read_lock, or tree_lock — and changes are made under tree_lock. An entry
+// is written pointer first, pid second; a deleted one becomes a tombstone; a
+// table past 3/4 is rebuilt whole, published with one store, and the old one
+// retired to rcu. kill and the foreground used to find a pid by walking the
+// whole process tree under tree_lock.
+// ============================================================
+let is i64 as PID_EMPTY = 0 - 1;
+let is i64 as PID_TOMB  = 0 - 2;
+let is i64 as PID_HDR_WORDS = 6;          // cap, used, live, the rcu link (3 words)
+let is i64 as PID_RCU_LINK = 24;
+let is i64 as pid_tab with mut = 0;
+
+fn pid_tab_alloc(cap as i64) as i64 {
+    let is i64 as t = heap.kmalloc((PID_HDR_WORDS + cap * 2) * 8, pmm.ALLOC_ZERO);
+    if (t == 0) { pmm.panic("pid table alloc failed", 22); }
+    let is *i64 as h = cast(*i64, t);
+    h[0] = cap;
+    let is i64 as i with mut = 0;
+    while (i < cap) { h[PID_HDR_WORDS + i * 2] = PID_EMPTY; i = i + 1; }
+    return t;
+}
+
+fn pid_slot(t as i64, i as i64) as *i64 { return cast(*i64, t + (PID_HDR_WORDS + i * 2) * 8); }
+
+// Into table t, which has room. Caller holds tree_lock.
+fn pid_tab_put(t as i64, pid as i64, ptr as i64) as void {
+    let is *i64 as h = cast(*i64, t);
+    let is i64 as cap = h[0];
+    let is i64 as idx with mut = pid & (cap - 1);
+    let is i64 as steps with mut = 0;
+    while (steps < cap) {
+        let is *i64 as sl = pid_slot(t, idx);
+        if (sl[0] == PID_EMPTY || sl[0] == PID_TOMB) {
+            if (sl[0] == PID_EMPTY) { h[1] = h[1] + 1; }
+            sl[1] = ptr;
+            asm("\n");                       // the pointer before the pid that makes it match
+            sl[0] = pid;
+            h[2] = h[2] + 1;
+            return;
+        }
+        idx = (idx + 1) & (cap - 1);
+        steps = steps + 1;
+    }
+    pmm.panic("pid table full", 14);
+}
+
+fn pid_put_locked(pid as i64, ptr as i64) as void {
+    if (pid_tab == 0) { pid_tab = pid_tab_alloc(64); }
+    let is *i64 as h = cast(*i64, pid_tab);
+    let is i64 as cap = h[0];
+    if ((h[1] + 1) * 4 > cap * 3) {
+        // Double when live processes fill half of it, else the same size:
+        // the rebuild clears the tombstones.
+        let is i64 as nc with mut = cap;
+        if ((h[2] + 1) * 2 > cap) { nc = cap * 2; }
+        let is i64 as nt = pid_tab_alloc(nc);
+        let is i64 as i with mut = 0;
+        while (i < cap) {
+            let is *i64 as sl = pid_slot(pid_tab, i);
+            if (sl[0] >= 0) { pid_tab_put(nt, sl[0], sl[1]); }
+            i = i + 1;
+        }
+        let is i64 as old = pid_tab;
+        asm("\n");
+        pid_tab = nt;                         // one store publishes it
+        rcu.retire(old, PID_RCU_LINK, cast(i64, fn_ptr(heap.kfree)));
+    }
+    pid_tab_put(pid_tab, pid, ptr);
+}
+
+fn pid_del_locked(pid as i64) as void {
+    let is i64 as t = pid_tab;
+    if (t == 0) { return; }
+    let is *i64 as h = cast(*i64, t);
+    let is i64 as cap = h[0];
+    let is i64 as idx with mut = pid & (cap - 1);
+    let is i64 as steps with mut = 0;
+    while (steps < cap) {
+        let is *i64 as sl = pid_slot(t, idx);
+        if (sl[0] == pid) { sl[0] = PID_TOMB; h[2] = h[2] - 1; return; }
+        if (sl[0] == PID_EMPTY) { return; }
+        idx = (idx + 1) & (cap - 1);
+        steps = steps + 1;
+    }
+}
+
+// The Process with this pid, or 0. The caller holds rcu.read_lock or
+// tree_lock; the pointer is good until it lets go. A Process in it may be
+// past its life (state, collected): the caller decides what it may do.
+fn pid_find(pid as i64) as i64 {
+    let is i64 as t = pid_tab;
+    if (t == 0 || pid < 0) { return 0; }
+    let is *i64 as h = cast(*i64, t);
+    let is i64 as cap = h[0];
+    let is i64 as idx with mut = pid & (cap - 1);
+    let is i64 as steps with mut = 0;
+    while (steps < cap) {
+        let is *i64 as sl = pid_slot(t, idx);
+        let is i64 as k = sl[0];
+        if (k == pid) { return sl[1]; }
+        if (k == PID_EMPTY) { return 0; }
+        idx = (idx + 1) & (cap - 1);
+        steps = steps + 1;
+    }
+    return 0;
+}
+
+// Is p strictly below anc in the spawn tree? Caller holds tree_lock.
+fn is_descendant_locked(p as i64, anc as i64) as i64 {
+    let is i64 as u with mut = proc_parent(p);
+    while (u != 0) {
+        if (u == anc) { return 1; }
+        u = proc_parent(u);
+    }
+    return 0;
 }
 
 // Claim a zombie child for collection: the first caller to find it marks it
