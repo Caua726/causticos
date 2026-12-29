@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,6 +203,39 @@ int main(int argc, char **argv) {
             samples[r] = (now_ns() - t0) / n;
         }
         report("spawn_wait", n);
+    }
+    {   // mem_8m: mapped, every page written, unmapped
+        size_t len = 8u << 20;
+        int64_t n = 40;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t t0 = now_ns();
+            for (int64_t k = 0; k < n; k++) {
+                char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) fail("mmap");
+                for (size_t off = 0; off < len; off += 4096) p[off] = 1;
+                if (munmap(p, len)) fail("munmap");
+            }
+            samples[r] = (now_ns() - t0) / n;
+        }
+        report("mem_8m", n);
+    }
+    {   // walk_64m: random 8-byte reads over 64 MiB
+        size_t len = 64u << 20;
+        uint64_t *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (p == MAP_FAILED) fail("mmap");
+        int64_t n = 1000000;
+        uint64_t x = 88172645463325252ull, sum = 0;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t t0 = now_ns();
+            for (int64_t k = 0; k < n; k++) {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                sum += *(uint64_t *)((char *)p + (x & 0x3FFFFF8));
+            }
+            samples[r] = (now_ns() - t0) / n;
+        }
+        munmap(p, len);
+        if (sum) fail("walk");
+        report("walk_64m", n);
     }
     say("bench: DONE\n");
     for (;;) pause();
