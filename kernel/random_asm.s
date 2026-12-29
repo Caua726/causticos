@@ -91,9 +91,58 @@ memzero_asm:
     ret
 
 # void memcpy_asm(void *dst /*rdi*/, const void *src /*rsi*/, uint64_t n /*rdx*/)
+#
+# rep movsb, except when the destination is a little ahead of the source in
+# the 4 KiB page (1 to 511 bytes, modulo 4096). Then every store has the same
+# low 12 address bits as a load the copy makes a few bytes later; the CPU
+# cannot tell them apart in time (4K aliasing), takes each load as dependent on
+# the store, and the copy crawls: 4 KiB from a page-aligned buffer to one 8
+# bytes in (a heap block past its header) measured 3600-19000 cycles against
+# 250-340 when both are aligned. Copied from the end down, a store only ever
+# matches a load already done, so the body goes backwards in 32-byte blocks
+# and the few bytes in front of them forwards. Buffers that overlap are not
+# memcpy's case, as before.
+#
+# Clobbers rax, rcx, rdx, rsi, rdi, r8-r11 (caller-saved; every caller is a
+# function whose body is this one call).
 .globl memcpy_asm
 memcpy_asm:
-    .byte   0x48, 0x89, 0xD1              # mov rcx, rdx
+    mov rcx, rdx
+    cmp rdx, 256
+    jb .Lmc_fwd
+    mov rax, rdi
+    sub rax, rsi
+    and rax, 4095
+    cmp rax, 0
+    je .Lmc_fwd
+    cmp rax, 512
+    jae .Lmc_fwd
+    mov r8, rdx
+    and r8, 31                            # bytes in front of the blocks
+    mov r9, rsi
+    add r9, rdx                           # source end
+    mov r10, rdi
+    add r10, rdx                          # destination end
+    shr rcx, 5                            # 32-byte blocks
+.Lmc_back:
+    mov rax, QWORD PTR [r9-8]
+    mov rdx, QWORD PTR [r9-16]
+    mov rsi, QWORD PTR [r9-24]
+    mov r11, QWORD PTR [r9-32]
+    mov QWORD PTR [r10-8], rax
+    mov QWORD PTR [r10-16], rdx
+    mov QWORD PTR [r10-24], rsi
+    mov QWORD PTR [r10-32], r11
+    sub r9, 32
+    sub r10, 32
+    sub rcx, 1
+    jne .Lmc_back
+    mov rcx, r8
+    mov rdi, r10
+    sub rdi, r8
+    mov rsi, r9
+    sub rsi, r8
+.Lmc_fwd:
     .byte   0xFC                          # cld
     .byte   0xF3, 0xA4                    # rep movsb
     ret
