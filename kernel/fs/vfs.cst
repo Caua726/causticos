@@ -75,6 +75,8 @@ let is i32 as VFS_ETXTBSY   = cast(i32, 0 - 26);
 // owns. Linux's EACCES; -1 would collide with the legacy -1 fat32 adapters
 // still return for a volume that is not there.
 let is i32 as VFS_EACCES    = cast(i32, 0 - 13);
+// The volume cannot leave: something is open on it (unmount).
+let is i32 as VFS_EBUSY     = cast(i32, 0 - 16);
 
 // ============================================================
 // open() flags (POSIX-ish). Bitmask.
@@ -209,6 +211,9 @@ struct VfsMount {
     // mixed widths in one struct are what the compiler still gets wrong.
     flags as i64;
     next as *VfsMount;
+    // The slot is taken. A slot an unmount gave up is free again only after a
+    // grace period (rcu.cst): stat reads the mount list with no lock.
+    in_use as i64;
 }
 
 // MOUNT_FOLD_CASE: names on this filesystem compare without regard to case
@@ -318,24 +323,19 @@ fn mount(path as *u8, path_len as i64,
     if (path_len <= 0 || path_len >= 32) { return VFS_EINVAL; }
     if (path[0] != cast(u8, 47))          { return VFS_EINVAL; }   // must start with '/'
     if (cast(i64, ops) == 0)              { return VFS_EINVAL; }
-    if (mount_pool_used >= cast(i64, MAX_MOUNTS)) { return VFS_ENOSPC; }
 
     // Reject duplicate mount at same path.
     let is *VfsMount as m with mut = mount_head();
     while (cast(i64, m) != 0) {
-        if (m.path_len == path_len) {
-            let is i64 as k with mut = 0;
-            let is i32 as eq with mut = 1;
-            while (k < path_len) {
-                if (m.path[k] != path[k]) { eq = 0; k = path_len; }
-                else { k = k + 1; }
-            }
-            if (eq == 1) { return VFS_EEXIST; }
-        }
+        if (_mount_is(m, path, path_len) == 1) { return VFS_EEXIST; }
         m = m.next;
     }
 
-    let is *VfsMount as slot = &mount_pool[mount_pool_used];
+    let is i64 as si with mut = 0;
+    while (si < cast(i64, MAX_MOUNTS) && mount_pool[si].in_use != 0) { si = si + 1; }
+    if (si >= cast(i64, MAX_MOUNTS)) { return VFS_ENOSPC; }
+    let is *VfsMount as slot = &mount_pool[si];
+    slot.in_use = 1;
     mount_pool_used = mount_pool_used + 1;
     let is i64 as k with mut = 0;
     while (k < path_len) { slot.path[k] = path[k]; k = k + 1; }
@@ -345,9 +345,106 @@ fn mount(path as *u8, path_len as i64,
     slot.priv = priv;
     slot.flags = flags;
     slot.next = mount_head();
+    // Whole before it is published: stat walks this list with no lock.
+    lock.mfence();
     set_mount_head(slot);
 
     serial.print("vfs: mounted ", 13);
+    let is i64 as j with mut = 0;
+    while (j < path_len) { serial.putc(cast(i64, path[j])); j = j + 1; }
+    serial.println("", 0);
+    return VFS_OK;
+}
+
+fn _mount_is(m as *VfsMount, path as *u8, path_len as i64) as i64 {
+    if (m.path_len != path_len) { return 0; }
+    let is i64 as k with mut = 0;
+    while (k < path_len) {
+        if (m.path[k] != path[k]) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// Set by main.cst to imgcache.vol_live / vol_forget, for the reason
+// img_live_fn is a pointer (imgcache reads files through the VFS).
+let is i64 as img_vol_live_fn with mut = 0;
+let is i64 as img_vol_forget_fn with mut = 0;
+
+fn set_img_vol(live as i64, forget as i64) as void {
+    img_vol_live_fn = live;
+    img_vol_forget_fn = forget;
+}
+
+// Take the volume mounted at exactly `path` — by the filesystem whose ops
+// are `ops` — out of the tree. Refused (VFS_EBUSY)
+// while anything is open on it — a file, a directory key, a program running
+// from it — or another volume is mounted under it, and for "/"; VFS_EINVAL when
+// nothing is mounted there. What the write-behind holds and the filesystem's own
+// state go to the disk first, and the device's cache is flushed (the
+// filesystem's sync): a failure there (VFS_EIO) leaves it mounted. On success
+// *out_priv is the filesystem's state, which nothing in the kernel refers to
+// any more — the caller frees it — and no reader can still be inside it: the
+// mount list is read with no lock, so the slot is given back after a grace
+// period.
+fn unmount(path as *u8, path_len as i64, ops as *FileSystemOps, out_priv as *i64) as i32 {
+    mutex.acquire(&fs_lock);
+    wb_flush();
+    let is *VfsMount as prev with mut = cast(*VfsMount, 0);
+    let is *VfsMount as m with mut = mount_head();
+    while (cast(i64, m) != 0 && _mount_is(m, path, path_len) == 0) {
+        prev = m;
+        m = m.next;
+    }
+    // Only a volume of the caller's filesystem: /dev is not a disk.
+    if (cast(i64, m) == 0 || cast(i64, m.ops) != cast(i64, ops)) { mutex.release(&fs_lock); return VFS_EINVAL; }
+    if (path_len == 1) { mutex.release(&fs_lock); return VFS_EBUSY; }
+    let is i64 as busy with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < cast(i64, MAX_OPEN_FILES)) {
+        if (file_pool[i].in_use != 0 && cast(i64, file_pool[i].mount) == cast(i64, m)) { busy = 1; }
+        i = i + 1;
+    }
+    // A volume mounted under this one would be left with no parent directory.
+    let is *VfsMount as o with mut = mount_head();
+    while (cast(i64, o) != 0) {
+        if (cast(i64, o) != cast(i64, m) && o.path_len > path_len
+            && o.path[path_len] == cast(u8, 47)) {
+            let is i64 as k with mut = 0;
+            let is i64 as under with mut = 1;
+            while (k < path_len) {
+                if (o.path[k] != path[k]) { under = 0; }
+                k = k + 1;
+            }
+            if (under == 1) { busy = 1; }
+        }
+        o = o.next;
+    }
+    if (dirkey.count_on(cast(i64, m)) != 0) { busy = 1; }
+    if (img_vol_live_fn != 0
+        && call(cast(fn(i64) as i32, img_vol_live_fn), cast(i64, m.priv)) != 0) { busy = 1; }
+    if (busy != 0) { mutex.release(&fs_lock); return VFS_EBUSY; }
+    if (cast(i64, m.ops.sync) != 0) {
+        if (call(m.ops.sync, m.priv) != 0) { mutex.release(&fs_lock); return VFS_EIO; }
+    }
+    if (cast(i64, prev) == 0) { set_mount_head(m.next); } else { prev.next = m.next; }
+    namecache.flush(cast(i64, m));
+    pagecache.forget_mount(cast(i64, m));
+    if (img_vol_forget_fn != 0) {
+        call(cast(fn(i64) as void, img_vol_forget_fn), cast(i64, m.priv));
+    }
+    *out_priv = cast(i64, m.priv);
+    mutex.release(&fs_lock);
+
+    // stat_fast may be standing on it, under rcu.read_lock.
+    rcu.synchronize(cast(i64, fn_ptr(sched.yield_cpu)));
+    mutex.acquire(&fs_lock);
+    m.in_use = 0;
+    m.priv = cast(*u8, 0);
+    mount_pool_used = mount_pool_used - 1;
+    mutex.release(&fs_lock);
+
+    serial.print("vfs: unmounted ", 15);
     let is i64 as j with mut = 0;
     while (j < path_len) { serial.putc(cast(i64, path[j])); j = j + 1; }
     serial.println("", 0);
@@ -1161,6 +1258,7 @@ fn err_to_abi(rc as i64) as i64 {
     if (rc == cast(i64, VFS_ENOMEM))    { return abi.E_NOMEM; }
     if (rc == cast(i64, VFS_ETXTBSY))   { return abi.E_TXTBSY; }
     if (rc == cast(i64, VFS_EACCES))    { return abi.E_PERM; }
+    if (rc == cast(i64, VFS_EBUSY))     { return abi.E_BUSY; }
     if (rc == cast(i64, VFS_ENOSYS))    { return abi.E_NOSYS; }
     return abi.E_INVAL;
 }
@@ -1243,8 +1341,9 @@ fn write(f as *VfsFile, buf as *u8, n as i64) as i64 {
     return r;
 }
 // stat with no lock, when the name cache already knows the answer: the mount
-// list (only ever added to, each mount published whole) and the cache are both
-// read under rcu.read_lock. 1 with *rc set when answered — 0, or the cached
+// list (each mount published whole; one taken out keeps its slot until a grace
+// period has passed — vfs.unmount) and the cache are both read under
+// rcu.read_lock. 1 with *rc set when answered — 0, or the cached
 // "no such file" — and 0 when the locked path has to: a miss, or bytes still
 // waiting in the write-behind, whose size the cache does not have yet (a stat
 // right after the caller's own write must see it).
@@ -1672,6 +1771,8 @@ fn file_ops_init() as void {
     FILE_OPS.close   = fn_ptr(file_op_close);
     FILE_OPS.lseek   = fn_ptr(file_op_lseek);
     FILE_OPS.readdir = fn_ptr(file_op_readdir);
+    FILE_OPS.pread   = fn_ptr(file_pread);
+    FILE_OPS.pwrite  = fn_ptr(file_pwrite);
 }
 
 // Wrap an open *VfsFile in a fresh KOBJ_FILE. Returns the *KObject as i64
