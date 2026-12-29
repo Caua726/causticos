@@ -44,6 +44,7 @@ use "dirkey.cst" as dirkey;
 use "hwkey.cst" as hwkey;
 use "tscclock.cst" as tscclock;
 use "ipcport.cst" as port;
+use "ioring.cst" as ioring;
 
 // ============================================================
 // SYS_KERN_INFO(buf, buf_size) — fill `buf` with the static KernInfo
@@ -361,6 +362,8 @@ fn sys_fd_send(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i6
     if (kobject.ko_type(chan_ko) != kobject.KOBJ_CHANNEL) { return abi.E_INVAL; }
     let is i64 as obj_ko = vma.fd_hold(cast(*vma.Aspace, asp), src_fd);
     if (obj_ko == 0) { return abi.E_BADF; }
+    // A ring copies into the memory of the process that made it: it stays there.
+    if (kobject.ko_type(obj_ko) == kobject.KOBJ_RING) { return abi.E_PERM; }
 
     kobject.ko_ref(obj_ko);
     let is i64 as rc = channel.chan_send_ko(kobject.ko_priv(chan_ko), obj_ko);
@@ -1892,7 +1895,9 @@ fn _spawn_child(tid as i64, parent as i64, sp as *abi.SpawnParams, pathbuf as *u
             let is i64 as label  = acts[ai * 2 + 0];
             let is i64 as src_fd = acts[ai * 2 + 1];
             // The reference fd_take hands us becomes the child's table entry.
-            let is i64 as ko = vma.fd_take(cast(*vma.Aspace, parent_asp), src_fd);
+            let is i64 as ko with mut = vma.fd_take(cast(*vma.Aspace, parent_asp), src_fd);
+            // A ring stays in the process that made it (ioring.cst): nothing given.
+            if (ko != 0 && kobject.ko_type(ko) == kobject.KOBJ_RING) { kobject.ko_unref(ko); ko = 0; }
             if (ko != 0) {
                 let is i64 as cfd = vma.fd_alloc(casp, ko);
                 if (cfd < 0) { kobject.ko_unref(ko); }   // no memory for the slot
@@ -2277,6 +2282,54 @@ fn install(nr as i64, fp as i64) as void {
     call(f, nr, fp);
 }
 
+// SYS_RING_CREATE(sq_entries, out_uptr) — an async ring (abi.cst, ioring.cst):
+// its shared memory mapped into the caller, RingInfo into out.
+fn sys_ring_create(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    if (b == 0) { return abi.E_FAULT; }
+    let is i64 as seg with mut = 0;
+    let is i64 as ko with mut = 0;
+    let is i64 as crc = ioring.create(asp, a, &seg, &ko);
+    if (crc != 0) { return crc; }
+    let is i64 as rw = vma.PROT_USER | vma.PROT_WRITE | vma.PROT_NX;
+    let is i64 as va = kobject.ko_mmap(seg, asp, 0, rw);
+    if (va < 0) { kobject.ko_unref(ko); return va; }
+    // The mapping holds the segment (its own reference), not the ring (see
+    // ioring.cst).
+    if (vma.attach_object(cast(*vma.Aspace, asp), va, seg) != 0) {
+        kobject.ko_unref(ko);
+        return abi.E_INVAL;
+    }
+    let is [6]i64 as info;
+    info[0] = va;
+    ioring.info_fill(ko, cast(*i64, &info[0]));
+    let is i64 as pml4 = thread.thr_aspace_pml4(tid);
+    if (userspace.copy_to_user(pml4, b, cast(*u8, &info[0]), abi.RING_INFO_WORDS * 8) != 0) {
+        vma.munmap(cast(*vma.Aspace, asp), va, info[5]);
+        kobject.ko_unref(ko);
+        return abi.E_FAULT;
+    }
+    let is i64 as fd = vma.fd_alloc(cast(*vma.Aspace, asp), ko);
+    if (fd < 0) {
+        vma.munmap(cast(*vma.Aspace, asp), va, info[5]);
+        kobject.ko_unref(ko);
+        return abi.E_MFILE;
+    }
+    return fd;
+}
+
+// SYS_RING_ENTER(ring_fd, to_submit, min_complete, timeout_ns).
+fn sys_ring_enter(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    let is i64 as asp = thread.thr_aspace_ptr(runq.current_tid());
+    if (asp == 0) { return abi.E_INVAL; }
+    let is i64 as ko = vma.fd_hold(cast(*vma.Aspace, asp), a);
+    if (ko == 0) { return abi.E_BADF; }
+    if (kobject.ko_type(ko) != kobject.KOBJ_RING) { return abi.E_INVAL; }
+    return ioring.enter(ko, asp, b, c, d);
+}
+
 fn install_all() as void {
     install(abi.SYS_KERN_INFO,       cast(i64, fn_ptr(sys_kern_info)));
     install(abi.SYS_TIME_NOW_NS,     cast(i64, fn_ptr(sys_time_now_ns)));
@@ -2292,6 +2345,8 @@ fn install_all() as void {
     install(abi.SYS_PROC_FOREGROUND, cast(i64, fn_ptr(sys_proc_foreground)));
     install(abi.SYS_SCHED_DEADLINE,  cast(i64, fn_ptr(sys_sched_deadline)));
     install(abi.SYS_SCHED_QOS,       cast(i64, fn_ptr(sys_sched_qos)));
+    install(abi.SYS_RING_CREATE,     cast(i64, fn_ptr(sys_ring_create)));
+    install(abi.SYS_RING_ENTER,      cast(i64, fn_ptr(sys_ring_enter)));
     install(abi.SYS_READ,            cast(i64, fn_ptr(sys_read)));
     install(abi.SYS_WRITE,           cast(i64, fn_ptr(sys_write)));
     install(abi.SYS_CLOSE,           cast(i64, fn_ptr(sys_close)));

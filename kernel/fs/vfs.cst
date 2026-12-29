@@ -1560,6 +1560,89 @@ fn file_op_write(priv as i64, buf as i64, n as i64) as i64 {
     return r;
 }
 
+// At `off`, the file's own position left where it was (an async ring's READ
+// and WRITE with an offset, ioring.cst). Each chunk swaps the position in and
+// back under fs_lock, so a read or write by position on the same file between
+// two chunks sees its own offset, never this one.
+fn file_pread(priv as i64, buf as i64, n as i64, off as i64) as i64 {
+    let is *VfsFile as f = cast(*VfsFile, priv);
+    if (off < 0) { return abi.E_INVAL; }
+    let is i64 as total with mut = 0;
+    while (total < n) {
+        let is i64 as want with mut = n - total;
+        if (want > READ_CHUNK) { want = READ_CHUNK; }
+        mutex.acquire(&fs_lock);
+        let is i64 as saved = f.offset;
+        f.offset = off + total;
+        let is i64 as r = read_inner(f, cast(*u8, buf + total), want);
+        f.offset = saved;
+        mutex.release(&fs_lock);
+        if (r < 0) {
+            if (total > 0) { return total; }
+            return err_to_abi(r);
+        }
+        total = total + r;
+        if (r < want) { return total; }
+    }
+    return total;
+}
+
+// A read that waits for nothing (an async ring's READ, tried before it goes to
+// a worker, as Linux's IOCB_NOWAIT): fs_lock only if it is free, the bytes only
+// out of the page cache, no write-behind to settle. abi.E_AGAIN whenever any of
+// that would have to wait — nothing then moved, the position included, so the
+// caller can hand the whole read to something that may wait. off -1 reads at
+// the file's position and moves it; off >= 0 reads there.
+fn file_read_nowait(priv as i64, buf as i64, n as i64, off as i64) as i64 {
+    let is *VfsFile as f = cast(*VfsFile, priv);
+    if (mutex.try_acquire(&fs_lock) == 0) { return abi.E_AGAIN; }
+    let is i64 as r = _read_nowait_locked(f, buf, n, off);
+    mutex.release(&fs_lock);
+    return r;
+}
+
+fn _read_nowait_locked(f as *VfsFile, buf as i64, n as i64, off as i64) as i64 {
+    if (cast(i64, f) == 0 || f.in_use == 0) { return err_to_abi(cast(i64, VFS_EBADF)); }
+    if (f.is_dir == 1)                       { return err_to_abi(cast(i64, VFS_EISDIR)); }
+    if ((f.flags & O_ACCMODE) == O_WRONLY)   { return err_to_abi(cast(i64, VFS_EBADF)); }
+    if (n <= 0) { return 0; }
+    if (wb_file != 0 || f.wb_err != 0) { return abi.E_AGAIN; }
+    let is i64 as pos with mut = off;
+    if (off < 0) { pos = f.offset; }
+    if (pos >= f.size) { return 0; }
+    let is i64 as to_read with mut = n;
+    if (pos + to_read > f.size) { to_read = f.size - pos; }
+    if (f.first_cluster < 2) { return abi.E_AGAIN; }
+    let is i64 as mnt = cast(i64, f.mount);
+    let is i64 as done with mut = 0;
+    while (done < to_read) {
+        let is i64 as p = pos + done;
+        let is i64 as idx = p / 4096;
+        let is i64 as in_off = p - idx * 4096;
+        let is i64 as k with mut = 4096 - in_off;
+        if (k > to_read - done) { k = to_read - done; }
+        let is i64 as got = pagecache.read(mnt, f.first_cluster, idx, in_off, cast(*u8, buf + done), k);
+        if (got == 0) { return abi.E_AGAIN; }
+        done = done + got;
+    }
+    if (off < 0) { f.offset = pos + done; }
+    return done;
+}
+
+fn file_pwrite(priv as i64, buf as i64, n as i64, off as i64) as i64 {
+    let is *VfsFile as f = cast(*VfsFile, priv);
+    if (off < 0) { return abi.E_INVAL; }
+    mutex.acquire(&fs_lock);
+    if (frozen != 0) { mutex.release(&fs_lock); return err_to_abi(cast(i64, VFS_EIO)); }
+    let is i64 as saved = f.offset;
+    f.offset = off;
+    let is i64 as r = write_inner(f, cast(*u8, buf), n);
+    f.offset = saved;
+    mutex.release(&fs_lock);
+    if (r < 0) { return err_to_abi(r); }
+    return r;
+}
+
 fn file_op_close(priv as i64) as i64 {
     let is i32 as r = close(cast(*VfsFile, priv));
     if (r != 0) { return err_to_abi(cast(i64, r)); }

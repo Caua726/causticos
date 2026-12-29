@@ -105,6 +105,75 @@ static void *stat_worker(void *arg) {
     return (void *)ok;
 }
 
+/* io_uring by hand: musl ships no <linux/io_uring.h>. The layouts are the
+ * kernel's ABI (include/uapi/linux/io_uring.h), unchanged since 5.1. */
+struct uring_sq_off { uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array, resv1; uint64_t user_addr; };
+struct uring_cq_off { uint32_t head, tail, ring_mask, ring_entries, overflow, cqes, flags, resv1; uint64_t user_addr; };
+struct uring_params {
+    uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_thread_idle, features, wq_fd, resv[3];
+    struct uring_sq_off sq_off;
+    struct uring_cq_off cq_off;
+};
+struct uring_sqe {
+    uint8_t opcode, flags; uint16_t ioprio; int32_t fd;
+    uint64_t off, addr; uint32_t len, rw_flags; uint64_t user_data;
+    uint16_t buf_index, personality; int32_t splice_fd_in; uint64_t pad[2];
+};
+struct uring_cqe { uint64_t user_data; int32_t res; uint32_t flags; };
+struct uring {
+    int fd;
+    unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
+    struct uring_sqe *sqes;
+    struct uring_cqe *cqes;
+    unsigned tail;
+};
+#define URING_OP_NOP 0
+#define URING_OP_READ 22
+static int uring_init(struct uring *u, unsigned entries) {
+    struct uring_params p;
+    memset(&p, 0, sizeof p);
+    u->fd = (int)syscall(425, entries, &p);              /* io_uring_setup */
+    if (u->fd < 0) return -1;
+    size_t sql = p.sq_off.array + p.sq_entries * 4, cql = p.cq_off.cqes + p.cq_entries * sizeof(struct uring_cqe);
+    size_t len = sql > cql ? sql : cql;                  /* IORING_FEAT_SINGLE_MMAP: one map for both */
+    char *sq = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd, 0);
+    void *sqes = mmap(0, p.sq_entries * sizeof(struct uring_sqe), PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_POPULATE, u->fd, 0x10000000);
+    if (sq == MAP_FAILED || sqes == MAP_FAILED) return -1;
+    u->sq_head = (unsigned *)(sq + p.sq_off.head);  u->sq_tail = (unsigned *)(sq + p.sq_off.tail);
+    u->sq_mask = (unsigned *)(sq + p.sq_off.ring_mask); u->sq_array = (unsigned *)(sq + p.sq_off.array);
+    u->cq_head = (unsigned *)(sq + p.cq_off.head);  u->cq_tail = (unsigned *)(sq + p.cq_off.tail);
+    u->cq_mask = (unsigned *)(sq + p.cq_off.ring_mask);
+    u->cqes = (struct uring_cqe *)(sq + p.cq_off.cqes);
+    u->sqes = sqes;
+    u->tail = *u->sq_tail;
+    return 0;
+}
+static void uring_prep(struct uring *u, int op, int fd, void *addr, unsigned len, uint64_t off, uint64_t ud) {
+    unsigned i = u->tail & *u->sq_mask;
+    struct uring_sqe *e = &u->sqes[i];
+    memset(e, 0, sizeof *e);
+    e->opcode = (uint8_t)op; e->fd = fd; e->addr = (uint64_t)(uintptr_t)addr; e->len = len; e->off = off; e->user_data = ud;
+    u->sq_array[i] = i;
+    u->tail++;
+}
+/* Submit what was prepped and wait for `n` completions; drain them. 0 or -1. */
+static int uring_batch(struct uring *u, unsigned n, int want) {
+    __atomic_store_n(u->sq_tail, u->tail, __ATOMIC_RELEASE);
+    if (syscall(426, u->fd, n, n, 1 /* GETEVENTS */, 0, 0) < 0) return -1;   /* io_uring_enter */
+    unsigned h = *u->cq_head, got = 0;
+    while (got < n) {
+        unsigned t = __atomic_load_n(u->cq_tail, __ATOMIC_ACQUIRE);
+        while (h != t && got < n) {
+            if (u->cqes[h & *u->cq_mask].res != want) return -1;
+            h++; got++;
+        }
+        if (got < n && syscall(426, u->fd, 0, n - got, 1, 0, 0) < 0) return -1;
+    }
+    __atomic_store_n(u->cq_head, h, __ATOMIC_RELEASE);
+    return 0;
+}
+
 static void make_pair(struct duplex *mine, struct duplex *peer) {
     int a[2], b[2];
     if (pipe(a) || pipe(b)) fail("pipe");
@@ -199,6 +268,33 @@ int main(int argc, char **argv) {
         }
         close(fd);
         report("read_4k", n);
+    }
+    {   // ring_nop and ring_read_4k: batches of 32 through io_uring
+        struct uring u;
+        if (uring_init(&u, 64)) fail("io_uring");
+        int64_t n = 64000;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t t0 = now_ns();
+            for (int64_t k = 0; k < n; k += 32) {
+                for (int j = 0; j < 32; j++) uring_prep(&u, URING_OP_NOP, -1, 0, 0, 0, (uint64_t)j);
+                if (uring_batch(&u, 32, 0)) fail("ring_nop");
+            }
+            samples[r] = (now_ns() - t0) / n;
+        }
+        report("ring_nop", n);
+        static char rb[32][FILE_BYTES];
+        int fd = open("/bench.dat", O_RDONLY);
+        n = 20000;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t t0 = now_ns();
+            for (int64_t k = 0; k < n; k += 32) {
+                for (int j = 0; j < 32; j++) uring_prep(&u, URING_OP_READ, fd, rb[j], FILE_BYTES, 0, (uint64_t)j);
+                if (uring_batch(&u, 32, FILE_BYTES)) fail("ring_read_4k");
+            }
+            samples[r] = (now_ns() - t0) / n;
+        }
+        close(fd);
+        report("ring_read_4k", n);
     }
     {   // stat
         struct stat st;

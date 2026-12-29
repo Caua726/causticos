@@ -1,0 +1,335 @@
+// ringtest — the async ring (kernel ipc/ioring.cst), as /init. Says
+// "ringtest: PASS" on the serial line, or "ringtest: FAIL <what>".
+//
+//   1. NOPs: a batch of 64 in one enter, every completion with its user_data.
+//   2. Files: reads by offset and by position, and a write by offset, through
+//      the kernel's I/O workers; the enter that submits them does not wait.
+//   3. A channel: a READ waits while it is empty and completes when the other
+//      end writes; a WRITE goes through.
+//   4. TIMEOUT completes after its time; POLL waits; CANCEL takes the POLL back
+//      (E_CANCELED); a CANCEL of nothing is E_NOENT.
+//   5. Wrong submissions: a bad fd, an offset on a stream, an unknown op.
+//   6. A full completion queue: what does not fit waits and comes later, in
+//      order.
+//   7. A ring cannot be sent; closing one with operations waiting is clean, and
+//      200 of them leave no pages behind.
+use "std/causticos/prog.cst" as prog;
+use "std/os/causticos.cst" as sys;
+use "../lib/ioring/ioring.cst" as ioring;
+
+let is [65536]u8 as fbuf with mut;
+let is [65536]u8 as rbuf with mut;
+
+fn say(t as *u8) as void { sys.write_serial(t, prog.slen(t)); return; }
+fn say_num(v as i64) as void {
+    let is i64 as x with mut = v;
+    if (x < 0) { sys.write_serial(cast(*u8, "-"), 1); x = 0 - x; }
+    if (x == 0) { sys.write_serial(cast(*u8, "0"), 1); return; }
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + (x % 10)); x = x / 10; }
+    sys.write_serial(cast(*u8, &b[i]), 24 - i);
+    return;
+}
+fn fail(what as *u8, got as i64) as i32 {
+    say("ringtest: FAIL "); say(what); say(" got="); say_num(got); say("\n");
+    return cast(i32, 1);
+}
+
+// The next completion, waiting for it if needed: 0, or -1 when none came.
+fn next(r as *ioring.Ring, c as *i64) as i64 {
+    if (ioring.peek(r, c) == 0) {
+        ioring.submit(r, 1, 2000000000);
+        if (ioring.peek(r, c) == 0) { return 0 - 1; }
+    }
+    ioring.seen(r);
+    return 0;
+}
+
+fn t_nop() as i32 {
+    let is ioring.Ring as r;
+    let is i64 as rc = ioring.init(&r, 64);
+    if (rc != 0) { return fail("init", rc); }
+    if (r.sq_entries != 64 || r.cq_entries != 128) { return fail("geometry", r.cq_entries); }
+    let is i64 as i with mut = 0;
+    while (i < 64) {
+        let is *i64 as e = ioring.sqe(&r);
+        if (cast(i64, e) == 0) { return fail("sqe", i); }
+        ioring.prep(e, ioring.NOP, 0, 0, 0, 0, 1000 + i, 0);
+        i = i + 1;
+    }
+    if (cast(i64, ioring.sqe(&r)) != 0) { return fail("a 65th sqe", 0); }
+    let is i64 as n = ioring.submit(&r, 64, 0 - 1);
+    if (n != 64) { return fail("nop taken", n); }
+    let is [2]i64 as c;
+    i = 0;
+    while (i < 64) {
+        if (ioring.peek(&r, &c[0]) == 0) { return fail("nop missing", i); }
+        if (c[0] != 1000 + i || c[1] != 0) { return fail("nop completion", c[0]); }
+        ioring.seen(&r);
+        i = i + 1;
+    }
+    if (ioring.peek(&r, &c[0]) != 0) { return fail("a 65th completion", c[0]); }
+    ioring.close(&r);
+    say("ringtest: nop OK\n");
+    return cast(i32, 0);
+}
+
+fn t_file() as i32 {
+    let is i64 as i with mut = 0;
+    while (i < 65536) { fbuf[i] = cast(u8, (i * 7 + 3) & 255); i = i + 1; }
+    let is i64 as fd = sys.open_write("/ring.dat");
+    if (fd < 0) { return fail("create", fd); }
+    if (sys.write(fd, cast(*u8, &fbuf[0]), 65536) != 65536) { return fail("write", 0); }
+    sys.close(fd);
+    let is i64 as rfd = syscall(9, "/ring.dat", 9, sys.O_RDWR);
+    if (rfd < 0) { return fail("open", rfd); }
+
+    let is ioring.Ring as r;
+    if (ioring.init(&r, 8) != 0) { return fail("init", 0); }
+    let is i64 as rb = cast(i64, &rbuf[0]);
+    // Four 16 KiB reads by offset, backwards, and one by position (from 0).
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb + 49152, 16384, 49152, 3, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb + 32768, 16384, 32768, 2, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb + 16384, 16384, 16384, 1, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb, 16384, 0 - 1, 0, 0);
+    let is i64 as n = ioring.submit(&r, 0, 0);
+    if (n != 4) { return fail("file taken", n); }
+    let is [2]i64 as c;
+    let is i64 as seen_mask with mut = 0;
+    i = 0;
+    while (i < 4) {
+        if (next(&r, &c[0]) != 0) { return fail("file completion missing", i); }
+        if (c[1] != 16384) { return fail("file read result", c[1]); }
+        seen_mask = seen_mask | (1 << c[0]);
+        i = i + 1;
+    }
+    if (seen_mask != 15) { return fail("file user_data", seen_mask); }
+    i = 0;
+    while (i < 65536) {
+        if (rbuf[i] != fbuf[i]) { return fail("file bytes at", i); }
+        i = i + 1;
+    }
+    // The read by position moved it to 16384; the ones by offset did not.
+    if (sys.lseek(rfd, 0, cast(i32, 1)) != 16384) { return fail("position", sys.lseek(rfd, 0, cast(i32, 1))); }
+    // A write by offset, read back by offset.
+    i = 0;
+    while (i < 4096) { rbuf[i] = cast(u8, 255 - (i & 255)); i = i + 1; }
+    ioring.prep(ioring.sqe(&r), ioring.WRITE, rfd, rb, 4096, 8192, 10, 0);
+    ioring.submit(&r, 1, 0 - 1);
+    if (next(&r, &c[0]) != 0 || c[0] != 10 || c[1] != 4096) { return fail("file write", c[1]); }
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb + 4096, 4096, 8192, 11, 0);
+    ioring.submit(&r, 1, 0 - 1);
+    if (next(&r, &c[0]) != 0 || c[0] != 11 || c[1] != 4096) { return fail("file read back", c[1]); }
+    i = 0;
+    while (i < 4096) {
+        if (rbuf[4096 + i] != cast(u8, 255 - (i & 255))) { return fail("written bytes at", i); }
+        i = i + 1;
+    }
+    // Reading past the end: short, then 0.
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb, 8192, 65536 - 100, 12, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, rfd, rb, 8192, 65536, 13, 0);
+    ioring.submit(&r, 2, 0 - 1);
+    if (next(&r, &c[0]) != 0) { return fail("eof", 0); }
+    let is [2]i64 as c2;
+    if (next(&r, &c2[0]) != 0) { return fail("eof 2", 0); }
+    if (c[0] == 12) { if (c[1] != 100 || c2[1] != 0) { return fail("eof results", c[1]); } }
+    else { if (c2[1] != 100 || c[1] != 0) { return fail("eof results", c2[1]); } }
+    ioring.close(&r);
+    sys.close(rfd);
+    say("ringtest: file OK\n");
+    return cast(i32, 0);
+}
+
+fn t_chan() as i32 {
+    let is [2]i64 as ch;
+    if (sys.channel_create(cast(*i64, &ch[0])) != 0) { return fail("channel", 0); }
+    let is ioring.Ring as r;
+    if (ioring.init(&r, 8) != 0) { return fail("init", 0); }
+    let is [16]u8 as b;
+    ioring.prep(ioring.sqe(&r), ioring.READ, ch[0], cast(i64, &b[0]), 16, 0 - 1, 77, 0);
+    if (ioring.submit(&r, 0, 0) != 1) { return fail("chan taken", 0); }
+    let is [2]i64 as c;
+    // Empty: waiting 20 ms gives nothing.
+    let is i64 as t0 = sys.time_ns();
+    let is i64 as w = ioring.submit(&r, 1, 20000000);
+    if (ioring.peek(&r, &c[0]) != 0) { return fail("read of an empty channel completed", c[1]); }
+    if (w != sys.E_AGAIN) { return fail("enter past its time", w); }
+    if (sys.time_ns() - t0 < 19000000) { return fail("enter did not wait", sys.time_ns() - t0); }
+    // The other end writes: the read completes with the bytes.
+    let is *u8 as msg = "hello ring";
+    sys.write(ch[1], msg, 10);
+    if (next(&r, &c[0]) != 0) { return fail("chan read never completed", 0); }
+    if (c[0] != 77 || c[1] != 10) { return fail("chan read result", c[1]); }
+    if (b[0] != cast(u8, 104) || b[9] != cast(u8, 103)) { return fail("chan bytes", 0); }
+    // A write through the ring, read the plain way.
+    ioring.prep(ioring.sqe(&r), ioring.WRITE, ch[0], cast(i64, msg), 5, 0 - 1, 78, 0);
+    ioring.submit(&r, 1, 0 - 1);
+    if (next(&r, &c[0]) != 0 || c[0] != 78 || c[1] != 5) { return fail("chan write", c[1]); }
+    let is [8]u8 as back;
+    if (sys.read(ch[1], cast(*u8, &back[0]), 8) != 5 || back[4] != cast(u8, 111)) { return fail("chan write bytes", 0); }
+    // The far end gone: a READ answers 0 at once.
+    sys.close(ch[1]);
+    ioring.prep(ioring.sqe(&r), ioring.READ, ch[0], cast(i64, &b[0]), 16, 0 - 1, 79, 0);
+    ioring.submit(&r, 1, 0 - 1);
+    if (next(&r, &c[0]) != 0 || c[0] != 79 || c[1] != 0) { return fail("chan eof", c[1]); }
+    ioring.close(&r);
+    sys.close(ch[0]);
+    say("ringtest: channel OK\n");
+    return cast(i32, 0);
+}
+
+fn t_timeout_cancel() as i32 {
+    let is [2]i64 as ch;
+    if (sys.channel_create(cast(*i64, &ch[0])) != 0) { return fail("channel", 0); }
+    let is ioring.Ring as r;
+    if (ioring.init(&r, 8) != 0) { return fail("init", 0); }
+    let is i64 as t0 = sys.time_ns();
+    ioring.prep(ioring.sqe(&r), ioring.POLL, ch[0], 0, sys.POLL_READABLE, 0, 50, 0);
+    ioring.prep(ioring.sqe(&r), ioring.TIMEOUT, 0, 0, 0, 30000000, 51, 0);
+    ioring.submit(&r, 1, 0 - 1);
+    let is [2]i64 as c;
+    if (next(&r, &c[0]) != 0) { return fail("timeout never", 0); }
+    if (c[0] != 51 || c[1] != 0) { return fail("first completion is the timeout", c[0]); }
+    if (sys.time_ns() - t0 < 29000000) { return fail("timeout early", sys.time_ns() - t0); }
+    // An absolute one, already past: at once.
+    ioring.prep(ioring.sqe(&r), ioring.TIMEOUT, 0, 0, 0, 1, 52, ioring.TIMEOUT_ABS);
+    ioring.prep(ioring.sqe(&r), ioring.CANCEL, 0, 50, 0, 0, 53, 0);
+    ioring.prep(ioring.sqe(&r), ioring.CANCEL, 0, 999, 0, 0, 54, 0);
+    ioring.submit(&r, 4, 0 - 1);
+    let is i64 as k with mut = 0;
+    let is i64 as got with mut = 0;
+    while (k < 4) {
+        if (next(&r, &c[0]) != 0) { return fail("cancel completions", k); }
+        if (c[0] == 50) { if (c[1] != ioring.E_CANCELED) { return fail("canceled poll", c[1]); } got = got | 1; }
+        else if (c[0] == 52) { if (c[1] != 0) { return fail("abs timeout", c[1]); } got = got | 2; }
+        else if (c[0] == 53) { if (c[1] != 0) { return fail("cancel", c[1]); } got = got | 4; }
+        else if (c[0] == 54) { if (c[1] != sys.E_NOENT) { return fail("cancel of nothing", c[1]); } got = got | 8; }
+        else { return fail("stray completion", c[0]); }
+        k = k + 1;
+    }
+    if (got != 15) { return fail("cancel set", got); }
+    // A POLL that something answers.
+    ioring.prep(ioring.sqe(&r), ioring.POLL, ch[0], 0, sys.POLL_READABLE, 0, 55, 0);
+    ioring.submit(&r, 0, 0);
+    sys.write(ch[1], "x", 1);
+    if (next(&r, &c[0]) != 0 || c[0] != 55 || (c[1] & sys.POLL_READABLE) == 0) { return fail("poll", c[1]); }
+    ioring.close(&r);
+    sys.close(ch[0]);
+    sys.close(ch[1]);
+    say("ringtest: timeout and cancel OK\n");
+    return cast(i32, 0);
+}
+
+fn t_errors() as i32 {
+    let is [2]i64 as ch;
+    sys.channel_create(cast(*i64, &ch[0]));
+    let is ioring.Ring as r;
+    if (ioring.init(&r, 8) != 0) { return fail("init", 0); }
+    let is [8]u8 as b;
+    ioring.prep(ioring.sqe(&r), ioring.READ, 4000, cast(i64, &b[0]), 8, 0 - 1, 60, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, ch[0], cast(i64, &b[0]), 8, 0, 61, 0);
+    ioring.prep(ioring.sqe(&r), 99, 0, 0, 0, 0, 62, 0);
+    ioring.prep(ioring.sqe(&r), ioring.READ, ch[0], cast(i64, &b[0]), 0 - 5, 0 - 1, 63, 0);
+    ioring.submit(&r, 4, 0 - 1);
+    let is [2]i64 as c;
+    let is i64 as k with mut = 0;
+    while (k < 4) {
+        if (next(&r, &c[0]) != 0) { return fail("error completions", k); }
+        if (c[0] == 60 && c[1] != sys.E_BADF) { return fail("bad fd", c[1]); }
+        if (c[0] == 61 && c[1] != sys.E_INVAL) { return fail("offset on a stream", c[1]); }
+        if (c[0] == 62 && c[1] != sys.E_INVAL) { return fail("unknown op", c[1]); }
+        if (c[0] == 63 && c[1] != sys.E_INVAL) { return fail("negative len", c[1]); }
+        k = k + 1;
+    }
+    // Not a ring.
+    let is i64 as e = syscall(ioring.SYS_RING_ENTER, ch[0], 0, 0, 0);
+    if (e != sys.E_INVAL) { return fail("enter on a channel", e); }
+    let is [6]i64 as info;
+    if (syscall(ioring.SYS_RING_CREATE, 6, cast(i64, &info[0])) != sys.E_INVAL) { return fail("6 entries", 0); }
+    if (syscall(ioring.SYS_RING_CREATE, 8192, cast(i64, &info[0])) != sys.E_INVAL) { return fail("8192 entries", 0); }
+    // A ring cannot leave its process.
+    if (sys.fd_send(ch[0], r.fd) != sys.E_PERM) { return fail("a ring was sent", 0); }
+    ioring.close(&r);
+    sys.close(ch[0]);
+    sys.close(ch[1]);
+    say("ringtest: errors OK\n");
+    return cast(i32, 0);
+}
+
+fn t_overflow() as i32 {
+    let is ioring.Ring as r;
+    if (ioring.init(&r, 2) != 0) { return fail("init", 0); }
+    // cq holds 4: three rounds of two NOPs make six; four in the queue, two wait.
+    let is i64 as round with mut = 0;
+    while (round < 3) {
+        ioring.prep(ioring.sqe(&r), ioring.NOP, 0, 0, 0, 0, round * 2, 0);
+        ioring.prep(ioring.sqe(&r), ioring.NOP, 0, 0, 0, 0, round * 2 + 1, 0);
+        let is i64 as n = ioring.submit(&r, 0, 0);
+        if (n != 2) { return fail("overflow taken", n); }
+        round = round + 1;
+    }
+    if (ioring.ready(&r) != 4) { return fail("queue holds", ioring.ready(&r)); }
+    let is *i64 as ovf = cast(*i64, r.base + ioring.OVERFLOW);
+    if (*ovf != 2) { return fail("waiting for room", *ovf); }
+    let is [2]i64 as c;
+    let is i64 as want with mut = 0;
+    while (want < 6) {
+        if (ioring.peek(&r, &c[0]) == 0) { ioring.submit(&r, 0, 0); }
+        if (ioring.peek(&r, &c[0]) == 0) { return fail("overflow lost", want); }
+        if (c[0] != want) { return fail("overflow order", c[0]); }
+        ioring.seen(&r);
+        want = want + 1;
+    }
+    ioring.close(&r);
+    say("ringtest: full queue OK\n");
+    return cast(i32, 0);
+}
+
+// Closed with a READ waiting on a channel, a TIMEOUT far away and file reads
+// on their way: everything let go, nothing left behind.
+fn t_close_busy() as i32 {
+    let is [2]i64 as ch;
+    sys.channel_create(cast(*i64, &ch[0]));
+    let is i64 as rfd = syscall(9, "/ring.dat", 9, sys.O_RDWR);
+    let is [4]i64 as mi;
+    let is i64 as before with mut = 0;
+    let is i64 as round with mut = 0;
+    while (round < 201) {
+        if (round == 1) { sys.sleep_ns(50000000); sys.mem_info(cast(*i64, &mi[0])); before = mi[1]; }
+        let is ioring.Ring as r;
+        if (ioring.init(&r, 8) != 0) { return fail("init", round); }
+        let is [16]u8 as b;
+        ioring.prep(ioring.sqe(&r), ioring.READ, ch[0], cast(i64, &b[0]), 16, 0 - 1, 1, 0);
+        ioring.prep(ioring.sqe(&r), ioring.TIMEOUT, 0, 0, 0, 1000000000000, 2, 0);
+        ioring.prep(ioring.sqe(&r), ioring.READ, rfd, cast(i64, &rbuf[0]), 65536, 0, 3, 0);
+        ioring.prep(ioring.sqe(&r), ioring.READ, rfd, cast(i64, &fbuf[0]), 65536, 0, 4, 0);
+        if (ioring.submit(&r, 0, 0) != 4) { return fail("busy taken", round); }
+        ioring.close(&r);
+        round = round + 1;
+    }
+    // 200 rings, each with its memory and its waiting work: a leak of one
+    // ring's pages each time would be hundreds of pages.
+    sys.sleep_ns(50000000);
+    sys.mem_info(cast(*i64, &mi[0]));
+    if (before - mi[1] > 32) { return fail("pages lost over 200 rings", before - mi[1]); }
+    sys.close(rfd);
+    sys.close(ch[0]);
+    sys.close(ch[1]);
+    say("ringtest: close with work waiting OK\n");
+    return cast(i32, 0);
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    say("ringtest: start\n");
+    if (t_nop() != 0) { return 1; }
+    if (t_file() != 0) { return 1; }
+    if (t_chan() != 0) { return 1; }
+    if (t_timeout_cancel() != 0) { return 1; }
+    if (t_errors() != 0) { return 1; }
+    if (t_overflow() != 0) { return 1; }
+    if (t_close_busy() != 0) { return 1; }
+    say("ringtest: PASS\n");
+    while (1 == 1) { sys.sleep_ns(1000000000); }
+    return cast(i32, 0);
+}

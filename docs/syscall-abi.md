@@ -114,6 +114,8 @@ whatever struct it fills.
 | 64 | `HW_NARROW` | hw_fd, mask | fd \| errno — a hardware key for part of the one at `hw_fd`, to hand a child: `mask` (bit `1 << class`) must be non-zero (`E_INVAL`) and lie inside the held key (`E_PERM`). A process may `DEV_OPEN` a class only while it holds a key covering it; the kernel makes one, covering every class (`HW_ALL`), and hands it to `/init` labelled `KEY_LABEL_HW` (12). Counting and describing devices needs no key |
 | 65 | `DIR_LIST` | fd, buf, cap | bytes \| 0 \| errno — the next entries of a directory opened with `OPEN`, as many as fit in `buf`, one record each: `rec_len`, `size`, `mtime` (Unix seconds, 0 = not recorded), `attr`, `is_dir`, `name_len`, `id` (i64 words, 56 bytes) then the name, a NUL and padding to 8. 0 once there are no more; `E_INVAL` for `cap` below 312 (`DIR_LIST_MIN`), `E_NOTDIR` for a file. Shares its place in the directory with `READDIR`. One call lists what took a `READDIR` and a `STATX` per entry |
 | 66 | `FILE_COPY` | src_fd, dst_fd, len | bytes \| 0 \| errno — up to `len` bytes (at most 16 MiB, `FILE_COPY_MAX`) copied by the kernel from `src_fd`'s offset to `dst_fd`'s, both moving on by what was copied; fewer at the source's end, 0 there. The bytes never pass through the caller. `E_INVAL` unless both are files and different open files; `E_BADF` for a source not open to read or a destination not open to write |
+| 77 | `RING_CREATE` | sq_entries, out | fd \| errno — an async ring: a submission queue of `sq_entries` (a power of two, at most 4096) and a completion queue of twice that, in memory mapped into the caller; `out` gets `RingInfo` (address, the two sizes, the arrays' offsets, bytes). Files, channels, the network, timers: every operation (`NOP`, `READ`, `WRITE` by offset or position, `POLL`, `TIMEOUT`, `CANCEL`) goes through the same queues. A ring stays in its process (`E_PERM` to send it). Layout and operations: `kernel/abi.cst` at `SYS_RING_CREATE`; the program side: `userspace/lib/ioring` |
+| 78 | `RING_ENTER` | fd, to_submit, min_complete, timeout_ns | taken \| errno — takes up to `to_submit` submissions, moves every waiting operation along, and returns once `min_complete` completions are in the queue (0: no wait) or `timeout_ns` passed (negative: none). An error only when it took nothing: `E_AGAIN` (the time passed, or no room for more in flight), `E_INTR` |
 
 **Pointers are user virtual addresses**; the kernel copies in/out and
 validates them (bad pointer → `E_FAULT`). All sizes/counts are bytes unless
@@ -230,6 +232,7 @@ Per-call notes:
 | | | | -19 | `E_NOEXEC` (spawn: not an image this system runs) |
 | | | | -20 | `E_2BIG` (spawn: more than `ARGV_MAX` of arguments) |
 | | | | -21 | `E_NOTEMPTY` (rmdir: the directory still has entries) |
+| | | | -22 | `E_CANCELED` (an async ring's operation taken back by `RING_CANCEL`) |
 
 ---
 

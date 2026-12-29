@@ -1,0 +1,814 @@
+// ioring.cst — KOBJ_RING: every operation through one queue pair in memory the
+// program and the kernel share (future.md §4.2; the layout and the operations
+// are in abi.cst at SYS_RING_CREATE).
+//
+// The program writes submissions into the shared array and makes one
+// SYS_RING_ENTER for all of them; completions come back in the other array,
+// read with no call at all. Under load a program queues hundreds of operations
+// and pays one entry into the kernel, not one per operation.
+//
+// Three ways an operation runs:
+//   - at once: NOP, CANCEL, anything that fails on its arguments;
+//   - when its object is ready: READ and WRITE on what can be empty or full
+//     (channel, network, keyboard...), POLL, and TIMEOUT when its time comes.
+//     These wait in the ring's `pend` list, in the order they came, and are
+//     moved along by SYS_RING_ENTER — the same readiness test SYS_POLL makes
+//     (kobject.ko_poll), the same park (sched.poll_park_keys on every waiting
+//     object's key), so an operation runs only when it will not block: what a
+//     read or write right after SYS_POLL would do;
+//   - on a kernel I/O worker: READ and WRITE on a file, which can sleep on the
+//     disk and on fs_lock. The program's thread is back in ring 3 while it
+//     runs. A READ the page cache can answer without waiting is answered
+//     inline instead (vfs.file_read_nowait), as Linux tries IOCB_NOWAIT first.
+//     IOWQ_WORKERS threads serve every ring; two operations on one file
+//     never run at once, so a file's own position moves in submission order.
+//
+// Memory the program shares is a segment (segment.cst) mapped into it; the
+// kernel reads and writes it through the direct map. The mapping holds the
+// segment, not the ring, so the ring's close — the only place it waits for
+// workers — runs from an fd being let go, never under the address space's
+// lock. A worker is not running in the program's address space; it copies
+// through that space's page table and the direct map (vma.copy_*_aspace),
+// which is why a ring never leaves the process that made it: the close waits
+// for every worker operation, and the process's fds close before its page
+// tables go (vma.aspace_destroy).
+//
+// Locks: `enter_mx` (a mutex) serialises SYS_RING_ENTER's taking and moving
+// along — never held across the park; `lk` (a spinlock) the operation slots,
+// the completion queue and the counts a worker touches; `iowq_lk` the worker
+// queue. Order: enter_mx, then iowq_lk, then lk.
+use "abi.cst" as abi;
+use "kobject.cst" as kobject;
+use "segment.cst" as segment;
+use "heap.cst" as heap;
+use "pmm.cst" as pmm;
+use "lock.cst" as lock;
+use "mutex.cst" as mutex;
+use "sched.cst" as sched;
+use "thread.cst" as thread;
+use "runq.cst" as runq;
+use "timer.cst" as timer;
+use "vma.cst" as vma;
+use "userspace.cst" as userspace;
+use "vfs.cst" as vfs;
+
+let is i64 as OP_FREE    with imut = 0;
+let is i64 as OP_PENDING with imut = 1;   // in pend: waits for its object, or its time
+let is i64 as OP_QUEUED  with imut = 2;   // on the worker queue
+let is i64 as OP_RUNNING with imut = 3;   // a worker has it
+let is i64 as OP_DONE    with imut = 4;   // finished; its completion waits for room
+
+let is i64 as STAGE with imut = 4096;     // the inline path's staging: the thread's io buffer
+
+// An operation the kernel holds from the moment it took its submission until
+// its completion is in the queue. All i64 (the mixed-width rule).
+struct RingOp {
+    state as i64;
+    op as i64;
+    ko as i64;          // the object, with a reference; 0 for none
+    addr as i64;
+    len as i64;
+    off as i64;
+    user_data as i64;
+    flags as i64;
+    res as i64;
+    deadline as i64;    // TIMEOUT
+    ring as i64;
+    qnext as i64;       // worker queue / overflow list link
+    idx as i64;
+    done as i64;        // bytes already moved before a worker took it
+}
+
+struct Ring {
+    seg_ko as i64;      // the shared memory (one reference, the ring's)
+    shm as i64;         // its kernel address
+    bytes as i64;
+    sq_entries as i64;
+    cq_entries as i64;
+    sq_head as i64;     // the kernel's own counts: what the program writes in
+    cq_tail as i64;     // the shared copies is never read back
+    asp as i64;         // the process it belongs to
+    pml4 as i64;
+    ops as i64;         // *RingOp [cq_entries]
+    free_stk as i64;    // *i64 [cq_entries]: free slot indices
+    free_n as i64;
+    pend as i64;        // *i64 [cq_entries]: OP_PENDING slots, in order
+    pend_n as i64;
+    keys as i64;        // *i64 [cq_entries + 1]: what a waiting enter parks on
+    ovf_head as i64;    // OP_DONE ops, oldest first
+    ovf_tail as i64;
+    ovf_n as i64;
+    inflight as i64;    // OP_QUEUED + OP_RUNNING
+    lk as lock.TicketLock;
+    enter_mx as mutex.Mutex;
+}
+
+let is kobject.KObjectOps as RING_OPS with mut;
+
+fn init() as void {
+    RING_OPS.poll     = fn_ptr(ring_poll);
+    RING_OPS.wait_key = fn_ptr(ring_wait_key);
+    RING_OPS.close    = fn_ptr(ring_close);
+}
+
+fn _w(r as *Ring, byte_off as i64) as *i64 { return cast(*i64, r.shm + byte_off); }
+
+fn _op(r as *Ring, idx as i64) as *RingOp {
+    return cast(*RingOp, r.ops + idx * sizeof(RingOp));
+}
+
+fn _is_pow2(n as i64) as i64 {
+    if (n <= 0) { return 0; }
+    if ((n & (n - 1)) != 0) { return 0; }
+    return 1;
+}
+
+// ============================================================
+// Create
+// ============================================================
+
+// A ring of sq_entries for the address space `asp`: 0 with its KObject in
+// *ko_out and its memory's segment in *seg_out (the caller maps it), or an
+// errno. (A KObject is a kernel address: negative as an i64, so it cannot share
+// the return value with an errno.)
+fn create(asp as i64, sq_entries as i64, seg_out as *i64, ko_out as *i64) as i64 {
+    if (_is_pow2(sq_entries) == 0 || sq_entries > abi.RING_ENTRIES_MAX) { return abi.E_INVAL; }
+    let is i64 as cq = sq_entries * 2;
+    let is i64 as bytes = abi.RING_SQ_OFF + sq_entries * abi.RING_SQE_WORDS * 8 + cq * abi.RING_CQE_WORDS * 8;
+    let is i64 as npages = (bytes + 4095) / 4096;
+    let is i64 as seg_ko = segment.seg_create(npages, 0);
+    if (seg_ko == 0) { return abi.E_NOMEM; }
+    let is *segment.SegPriv as sp = cast(*segment.SegPriv, kobject.ko_priv(seg_ko));
+
+    let is i64 as ra = heap.kmalloc(sizeof(Ring), pmm.ALLOC_ZERO);
+    let is i64 as opsa = heap.kmalloc(cq * sizeof(RingOp), pmm.ALLOC_ZERO);
+    let is i64 as fa = heap.kmalloc(cq * 8, 0);
+    let is i64 as pa = heap.kmalloc(cq * 8, 0);
+    let is i64 as ka = heap.kmalloc((cq + 1) * 8, 0);
+    if (ra == 0 || opsa == 0 || fa == 0 || pa == 0 || ka == 0) {
+        if (ra != 0) { heap.kfree(ra); }
+        if (opsa != 0) { heap.kfree(opsa); }
+        if (fa != 0) { heap.kfree(fa); }
+        if (pa != 0) { heap.kfree(pa); }
+        if (ka != 0) { heap.kfree(ka); }
+        kobject.ko_unref(seg_ko);
+        return abi.E_NOMEM;
+    }
+    let is *Ring as r = cast(*Ring, ra);
+    r.seg_ko = seg_ko;
+    r.shm = pmm.phys_to_virt(sp.frames);
+    r.bytes = npages * 4096;
+    r.sq_entries = sq_entries;
+    r.cq_entries = cq;
+    r.asp = asp;
+    let is *vma.Aspace as ap = cast(*vma.Aspace, asp);
+    r.pml4 = ap.pml4_phys;
+    r.ops = opsa;
+    r.free_stk = fa;
+    r.pend = pa;
+    r.keys = ka;
+    let is *i64 as fs = cast(*i64, fa);
+    let is i64 as i with mut = 0;
+    while (i < cq) {
+        let is *RingOp as o = _op(r, i);
+        o.idx = i;
+        o.ring = ra;
+        fs[i] = cq - 1 - i;              // slot 0 comes out first
+        i = i + 1;
+    }
+    r.free_n = cq;
+    mutex.name(&r.enter_mx, "ioring.enter", 12);
+    let is i64 as ko = kobject.ko_alloc(kobject.KOBJ_RING, &RING_OPS, ra);
+    if (ko == 0) {
+        heap.kfree(ka); heap.kfree(pa); heap.kfree(fa); heap.kfree(opsa); heap.kfree(ra);
+        kobject.ko_unref(seg_ko);
+        return abi.E_NOMEM;
+    }
+    *seg_out = seg_ko;
+    *ko_out = ko;
+    return 0;
+}
+
+fn info_fill(ko as i64, out as *i64) as void {
+    let is *Ring as r = cast(*Ring, kobject.ko_priv(ko));
+    out[1] = r.sq_entries;
+    out[2] = r.cq_entries;
+    out[3] = abi.RING_SQ_OFF;
+    out[4] = abi.RING_SQ_OFF + r.sq_entries * abi.RING_SQE_WORDS * 8;
+    out[5] = r.bytes;
+}
+
+// ============================================================
+// Completions
+// ============================================================
+
+// Room in the completion queue for one more. The program's head is read once;
+// one that makes no sense (ahead of the tail, or more than the queue behind it)
+// is treated as a full queue: the program broke its own ring.
+fn _cq_room(r as *Ring) as i64 {
+    let is i64 as uh = *_w(r, abi.RING_CQ_HEAD);
+    let is i64 as used = r.cq_tail - uh;
+    if (used < 0 || used >= r.cq_entries) { return 0; }
+    return 1;
+}
+
+// Into the queue; caller holds r.lk and has checked the room.
+fn _post_locked(r as *Ring, user_data as i64, res as i64) as void {
+    let is *i64 as e = cast(*i64, r.shm + abi.RING_SQ_OFF
+                                  + r.sq_entries * abi.RING_SQE_WORDS * 8
+                                  + (r.cq_tail & (r.cq_entries - 1)) * abi.RING_CQE_WORDS * 8);
+    e[0] = user_data;
+    e[1] = res;
+    asm("\n");                                  // the entry, then the tail that shows it
+    r.cq_tail = r.cq_tail + 1;
+    *_w(r, abi.RING_CQ_TAIL) = r.cq_tail;
+}
+
+fn _slot_free_locked(r as *Ring, o as *RingOp) as void {
+    o.state = OP_FREE;
+    o.ko = 0;
+    let is *i64 as fs = cast(*i64, r.free_stk);
+    fs[r.free_n] = o.idx;
+    r.free_n = r.free_n + 1;
+}
+
+// `o` is finished with `res`: its completion goes in the queue, or waits for
+// room behind the ones already waiting. Drops the object's reference. From
+// SYS_RING_ENTER and from a worker.
+fn complete(o as *RingOp, res as i64, was_worker as i64) as void {
+    let is *Ring as r = cast(*Ring, o.ring);
+    let is i64 as ko = o.ko;
+    o.ko = 0;
+    lock.acquire(&r.lk);
+    if (was_worker == 1) { r.inflight = r.inflight - 1; }
+    if (r.ovf_n == 0 && _cq_room(r) == 1) {
+        _post_locked(r, o.user_data, res);
+        _slot_free_locked(r, o);
+    } else {
+        o.state = OP_DONE;
+        o.res = res;
+        o.qnext = 0;
+        if (r.ovf_tail != 0) { let is *RingOp as t = cast(*RingOp, r.ovf_tail); t.qnext = cast(i64, o); }
+        else { r.ovf_head = cast(i64, o); }
+        r.ovf_tail = cast(i64, o);
+        r.ovf_n = r.ovf_n + 1;
+        *_w(r, abi.RING_OVERFLOW) = r.ovf_n;
+    }
+    lock.release(&r.lk);
+    if (ko != 0) { kobject.ko_unref(ko); }
+    sched.poll_wake_key(cast(i64, r));
+}
+
+// What waited for room, into the room there is now, oldest first.
+fn _flush_overflow(r as *Ring) as void {
+    if (r.ovf_n == 0) { return; }
+    lock.acquire(&r.lk);
+    while (r.ovf_n > 0 && _cq_room(r) == 1) {
+        let is *RingOp as o = cast(*RingOp, r.ovf_head);
+        r.ovf_head = o.qnext;
+        if (r.ovf_head == 0) { r.ovf_tail = 0; }
+        r.ovf_n = r.ovf_n - 1;
+        _post_locked(r, o.user_data, o.res);
+        _slot_free_locked(r, o);
+    }
+    *_w(r, abi.RING_OVERFLOW) = r.ovf_n;
+    lock.release(&r.lk);
+}
+
+fn _cq_ready(r as *Ring) as i64 {
+    let is i64 as n = r.cq_tail - *_w(r, abi.RING_CQ_HEAD);
+    if (n < 0 || n > r.cq_entries) { return 0; }
+    return n;
+}
+
+// ============================================================
+// Kernel I/O workers: file READ and WRITE
+// ============================================================
+
+let is i64 as IOWQ_WORKERS with imut = 2;
+let is i64 as IOWQ_BUF with imut = 65536;
+let is lock.TicketLock as iowq_lk with mut;
+let is i64 as iowq_head with mut = 0;
+let is i64 as iowq_tail with mut = 0;
+let is i64 as iowq_started with mut = 0;
+let is i64 as iowq_ids with mut = 0;
+let is [2]i64 as iowq_busy with mut;        // the object each worker has, 0 for none
+
+fn _iowq_key() as i64 { return cast(i64, &iowq_head); }
+
+fn _iowq_start() as void {
+    if (lock.load_word(&iowq_started) != 0) { return; }
+    lock.acquire(&iowq_lk);
+    let is i64 as go with mut = 0;
+    if (iowq_started == 0) { iowq_started = 1; go = 1; }
+    lock.release(&iowq_lk);
+    if (go == 0) { return; }
+    let is i64 as i with mut = 0;
+    while (i < IOWQ_WORKERS) {
+        sched.create_thread(cast(i64, fn_ptr(iowq_worker)), thread.QOS_NORMAL);
+        i = i + 1;
+    }
+}
+
+fn _iowq_push(o as *RingOp) as void {
+    lock.acquire(&iowq_lk);
+    o.qnext = 0;
+    o.state = OP_QUEUED;
+    if (iowq_tail != 0) { let is *RingOp as t = cast(*RingOp, iowq_tail); t.qnext = cast(i64, o); }
+    else { iowq_head = cast(i64, o); }
+    iowq_tail = cast(i64, o);
+    lock.release(&iowq_lk);
+    sched.poll_wake_key(_iowq_key());
+}
+
+// Out of the worker queue: prev is the one before it (0 for the head).
+// Caller holds iowq_lk.
+fn _iowq_unlink(prev as i64, o as *RingOp) as void {
+    if (prev == 0) { iowq_head = o.qnext; }
+    else { let is *RingOp as p = cast(*RingOp, prev); p.qnext = o.qnext; }
+    if (iowq_tail == cast(i64, o)) { iowq_tail = prev; }
+    o.qnext = 0;
+}
+
+fn _ko_busy_locked(ko as i64, me as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < IOWQ_WORKERS) {
+        if (i != me && iowq_busy[i] == ko) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _run_file(o as *RingOp, kbuf as i64) as i64 {
+    let is *Ring as r = cast(*Ring, o.ring);
+    let is i64 as priv = kobject.ko_priv(o.ko);
+    let is i64 as total with mut = o.done;
+    while (total < o.len) {
+        let is i64 as chunk with mut = o.len - total;
+        if (chunk > IOWQ_BUF) { chunk = IOWQ_BUF; }
+        let is i64 as got with mut = 0;
+        if (o.op == abi.RING_READ) {
+            if (o.off < 0) { got = kobject.ko_read(o.ko, kbuf, chunk); }
+            else { got = vfs.file_pread(priv, kbuf, chunk, o.off + total); }
+            if (got > 0 && vma.copy_to_aspace(cast(*vma.Aspace, r.asp), o.addr + total, cast(*u8, kbuf), got) != 0) {
+                got = abi.E_FAULT;
+            }
+        } else {
+            if (vma.copy_from_aspace(cast(*vma.Aspace, r.asp), cast(*u8, kbuf), o.addr + total, chunk) != 0) {
+                got = abi.E_FAULT;
+            } else if (o.off < 0) { got = kobject.ko_write(o.ko, kbuf, chunk); }
+            else { got = vfs.file_pwrite(priv, kbuf, chunk, o.off + total); }
+        }
+        if (got < 0) {
+            if (total > 0) { return total; }
+            return got;
+        }
+        total = total + got;
+        if (got < chunk) { return total; }
+    }
+    return total;
+}
+
+fn iowq_worker() as void {
+    let is i64 as me = lock.atomic_add(&iowq_ids, 1);
+    let is i64 as kbuf = heap.kmalloc(IOWQ_BUF, 0);
+    if (kbuf == 0) { pmm.panic("ioring: worker buffer", 21); }
+    let is [1]i64 as key;
+    key[0] = _iowq_key();
+    while (1 == 1) {
+        let is i64 as seq = sched.poll_seq_read();
+        lock.acquire(&iowq_lk);
+        let is i64 as prev with mut = 0;
+        let is i64 as cur with mut = iowq_head;
+        let is i64 as looking with mut = 1;
+        while (cur != 0 && looking == 1) {
+            let is *RingOp as c = cast(*RingOp, cur);
+            if (_ko_busy_locked(c.ko, me) == 1) { prev = cur; cur = c.qnext; }
+            else { looking = 0; }
+        }
+        if (cur != 0) {
+            let is *RingOp as o = cast(*RingOp, cur);
+            _iowq_unlink(prev, o);
+            o.state = OP_RUNNING;
+            iowq_busy[me] = o.ko;
+        }
+        lock.release(&iowq_lk);
+        if (cur == 0) {
+            sched.poll_park_keys(0, seq, cast(*i64, &key[0]), 1);
+        } else {
+            let is *RingOp as o2 = cast(*RingOp, cur);
+            let is i64 as res = _run_file(o2, kbuf);
+            lock.acquire(&iowq_lk);
+            iowq_busy[me] = 0;
+            let is i64 as more = iowq_head;
+            lock.release(&iowq_lk);
+            // One skipped for being this object's may be the other worker's now.
+            if (more != 0) { sched.poll_wake_key(_iowq_key()); }
+            complete(o2, res, 1);
+        }
+    }
+}
+
+// ============================================================
+// Operations that wait for their object or their time
+// ============================================================
+
+// READ or WRITE on what can be empty or full, once it is ready: 1 with *res
+// set when it is finished, 0 while it still waits.
+fn _try_rw(r as *Ring, o as *RingOp, kbuf as i64, res as *i64) as i64 {
+    let is i64 as want with mut = abi.POLL_READABLE;
+    if (o.op == abi.RING_WRITE) { want = abi.POLL_WRITABLE; }
+    let is i64 as st = kobject.ko_poll(o.ko);
+    if (st < 0) { *res = st; return 1; }
+    if ((st & (want | abi.POLL_CLOSED | abi.POLL_ERROR)) == 0) { return 0; }
+    let is i64 as total with mut = 0;
+    while (total < o.len) {
+        let is i64 as chunk with mut = o.len - total;
+        if (chunk > STAGE) { chunk = STAGE; }
+        let is i64 as got with mut = 0;
+        if (o.op == abi.RING_READ) {
+            got = kobject.ko_read(o.ko, kbuf, chunk);
+            if (got > 0 && userspace.copy_to_user(r.pml4, o.addr + total, cast(*u8, kbuf), got) != 0) {
+                got = abi.E_FAULT;
+            }
+        } else if (userspace.copy_from_user(r.pml4, cast(*u8, kbuf), o.addr + total, chunk) != 0) {
+            got = abi.E_FAULT;
+        } else {
+            got = kobject.ko_write(o.ko, kbuf, chunk);
+        }
+        if (got < 0) {
+            if (total == 0) { *res = got; } else { *res = total; }
+            return 1;
+        }
+        total = total + got;
+        if (got < chunk || got == 0) { *res = total; return 1; }
+        // More wanted: only while it is still ready, never into a wait.
+        if (total < o.len) {
+            let is i64 as st2 = kobject.ko_poll(o.ko);
+            if (st2 < 0 || (st2 & want) == 0) { *res = total; return 1; }
+        }
+    }
+    *res = total;
+    return 1;
+}
+
+// Move every waiting operation along, in order; the ones finished leave pend.
+// Fills r.keys with what the rest wait on and returns how many; *soonest gets
+// the earliest TIMEOUT (0 for none). Caller holds enter_mx.
+fn _progress(r as *Ring, soonest as *i64) as i64 {
+    let is i64 as kbuf = thread.thr_io_buf(runq.current_tid());
+    let is *i64 as pend = cast(*i64, r.pend);
+    let is *i64 as keys = cast(*i64, r.keys);
+    let is i64 as nk with mut = 0;
+    let is i64 as now = timer.current_time_ns();
+    *soonest = 0;
+    let is i64 as i with mut = 0;
+    let is i64 as kept with mut = 0;
+    while (i < r.pend_n) {
+        let is *RingOp as o = _op(r, pend[i]);
+        let is i64 as done with mut = 0;
+        let is i64 as res with mut = 0;
+        if (o.op == abi.RING_TIMEOUT) {
+            if (now >= o.deadline) { done = 1; }
+            else if (*soonest == 0 || o.deadline < *soonest) { *soonest = o.deadline; }
+        } else if (o.op == abi.RING_POLL) {
+            let is i64 as st = kobject.ko_poll(o.ko);
+            if (st < 0) { res = abi.POLL_ERROR; done = 1; }
+            else {
+                let is i64 as got = st & (o.len | abi.POLL_CLOSED | abi.POLL_ERROR);
+                if (got != 0) { res = got; done = 1; }
+            }
+        } else if (kbuf == 0) {
+            res = abi.E_NOMEM; done = 1;
+        } else {
+            done = _try_rw(r, o, kbuf, &res);
+        }
+        if (done == 1) {
+            complete(o, res, 0);
+        } else {
+            pend[kept] = pend[i];
+            kept = kept + 1;
+            if (o.ko != 0) { keys[nk] = kobject.ko_wait_key(o.ko); nk = nk + 1; }
+        }
+        i = i + 1;
+    }
+    r.pend_n = kept;
+    return nk;
+}
+
+// ============================================================
+// Taking submissions
+// ============================================================
+
+// READ on a file from the page cache, without waiting: 1 with *res when it is
+// finished, 0 when the rest needs a worker (o.done has what came already).
+fn _file_read_now(r as *Ring, o as *RingOp, res as *i64) as i64 {
+    let is i64 as kbuf = thread.thr_io_buf(runq.current_tid());
+    if (kbuf == 0) { return 0; }
+    let is i64 as priv = kobject.ko_priv(o.ko);
+    let is i64 as total with mut = 0;
+    while (total < o.len) {
+        let is i64 as chunk with mut = o.len - total;
+        if (chunk > STAGE) { chunk = STAGE; }
+        let is i64 as at with mut = 0 - 1;
+        if (o.off >= 0) { at = o.off + total; }
+        let is i64 as got = vfs.file_read_nowait(priv, kbuf, chunk, at);
+        if (got == abi.E_AGAIN) { o.done = total; return 0; }
+        if (got < 0) {
+            if (total > 0) { *res = total; } else { *res = got; }
+            return 1;
+        }
+        if (got > 0 && userspace.copy_to_user(r.pml4, o.addr + total, cast(*u8, kbuf), got) != 0) {
+            if (total > 0) { *res = total; } else { *res = abi.E_FAULT; }
+            return 1;
+        }
+        total = total + got;
+        if (got < chunk) { *res = total; return 1; }
+    }
+    *res = total;
+    return 1;
+}
+
+// A free slot, or 0.
+fn _slot_alloc(r as *Ring) as *RingOp {
+    lock.acquire(&r.lk);
+    if (r.free_n == 0) { lock.release(&r.lk); return cast(*RingOp, 0); }
+    r.free_n = r.free_n - 1;
+    let is *i64 as fs = cast(*i64, r.free_stk);
+    let is *RingOp as o = _op(r, fs[r.free_n]);
+    o.state = OP_PENDING;
+    lock.release(&r.lk);
+    return o;
+}
+
+fn _pend_add(r as *Ring, o as *RingOp) as void {
+    o.state = OP_PENDING;
+    let is *i64 as pend = cast(*i64, r.pend);
+    pend[r.pend_n] = o.idx;
+    r.pend_n = r.pend_n + 1;
+}
+
+// RING_CANCEL: the waiting operation with this user_data, out of pend or the
+// worker queue, completed E_CANCELED. 0 when found, E_NOENT when not.
+fn _cancel(r as *Ring, ud as i64) as i64 {
+    let is *i64 as pend = cast(*i64, r.pend);
+    let is i64 as i with mut = 0;
+    while (i < r.pend_n) {
+        let is *RingOp as o = _op(r, pend[i]);
+        if (o.user_data == ud) {
+            let is i64 as j with mut = i;
+            while (j + 1 < r.pend_n) { pend[j] = pend[j + 1]; j = j + 1; }
+            r.pend_n = r.pend_n - 1;
+            complete(o, abi.E_CANCELED, 0);
+            return 0;
+        }
+        i = i + 1;
+    }
+    lock.acquire(&iowq_lk);
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = iowq_head;
+    while (cur != 0) {
+        let is *RingOp as q = cast(*RingOp, cur);
+        if (q.ring == cast(i64, r) && q.user_data == ud) {
+            _iowq_unlink(prev, q);
+            lock.release(&iowq_lk);
+            complete(q, abi.E_CANCELED, 1);
+            return 0;
+        }
+        prev = cur;
+        cur = q.qnext;
+    }
+    lock.release(&iowq_lk);
+    return abi.E_NOENT;
+}
+
+// One submission, read into s[] already. Returns 1 when it was taken (it has a
+// slot now, or completed), 0 when there was no slot for it.
+fn _take(r as *Ring, s as *i64) as i64 {
+    let is *RingOp as o = _slot_alloc(r);
+    if (cast(i64, o) == 0) { return 0; }
+    o.op = s[0];
+    o.addr = s[2];
+    o.len = s[3];
+    o.off = s[4];
+    o.user_data = s[5];
+    o.flags = s[6];
+    o.ko = 0;
+    o.res = 0;
+    o.qnext = 0;
+    o.done = 0;
+    let is i64 as op = s[0];
+    if (op == abi.RING_NOP) { complete(o, 0, 0); return 1; }
+    if (op == abi.RING_CANCEL) { complete(o, _cancel(r, s[2]), 0); return 1; }
+    if (op == abi.RING_TIMEOUT) {
+        if (s[4] < 0) { complete(o, abi.E_INVAL, 0); return 1; }
+        if ((s[6] & abi.RING_TIMEOUT_ABS) != 0) { o.deadline = s[4]; }
+        else {
+            let is i64 as now = timer.current_time_ns();
+            o.deadline = now + s[4];
+            if (o.deadline < now) { o.deadline = 0x7FFFFFFFFFFFFFFF; }
+        }
+        _pend_add(r, o);
+        return 1;
+    }
+    if (op != abi.RING_READ && op != abi.RING_WRITE && op != abi.RING_POLL) {
+        complete(o, abi.E_INVAL, 0);
+        return 1;
+    }
+    let is i64 as ko = vma.fd_take(cast(*vma.Aspace, r.asp), s[1]);
+    if (ko == 0) { complete(o, abi.E_BADF, 0); return 1; }
+    o.ko = ko;
+    if (op == abi.RING_POLL) { _pend_add(r, o); return 1; }
+    if (o.len < 0) { complete(o, abi.E_INVAL, 0); return 1; }
+    let is i64 as kind = kobject.ko_type(ko);
+    if (o.off >= 0 && kind != kobject.KOBJ_FILE) { complete(o, abi.E_INVAL, 0); return 1; }
+    if (o.off < 0 && o.off != 0 - 1) { complete(o, abi.E_INVAL, 0); return 1; }
+    if (o.len == 0) { complete(o, 0, 0); return 1; }
+    if (kind == kobject.KOBJ_FILE) {
+        // A read the page cache can answer now is answered now, here, the way
+        // Linux tries IOCB_NOWAIT before its workers: handing it over would cost
+        // two switches for what takes a copy. Only with nothing of this ring's
+        // on a worker, so a file's operations still finish in order.
+        if (op == abi.RING_READ && lock.load_word(&r.inflight) == 0) {
+            let is i64 as res with mut = 0;
+            if (_file_read_now(r, o, &res) == 1) { complete(o, res, 0); return 1; }
+        }
+        lock.acquire(&r.lk);
+        r.inflight = r.inflight + 1;
+        lock.release(&r.lk);
+        _iowq_start();
+        _iowq_push(o);
+        return 1;
+    }
+    _pend_add(r, o);
+    return 1;
+}
+
+// ============================================================
+// SYS_RING_ENTER
+// ============================================================
+
+fn enter(ko as i64, asp as i64, to_submit as i64, min_complete as i64, timeout_ns as i64) as i64 {
+    let is *Ring as r = cast(*Ring, kobject.ko_priv(ko));
+    if (r.asp != asp) { return abi.E_PERM; }
+    if (to_submit < 0 || min_complete < 0) { return abi.E_INVAL; }
+    let is i64 as want with mut = min_complete;
+    if (want > r.cq_entries) { want = r.cq_entries; }
+    let is i64 as infinite with mut = 0;
+    let is i64 as deadline with mut = 0;
+    if (timeout_ns < 0) { infinite = 1; }
+    else {
+        let is i64 as now0 = timer.current_time_ns();
+        deadline = now0 + timeout_ns;
+        if (deadline < now0) { infinite = 1; }
+    }
+
+    mutex.acquire(&r.enter_mx);
+    // Take what is there, up to to_submit.
+    let is i64 as taken with mut = 0;
+    let is i64 as full with mut = 0;
+    let is i64 as utail = *_w(r, abi.RING_SQ_TAIL);
+    let is i64 as avail with mut = utail - r.sq_head;
+    if (avail < 0 || avail > r.sq_entries) {
+        mutex.release(&r.enter_mx);
+        return abi.E_INVAL;
+    }
+    if (avail > to_submit) { avail = to_submit; }
+    let is [8]i64 as s;
+    while (taken < avail && full == 0) {
+        let is *i64 as e = cast(*i64, r.shm + abi.RING_SQ_OFF
+                                + (r.sq_head & (r.sq_entries - 1)) * abi.RING_SQE_WORDS * 8);
+        let is i64 as k with mut = 0;
+        while (k < 8) { s[k] = e[k]; k = k + 1; }   // once, into our memory
+        if (_take(r, cast(*i64, &s[0])) == 0) { full = 1; }
+        else {
+            r.sq_head = r.sq_head + 1;
+            taken = taken + 1;
+        }
+    }
+    *_w(r, abi.RING_SQ_HEAD) = r.sq_head;
+    mutex.release(&r.enter_mx);
+
+    // Move along and wait. The wake counter is read before each look, as
+    // SYS_POLL does, so news landing during the look is not slept through.
+    let is i64 as rc with mut = taken;
+    while (1 == 1) {
+        let is i64 as seq = sched.poll_seq_read();
+        mutex.acquire(&r.enter_mx);
+        let is i64 as soonest with mut = 0;
+        let is i64 as nk = _progress(r, &soonest);
+        _flush_overflow(r);
+        let is i64 as ready = _cq_ready(r);
+        if (ready >= want) {
+            mutex.release(&r.enter_mx);
+            break;
+        }
+        let is *i64 as keys = cast(*i64, r.keys);
+        keys[nk] = cast(i64, r);                 // a worker's completion, another thread's
+        // The keys are this call's from here: the array is the ring's, and the
+        // next enter may refill it while this one sleeps. Park on a copy.
+        let is i64 as nkeys = nk + 1;
+        let is [32]i64 as ks;
+        let is i64 as kc with mut = cast(i64, &ks[0]);
+        let is i64 as kc_heap with mut = 0;
+        if (nkeys > 32) { kc = heap.kmalloc(nkeys * 8, 0); kc_heap = kc; }
+        if (kc != 0) {
+            let is *i64 as kcp = cast(*i64, kc);
+            let is i64 as q with mut = 0;
+            while (q < nkeys) { kcp[q] = keys[q]; q = q + 1; }
+        }
+        mutex.release(&r.enter_mx);
+        let is i64 as now = timer.current_time_ns();
+        if (infinite == 0 && now >= deadline) {
+            if (kc_heap != 0) { heap.kfree(kc_heap); }
+            if (taken == 0) { rc = abi.E_AGAIN; }
+            break;
+        }
+        let is i64 as park with mut = 0;
+        if (infinite == 0) { park = deadline; }
+        if (soonest != 0 && (park == 0 || soonest < park)) { park = soonest; }
+        if (kc != 0) {
+            sched.poll_park_keys(park, seq, cast(*i64, kc), nkeys);
+            if (kc_heap != 0) { heap.kfree(kc_heap); }
+        } else {
+            // No memory for the list: wait on the ring alone, briefly.
+            let is [1]i64 as one;
+            one[0] = cast(i64, r);
+            let is i64 as cap = now + 1000000;
+            if (park == 0 || cap < park) { park = cap; }
+            sched.poll_park_keys(park, seq, cast(*i64, &one[0]), 1);
+        }
+        if (sched.kill_requested() != 0) {
+            if (taken == 0) { rc = abi.E_INTR; }
+            break;
+        }
+    }
+    if (full == 1 && taken == 0 && rc >= 0) { rc = abi.E_AGAIN; }
+    return rc;
+}
+
+// ============================================================
+// The KObject
+// ============================================================
+
+fn ring_poll(priv as i64) as i64 {
+    let is *Ring as r = cast(*Ring, priv);
+    if (_cq_ready(r) > 0 || r.ovf_n > 0) { return abi.POLL_READABLE; }
+    return 0;
+}
+
+fn ring_wait_key(priv as i64) as i64 { return priv; }
+
+// The last fd let go: what waits is dropped, what a worker runs is waited for
+// (it copies into this process's memory), then everything is freed.
+fn ring_close(priv as i64) as i64 {
+    let is *Ring as r = cast(*Ring, priv);
+    // Off the worker queue: nobody will run them.
+    lock.acquire(&iowq_lk);
+    let is i64 as prev with mut = 0;
+    let is i64 as cur with mut = iowq_head;
+    let is i64 as dropped with mut = 0;
+    while (cur != 0) {
+        let is *RingOp as q = cast(*RingOp, cur);
+        let is i64 as nx = q.qnext;
+        if (q.ring == priv) {
+            _iowq_unlink(prev, q);
+            q.qnext = dropped;
+            dropped = cur;
+        } else {
+            prev = cur;
+        }
+        cur = nx;
+    }
+    lock.release(&iowq_lk);
+    while (dropped != 0) {
+        let is *RingOp as d = cast(*RingOp, dropped);
+        dropped = d.qnext;
+        if (d.ko != 0) { kobject.ko_unref(d.ko); d.ko = 0; }
+        lock.acquire(&r.lk);
+        r.inflight = r.inflight - 1;
+        lock.release(&r.lk);
+    }
+    // What a worker has: it finishes (a disk operation, bounded), and says so.
+    let is [1]i64 as key;
+    key[0] = priv;
+    while (lock.load_word(&r.inflight) > 0) {
+        let is i64 as seq = sched.poll_seq_read();
+        if (lock.load_word(&r.inflight) == 0) { break; }
+        sched.poll_park_keys(timer.current_time_ns() + 10000000, seq, cast(*i64, &key[0]), 1);
+    }
+    let is *i64 as pend = cast(*i64, r.pend);
+    let is i64 as i with mut = 0;
+    while (i < r.pend_n) {
+        let is *RingOp as o = _op(r, pend[i]);
+        if (o.ko != 0) { kobject.ko_unref(o.ko); o.ko = 0; }
+        i = i + 1;
+    }
+    kobject.ko_unref(r.seg_ko);
+    heap.kfree(r.keys);
+    heap.kfree(r.pend);
+    heap.kfree(r.free_stk);
+    heap.kfree(r.ops);
+    heap.kfree(priv);
+    return abi.E_OK;
+}
