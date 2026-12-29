@@ -295,15 +295,24 @@ fn create_user_thread_ex(kentry as i64, band as i64, aspace_pml4 as i64,
     let is i64 as fpu_addr = heap.kpool_alloc_ensure(cast(i64, &thread.fpu_pool), thread.FPU_STATE_SIZE, 1);
     if (fpu_addr != 0) { fpu.fpu_area_init(fpu_addr); }
 
-    let is i64 as w = qos.band_weight(band);
-    let is i64 as mvrt = qos.place_vruntime(home_cpu, band, tid, 1);
+    // A normal thread of the foreground process starts in its band (read
+    // here, under the home cpu's lock: see qos.foreground_follow).
+    let is i64 as tband with mut = band;
+    let is i64 as boost with mut = 0;
+    if (band == thread.QOS_NORMAL && process_ptr != 0
+        && (proc.proc_flags(process_ptr) & proc.FLAG_FOREGROUND) != 0) {
+        tband = thread.QOS_ACTIVE;
+        boost = 1;
+    }
+    let is i64 as w = qos.band_weight(tband);
+    let is i64 as mvrt = qos.place_vruntime(home_cpu, tband, tid, 1);
     let is i64 as vd = mvrt + (thread.DEFAULT_SLICE_NS * thread.BASE_WEIGHT / w);
     let is i64 as now = timer.current_time_ns();
 
     thread.thr_set(tid, 0, tid);
     thread.thr_set(tid, 8, thread.THREAD_RUNNABLE);
     thread.thr_set(tid, 16, thread.SCHED_CLASS_QOS);
-    thread.thr_set(tid, 24, band);
+    thread.thr_set(tid, 24, tband);
     thread.thr_set(tid, 32, w);
     thread.thr_set(tid, 40, thread.DEFAULT_SLICE_NS);
     thread.thr_set(tid, 48, mvrt);
@@ -315,7 +324,7 @@ fn create_user_thread_ex(kentry as i64, band as i64, aspace_pml4 as i64,
     thread.thr_set(tid, 104, 0 - 1);
     thread.thr_set(tid, 112, 0);
     thread.thr_set(tid, 192, now);
-    thread.thr_set(tid, 216, band);
+    thread.thr_set(tid, 216, tband);
     thread.thr_set(tid, 240, fpu_addr);
     thread.thr_set(tid, 256, home_cpu);
     thread.thr_set(tid, 280, aspace_pml4);   // user aspace
@@ -325,6 +334,7 @@ fn create_user_thread_ex(kentry as i64, band as i64, aspace_pml4 as i64,
     thread.thr_set(tid, 248, process_ptr);   // owning Process (0 for none)
     proc.thread_attached(process_ptr);       // counted until the reaper frees it
     thread.thr_set(tid, 312, stack_base);  // kstack VA — kvunmap'd by the reaper
+    thread.thr_set(tid, thread.THR_FG_BOOST, boost);
     // Suspended: created but parked. The state line above set RUNNABLE;
     // override to SUSPENDED and skip the runqueue insert. proc_start /
     // make_runnable enqueues it once the child's fd table is set up.
@@ -333,7 +343,7 @@ fn create_user_thread_ex(kentry as i64, band as i64, aspace_pml4 as i64,
     lock.atomic_add(&thread.thread_count, 1);
 
     if (suspended == 0) {
-        runq.runlist_insert(home_cpu, band, tid);
+        runq.runlist_insert(home_cpu, tband, tid);
         runq.set_nr_running(home_cpu, runq.nr_running(home_cpu) + 1);
         let is *smp.PerCpu as hpc = smp.get_per_cpu(home_cpu);
         if (cast(i64, hpc) != 0) { hpc.need_resched = 1; }
@@ -871,6 +881,7 @@ fn wake_locked(tid as i64, cpu as i64) as i64 {
     tp[8 / 8] = thread.THREAD_RUNNABLE;
 
     if (tp[16 / 8] == thread.SCHED_CLASS_DEADLINE) {
+        qos.dl_wake(tid);
         runq.dl_insert(cpu, tid);
     } else {
         runq.runlist_insert(cpu, band, tid);
@@ -1502,8 +1513,27 @@ fn pick_next(cpu as i64) as i64 {
         let is i64 as dl = pick_next_deadline(cpu);
         if (dl >= 0) { return dl; }
     }
+    // The bands above NORMAL, past their share of this window (qos.hi_spent),
+    // let the bands below run first — if any of them has a thread waiting.
     let is i64 as b with mut = 0;
+    if (qos.hi_spent(cpu, timer.current_time_ns()) == 1) {
+        let is i64 as lb with mut = thread.QOS_NORMAL;
+        while (lb < thread.NUM_QOS_BANDS) {
+            if (runq.band_count(cpu, lb) > 0) { b = thread.QOS_NORMAL; lb = thread.NUM_QOS_BANDS; }
+            lb = lb + 1;
+        }
+    }
+    let is i64 as first = b;
     while (b < thread.NUM_QOS_BANDS) {
+        if (runq.band_count(cpu, b) > 0) {
+            let is i64 as tid = pick_next_in_band(cpu, b);
+            if (tid >= 0) { return tid; }
+        }
+        b = b + 1;
+    }
+    // Held back and then nothing below after all: the upper bands run.
+    b = 0;
+    while (b < first) {
         if (runq.band_count(cpu, b) > 0) {
             let is i64 as tid = pick_next_in_band(cpu, b);
             if (tid >= 0) { return tid; }
@@ -1525,6 +1555,7 @@ fn account_runtime(cpu as i64, tid as i64, elapsed_ns as i64) as void {
         qos.update_vruntime(cpu, tid, elapsed_ns);
         qos.qos_budget_check(cpu, tid, elapsed_ns);
         qos.update_band_min_vruntime(cpu, thread.thr_band(tid));
+        if (thread.thr_band(tid) < thread.QOS_NORMAL) { qos.hi_charge(cpu, timer.current_time_ns(), elapsed_ns); }
     }
 }
 
@@ -1617,6 +1648,7 @@ fn schedule() as void {
     // idle_fn frees it after the switch. Link via the now-free offset 96.
     if (prev >= 0) {
         if (thread.thr_state(prev) == thread.THREAD_DEAD) {
+            qos.dl_forget(cpu, prev);
             thread.thr_set(prev, 96, runq.cpu_reap_head(cpu));
             runq.set_cpu_reap_head(cpu, prev);
         }
@@ -1825,10 +1857,22 @@ fn on_timer_tick() as void {
         if (steal_work() != 0) { smp.this_cpu_set_need_resched(1); }
     }
 
+    // Deadline threads out of budget on this cpu: program_next_tick armed this
+    // tick for the first one's next period, and schedule() is what gives the
+    // budget back. They are not in nr_running while they wait — an idle cpu
+    // used to see nothing to do here and leave them throttled for good.
+    if (qos.dlt_heads[cpu] != 0) { smp.this_cpu_set_need_resched(1); }
+
     if (runq.current_tid() >= 0) {
-        if (thread.thr_class(runq.current_tid()) == thread.SCHED_CLASS_IDLE) {
+        let is i64 as cur = runq.current_tid();
+        if (thread.thr_class(cur) == thread.SCHED_CLASS_IDLE) {
             if (runq.nr_running(cpu) > 0) { smp.this_cpu_set_need_resched(1); }
             return;
+        }
+        // A deadline thread at the end of its budget: schedule() charges it
+        // and throttles it (dl_account) — at the budget, not a quantum later.
+        if (thread.thr_class(cur) == thread.SCHED_CLASS_DEADLINE && elapsed >= thread.thr_dl_budget(cur)) {
+            smp.this_cpu_set_need_resched(1);
         }
     }
 
@@ -1846,12 +1890,14 @@ fn program_next_tick(cpu as i64) as void {
 
     let is i64 as now = timer.current_time_ns();
     let is i64 as next_event with mut = now + thread.quantum_ns;
+    let is i64 as dl_ev with mut = 0;
 
     if (runq.dl_count(cpu) > 0) {
         let is i64 as lm = rb.rb_leftmost(runq.dl_root(cpu));
         if (lm != 0) {
             let is i64 as dl = rb.nd_key(lm);
             if (dl < next_event) { next_event = dl; }
+            dl_ev = dl;
         }
     }
 
@@ -1862,15 +1908,36 @@ fn program_next_tick(cpu as i64) as void {
         t = thread.thr_get(tid, thread.THR_DLT_NEXT);
         let is i64 as replenish_at = thread.thr_get(tid, 168) + thread.thr_get(tid, 144);
         if (replenish_at < next_event) { next_event = replenish_at; }
+        if (dl_ev == 0 || replenish_at < dl_ev) { dl_ev = replenish_at; }
     }
 
+    // A deadline thread about to run: the tick at the end of its budget, so it
+    // is held to its reservation and not to the next quantum.
+    let is i64 as cur = runq.current_tid();
+    let is i64 as budget_end with mut = 0;
+    if (cur >= 0 && thread.thr_class(cur) == thread.SCHED_CLASS_DEADLINE) {
+        budget_end = runq.current_start_ns() + thread.thr_dl_budget(cur);
+        if (budget_end < next_event) { next_event = budget_end; }
+        if (dl_ev == 0 || budget_end < dl_ev) { dl_ev = budget_end; }
+    }
+    if (cpu >= 0 && cpu < 16) { dl_event_at[cpu] = dl_ev; }
+
     let is i64 as delta with mut = next_event - now;
-    if (delta < thread.MIN_QUANTUM_NS) { delta = thread.MIN_QUANTUM_NS; }
+    if (delta < thread.MIN_QUANTUM_NS && budget_end == 0) { delta = thread.MIN_QUANTUM_NS; }
     arm_tick(cpu, now, sleeper_cap_ns(cpu, now, delta));
 }
 
 // When this cpu's LAPIC timer is set to fire (absolute ns); 0 = not known.
 let is [16]i64 as tick_armed_at;
+
+// This cpu's next deadline-class event (absolute ns, 0 = none): the running
+// deadline thread's budget running out, a throttled one's next period, the
+// earliest queued deadline. Written by program_next_tick under the cpu's lock;
+// read by irq_rearm_ns, which re-arms the timer from the tick without that
+// lock — and used to re-arm a plain quantum, so a tick that came early for
+// anything else (a sleeper) pushed the budget's end a quantum away: a 2 ms
+// reservation ran 5, and a throttled thread waited a quantum past its period.
+let is [16]i64 as dl_event_at;
 
 // The LAPIC count the timer is programmed with clamps to 50 µs (lapic.cst).
 fn _tick_target(now as i64, delta as i64) as i64 {
@@ -1920,7 +1987,11 @@ fn irq_rearm_ns() as i64 {
     if (sched_active == 0) { return thread.quantum_ns; }
     let is i64 as cpu = runq.this_cpu();
     let is i64 as now = timer.current_time_ns();
-    let is i64 as d = sleeper_cap_ns(cpu, now, thread.quantum_ns);
+    let is i64 as d with mut = sleeper_cap_ns(cpu, now, thread.quantum_ns);
+    if (cpu >= 0 && cpu < 16) {
+        let is i64 as e = dl_event_at[cpu];
+        if (e > now && e - now < d) { d = e - now; }
+    }
     // The caller programs the timer with d: record when it will fire.
     if (cpu >= 0 && cpu < 16) { tick_armed_at[cpu] = _tick_target(now, d); }
     return d;
@@ -2359,7 +2430,11 @@ fn init() as void {
         }
         runq.bb_set(ci, 0, 0, 20);  runq.bb_set(ci, 0, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 0, 2, 5); runq.bb_set(ci, 0, 3, 3);
         runq.bb_set(ci, 1, 0, 70);  runq.bb_set(ci, 1, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 1, 2, 5); runq.bb_set(ci, 1, 3, 3);
-        runq.bb_set(ci, 2, 0, 100); runq.bb_set(ci, 2, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 2, 2, 0); runq.bb_set(ci, 2, 3, 0);
+        // ACTIVE is the foreground's (SYS_PROC_FOREGROUND): ahead of NORMAL
+        // while it answers the user, which takes bursts. Past 80% of the cpu for
+        // two windows running it is doing bulk work — a build in the focused
+        // terminal — and shares NORMAL with the rest until it calms down.
+        runq.bb_set(ci, 2, 0, 80);  runq.bb_set(ci, 2, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 2, 2, 3); runq.bb_set(ci, 2, 3, 2);
         runq.bb_set(ci, 3, 0, 100); runq.bb_set(ci, 3, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 3, 2, 0); runq.bb_set(ci, 3, 3, 0);
         runq.bb_set(ci, 4, 0, 100); runq.bb_set(ci, 4, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 4, 2, 0); runq.bb_set(ci, 4, 3, 0);
         runq.bb_set(ci, 5, 0, 100); runq.bb_set(ci, 5, 1, thread.QOS_WINDOW_NS); runq.bb_set(ci, 5, 2, 0); runq.bb_set(ci, 5, 3, 0);

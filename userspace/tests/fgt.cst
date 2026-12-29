@@ -1,0 +1,379 @@
+// fgt — the scheduler is told what matters: the foreground (SYS_PROC_FOREGROUND),
+// a band of one's own (SYS_SCHED_QOS) and a cpu reservation (SYS_SCHED_DEADLINE).
+//
+// Shares are measured, not looked up: spinner processes count loop turns in a
+// shared segment between two instants, and the counts are compared with each
+// other in the same run. A loaded host still takes the cpu from the whole
+// machine at moments of its choosing — it can only spoil a measurement, never
+// improve one — so each timed case has three tries and passes on one: a
+// scheduler that is wrong fails all three.
+//   - no foreground: the candidate gets about what the others get;
+//   - the candidate in the foreground: well over the others' average, and the
+//     others still run; the foreground moved to another one halfway: the two
+//     swap;
+//   - a process in the foreground starts a spinner: it is in the foreground too;
+//   - a process given no key is refused all three, and may still go down;
+//   - a reservation: refused when it does not make sense or does not fit, held
+//     to its share (CBS) and had in full when its band is crowded, given back.
+use "std/causticos/prog.cst" as prog;
+use "std/os/causticos.cst" as sys;
+
+let is i64 as KEY_SEG with imut = 100;
+let is i64 as KEY_GO  with imut = 101;
+
+// The segment: [0] start, [1] middle, [2] end (ns, sys.time_ns); then per
+// spinner i, [8 + i] its count at the middle and [40 + i] at the end.
+let is i64 as SLOT_MID with imut = 8;
+let is i64 as SLOT_END with imut = 40;
+let is i64 as MAXSP with imut = 24;
+
+let is i64 as fails with mut = 0;
+let is i64 as checks with mut = 0;
+
+fn say(t as *u8) as void {
+    prog.outs(t);
+    sys.write_serial(t, prog.slen(t));
+    return;
+}
+
+fn say_num(v as i64) as void {
+    prog.out_num(v);
+    let is i64 as x with mut = v;
+    if (x < 0) { sys.write_serial(cast(*u8, "-"), 1); x = 0 - x; }
+    if (x == 0) { sys.write_serial(cast(*u8, "0"), 1); return; }
+    let is [24]u8 as b;
+    let is i64 as i with mut = 24;
+    while (x > 0) { i = i - 1; b[i] = cast(u8, 48 + (x % 10)); x = x / 10; }
+    sys.write_serial(cast(*u8, &b[i]), 24 - i);
+    return;
+}
+
+fn check(name as *u8, ok as i64) as void {
+    checks = checks + 1;
+    if (ok == 1) { say("  ok   "); } else { say("  FAIL "); fails = fails + 1; }
+    say(name);
+    say("\n");
+    return;
+}
+
+fn self_path() as *u8 {
+    let is [4]i64 as st;
+    if (sys.stat("/fgt.cse", cast(*u8, &st[0])) == 0) { return "/fgt.cse"; }
+    return "/init.cse";
+}
+
+// The number after the role letter of argv[1].
+fn arg_num(r as *u8) as i64 {
+    let is i64 as v with mut = 0;
+    let is i64 as i with mut = 1;
+    while (r[i] >= cast(u8, 48) && r[i] <= cast(u8, 57)) { v = v * 10 + cast(i64, r[i]) - 48; i = i + 1; }
+    return v;
+}
+
+// ---- the children ----
+
+// Spinner i: count loop turns from the start to the end, writing the count at
+// the middle and at the end. A spinner kept off the cpu counts nothing then.
+fn spinner(i as i64) as i32 {
+    let is i64 as seg = sys.key(KEY_SEG);
+    if (seg < 0) { return cast(i32, 3); }
+    let is i64 as base = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg);
+    if (base < 0) { return cast(i32, 4); }
+    let is *i64 as w = cast(*i64, base);
+    let is i64 as t0 = w[0];
+    let is i64 as tm = w[1];
+    let is i64 as t1 = w[2];
+    while (sys.time_ns() < t0) { }
+    let is i64 as n with mut = 0;
+    let is i64 as now with mut = sys.time_ns();
+    let is i64 as mid_done with mut = 0;
+    while (now < t1) {
+        let is i64 as k with mut = 0;
+        while (k < 2000) { k = k + 1; }
+        n = n + 1;
+        now = sys.time_ns();
+        if (mid_done == 0 && now >= tm) { w[SLOT_MID + i] = n; mid_done = 1; }
+    }
+    if (mid_done == 0) { w[SLOT_MID + i] = n; }
+    w[SLOT_END + i] = n;
+    return cast(i32, 0);
+}
+
+fn spawn_role(role as *u8, seg as i64, go as i64) as i64 {
+    let is [4]i64 as acts;
+    let is i64 as na with mut = 0;
+    if (seg >= 0) { acts[0] = KEY_SEG; acts[1] = seg; na = 1; }
+    if (go >= 0) { acts[na * 2] = KEY_GO; acts[na * 2 + 1] = go; na = na + 1; }
+    let is [4]i64 as av;
+    av[0] = cast(i64, "fgt"); av[1] = 3;
+    av[2] = cast(i64, role); av[3] = prog.slen(role);
+    return sys.spawn_path(self_path(), cast(*u8, &acts[0]), na, cast(*u8, &av[0]), 2);
+}
+
+// "p<i>": wait for a byte on KEY_GO, then start spinner i and wait for it — so
+// the spinner is started by a process that is already in the foreground.
+fn starter(i as i64) as i32 {
+    let is i64 as go = sys.key(KEY_GO);
+    let is i64 as seg = sys.key(KEY_SEG);
+    if (go < 0 || seg < 0) { return cast(i32, 3); }
+    let is [1]u8 as b;
+    if (sys.read(go, cast(*u8, &b[0]), 1) != 1) { return cast(i32, 4); }
+    let is [8]u8 as role;
+    role[0] = cast(u8, 115);
+    role[1] = cast(u8, 48 + i / 10); role[2] = cast(u8, 48 + i % 10); role[3] = cast(u8, 0);
+    let is i64 as pid = spawn_role(cast(*u8, &role[0]), seg, 0 - 1);
+    if (pid < 0) { return cast(i32, 5); }
+    let is i64 as st with mut = 0;
+    return cast(i32, sys.wait(pid, &st));
+}
+
+// "n": given no key. Each refusal is a bit of the exit code; 15 is all of them.
+fn nokey() as i32 {
+    let is i64 as r with mut = 0;
+    if (sys.proc_foreground(1) == sys.E_PERM) { r = r | 1; }
+    if (sys.sched_deadline(1000000, 10000000, 10000000) == sys.E_PERM) { r = r | 2; }
+    if (sys.sched_qos(sys.QOS_ACTIVE) == sys.E_PERM) { r = r | 4; }
+    if (sys.sched_qos(sys.QOS_BATCH) == 0) { r = r | 8; }
+    return cast(i32, r);
+}
+
+// ---- the parent ----
+
+let is i64 as seg_fd with mut = 0 - 1;
+let is *i64 as segw with mut = cast(*i64, 0);
+let is [24]i64 as pids with mut;
+
+fn role_name(i as i64, out as *u8) as void {
+    out[0] = cast(u8, 115);
+    out[1] = cast(u8, 48 + i / 10); out[2] = cast(u8, 48 + i % 10); out[3] = cast(u8, 0);
+}
+
+// Spinners 0..n-1, counting from `lead` ns from now for `len` ns.
+fn start_spinners(first as i64, n as i64, lead as i64, len as i64) as void {
+    let is i64 as now = sys.time_ns();
+    segw[0] = now + lead;
+    segw[1] = now + lead + len / 2;
+    segw[2] = now + lead + len;
+    let is i64 as i with mut = first;
+    while (i < first + n) {
+        segw[SLOT_MID + i] = 0; segw[SLOT_END + i] = 0;
+        let is [8]u8 as rn;
+        role_name(i, cast(*u8, &rn[0]));
+        pids[i] = spawn_role(cast(*u8, &rn[0]), seg_fd, 0 - 1);
+        i = i + 1;
+    }
+}
+
+fn wait_all(first as i64, n as i64) as i64 {
+    let is i64 as bad with mut = 0;
+    let is i64 as i with mut = first;
+    while (i < first + n) {
+        let is i64 as st with mut = 0;
+        if (pids[i] < 0 || sys.wait(pids[i], &st) != 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+fn sleep_until(t as i64) as void {
+    let is i64 as now = sys.time_ns();
+    if (t > now) { sys.sleep_ns(t - now); }
+}
+
+// Average of slots [first, first+n) of the given part (SLOT_MID or SLOT_END).
+fn avg(part as i64, first as i64, n as i64) as i64 {
+    let is i64 as t with mut = 0;
+    let is i64 as i with mut = first;
+    while (i < first + n) { t = t + segw[part + i]; i = i + 1; }
+    return t / n;
+}
+
+fn report(what as *u8, a as i64, b as i64) as void {
+    say("fgt: "); say(what); say(" "); say_num(a); say(" vs "); say_num(b); say("\n");
+}
+
+// One spinner's turns per `len` ns of a thread alone (this one), as a yardstick.
+fn spin_alone(len as i64) as i64 {
+    let is i64 as t1 = sys.time_ns() + len;
+    let is i64 as n with mut = 0;
+    while (sys.time_ns() < t1) {
+        let is i64 as k with mut = 0;
+        while (k < 2000) { k = k + 1; }
+        n = n + 1;
+    }
+    return n;
+}
+
+// ---- the timed cases: 1 when it held this time ----
+
+let is i64 as nbg with mut = 0;
+
+fn case_even() as i64 {
+    // Spinners 0 and 1 are candidates, 2.. the background.
+    start_spinners(0, nbg + 2, 60000000, 400000000);
+    if (wait_all(0, nbg + 2) != 0) { return 0; }
+    let is i64 as c0 = segw[SLOT_END + 0];
+    let is i64 as bg0 = avg(SLOT_END, 2, nbg);
+    report("no foreground: candidate", c0, bg0);
+    return bg0 > 0 && c0 * 2 > bg0 && c0 < bg0 * 2;
+}
+
+fn case_switch() as i64 {
+    start_spinners(0, nbg + 2, 60000000, 600000000);
+    let is i64 as ok with mut = sys.proc_foreground(pids[0]) == 0;
+    sleep_until(segw[1]);
+    if (sys.proc_foreground(pids[1]) != 0) { ok = 0; }
+    if (wait_all(0, nbg + 2) != 0) { ok = 0; }
+    sys.proc_foreground(0);
+    let is i64 as a_first = segw[SLOT_MID + 0];
+    let is i64 as b_first = segw[SLOT_MID + 1];
+    let is i64 as bg_first = avg(SLOT_MID, 2, nbg);
+    let is i64 as a_second = segw[SLOT_END + 0] - a_first;
+    let is i64 as b_second = segw[SLOT_END + 1] - b_first;
+    let is i64 as bg_second = avg(SLOT_END, 2, nbg) - bg_first;
+    report("first half, foreground", a_first, bg_first);
+    report("second half, foreground", b_second, bg_second);
+    report("second half, the one it left", a_second, b_second);
+    if (a_first <= bg_first * 2) { ok = 0; }
+    if (b_second <= bg_second * 2) { ok = 0; }
+    if (a_second * 2 >= b_second) { ok = 0; }
+    // And the rest still runs: the bands above NORMAL keep a fifth of every
+    // cpu for what waits below them (qos.hi_spent).
+    if (bg_first == 0 || bg_second == 0) { ok = 0; }
+    return ok;
+}
+
+fn case_inherit() as i64 {
+    let is [2]i64 as ch;
+    if (sys.channel_create(cast(*i64, &ch[0])) != 0) { return 0; }
+    start_spinners(2, nbg, 250000000, 400000000);
+    segw[SLOT_MID + 0] = 0; segw[SLOT_END + 0] = 0;
+    let is i64 as sp = spawn_role("p00", seg_fd, ch[1]);
+    sys.close(ch[1]);
+    let is i64 as ok with mut = sp > 0 && sys.proc_foreground(sp) == 0;
+    let is [1]u8 as gob;
+    gob[0] = cast(u8, 1);
+    sys.write(ch[0], cast(*u8, &gob[0]), 1);
+    let is i64 as st with mut = 0;
+    if (sp <= 0 || sys.wait(sp, &st) != 0) { ok = 0; }
+    if (wait_all(2, nbg) != 0) { ok = 0; }
+    sys.proc_foreground(0);
+    sys.close(ch[0]);
+    let is i64 as inh = segw[SLOT_END + 0];
+    let is i64 as bgi = avg(SLOT_END, 2, nbg);
+    report("started by the foreground", inh, bgi);
+    if (inh <= bgi * 2) { ok = 0; }
+    return ok;
+}
+
+// Held to its share: 2 ms in every 10 is a fifth of what it gets alone.
+fn case_cbs_share() as i64 {
+    let is i64 as alone = spin_alone(300000000);
+    if (sys.sched_deadline(2000000, 10000000, 10000000) != 0) { return 0; }
+    let is i64 as held = spin_alone(300000000);
+    sys.sched_deadline(0, 0, 0);
+    report("reserved 2 ms in 10, turns", held, alone);
+    return alone > 0 && held * 100 / alone >= 10 && held * 100 / alone <= 35;
+}
+
+// A reservation is had even when the band is crowded: this thread goes down to
+// NORMAL, three spinners per cpu crowd that band, and 6 ms of every 10
+// reserved still gets it about 60% of what it gets alone. Its fair share in
+// the band would be a quarter. (Together with case_cbs_share: no more than the
+// reservation, and no less.)
+let is i64 as ncpus with mut = 1;
+
+fn case_crowded() as i64 {
+    let is i64 as nsp with mut = 3 * ncpus;
+    if (nsp > MAXSP - 2) { nsp = MAXSP - 2; }
+    let is i64 as alone = spin_alone(400000000);
+    sys.sched_qos(sys.QOS_NORMAL);
+    start_spinners(2, nsp, 30000000, 500000000);
+    sleep_until(segw[0]);
+    let is i64 as rr = sys.sched_deadline(6000000, 10000000, 10000000);
+    let is i64 as held = spin_alone(400000000);
+    sys.sched_deadline(0, 0, 0);
+    sys.sched_qos(sys.QOS_RENDER);
+    let is i64 as ran = wait_all(2, nsp) == 0;
+    report("reserved 6 ms in 10 among spinners, turns", held, alone);
+    return rr == 0 && ran && alone > 0 && held * 100 / alone >= 45 && held * 100 / alone <= 75;
+}
+
+fn tries(which as i64) as i64 {
+    let is i64 as t with mut = 0;
+    while (t < 3) {
+        let is i64 as ok with mut = 0;
+        if (which == 0) { ok = case_even(); }
+        if (which == 1) { ok = case_switch(); }
+        if (which == 2) { ok = case_inherit(); }
+        if (which == 3) { ok = case_cbs_share(); }
+        if (which == 4) { ok = case_crowded(); }
+        if (ok == 1) {
+            if (t > 0) { say("fgt: (held on try "); say_num(t + 1); say(")\n"); }
+            return 1;
+        }
+        t = t + 1;
+    }
+    return 0;
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    if (argc > 1) {
+        let is *u8 as r = prog.arg(argv, 1);
+        if (r[0] == cast(u8, 115)) { return spinner(arg_num(r)); }     // "s<i>"
+        if (r[0] == cast(u8, 112)) { return starter(arg_num(r)); }     // "p<i>"
+        if (r[0] == cast(u8, 110)) { return nokey(); }                 // "n"
+        return cast(i32, 2);
+    }
+    say("fgt: the scheduler, told what matters\n");
+    let is [18]i64 as cs;
+    sys.cpu_stat(cast(*i64, &cs[0]));
+    let is i64 as ncpu with mut = cs[0];
+    if (ncpu < 1) { ncpu = 1; }
+    // Four background spinners per cpu: each then gets a small share, so the
+    // foreground's lead stands out by far more than the host can blur — it
+    // takes the cpu from one vcpu at a time, and the foreground is on one.
+    nbg = 4 * ncpu;
+    if (nbg > MAXSP - 2) { nbg = MAXSP - 2; }
+    ncpus = ncpu;
+    say("fgt: "); say_num(ncpu); say(" cpu(s), "); say_num(nbg); say(" background spinners\n");
+
+    seg_fd = sys.seg_create(1, 0);
+    check("a shared page for the counts", seg_fd >= 0);
+    let is i64 as base = sys.mmap_fd(sys.PROT_READ | sys.PROT_WRITE, seg_fd);
+    check("mapped", base > 0);
+    if (seg_fd < 0 || base <= 0) { return cast(i32, 1); }
+    segw = cast(*i64, base);
+
+    // This test has to run while its spinners take every cpu: in RENDER it is
+    // ahead of all of them, and it sleeps all the while it is not deciding.
+    check("this test into RENDER (it holds the key)", sys.sched_qos(sys.QOS_RENDER) == 0);
+
+    check("no foreground: the candidate gets about the others' share", tries(0));
+    check("in the foreground: well over the background's share, which still runs; moved halfway, the two swap", tries(1));
+    check("started by the foreground: in it too", tries(2));
+
+    let is i64 as st with mut = 0;
+    let is i64 as nk = spawn_role("n", 0 - 1, 0 - 1);
+    let is i64 as nkc = sys.wait(nk, &st);
+    check("no key: foreground, reservation and a higher band refused; down allowed", nkc == 15);
+    if (nkc != 15) { say("fgt: no-key child bits="); say_num(nkc); say("\n"); }
+
+    check("runtime past the deadline: E_INVAL", sys.sched_deadline(2000000, 10000000, 1000000) == sys.E_INVAL);
+    check("deadline past the period: E_INVAL", sys.sched_deadline(1000000, 10000000, 20000000) == sys.E_INVAL);
+    check("80% of a cpu: more than admitted, E_AGAIN", sys.sched_deadline(8000000, 10000000, 10000000) == sys.E_AGAIN);
+    check("30%: taken", sys.sched_deadline(3000000, 10000000, 10000000) == 0);
+    check("replaced by 60% (its own 30% not counted against it)", sys.sched_deadline(6000000, 10000000, 10000000) == 0);
+    check("given back", sys.sched_deadline(0, 0, 0) == 0);
+    check("60% again: the room was given back", sys.sched_deadline(6000000, 10000000, 10000000) == 0);
+    check("and given back", sys.sched_deadline(0, 0, 0) == 0);
+
+    check("a reservation of 20% holds the thread near 20%", tries(3));
+    check("a reservation of 60% gets it while its band is crowded", tries(4));
+
+    sys.close(seg_fd);
+    say("fgt: "); say_num(checks); say(" checks\n");
+    if (fails != 0) { say("fgt: FAIL n="); say_num(fails); say("\n"); return cast(i32, 1); }
+    say("fgt: ALL PASS\n");
+    return cast(i32, 0);
+}

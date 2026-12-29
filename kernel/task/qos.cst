@@ -10,6 +10,7 @@ use "smp.cst" as smp;
 use "lock.cst" as lock;
 use "thread.cst" as thread;
 use "runq.cst" as runq;
+use "process.cst" as proc;
 
 fn band_weight(b as i64) as i64 {
     if (b == thread.QOS_BATCH) { return 512; }
@@ -120,6 +121,55 @@ fn place_vruntime(cpu as i64, band as i64, tid as i64, fresh as i64) as i64 {
     return floor;
 }
 
+// Placed at the band's average, as a thread new to it: for a thread whose
+// vruntime belongs to no band (one leaving the deadline class).
+fn place_fresh(cpu as i64, band as i64, tid as i64) as void {
+    let is i64 as v = place_vruntime(cpu, band, tid, 1);
+    let is i64 as w with mut = thread.thr_weight(tid);
+    let is i64 as sl with mut = thread.thr_slice(tid);
+    if (w <= 0) { w = thread.BASE_WEIGHT; }
+    if (sl <= 0) { sl = thread.DEFAULT_SLICE_NS; }
+    thread.thr_set(tid, 48, v);
+    thread.thr_set(tid, 56, v + sl * thread.BASE_WEIGHT / w);
+}
+
+// Move a QoS thread to another band, queued or running. Each band keeps its
+// own virtual clock, so a vruntime means nothing in another band: a thread
+// that ran a lot in ACTIVE has a vruntime far past NORMAL's, and carried over
+// as it was it sat behind every NORMAL thread for as long as it had run (the
+// window the user left got no cpu at all). What moves is the lag, where the
+// thread stood against its band's average, in real time (so the weights of
+// the two bands do not change it) and bounded as placement bounds it: no more
+// credit than a sleeper gets, no more debt than a slice. Under `cpu`'s sched
+// lock, `cpu` the thread's home.
+fn band_move(cpu as i64, tid as i64, new_band as i64) as void {
+    let is i64 as old = thread.thr_band(tid);
+    if (old == new_band) { return; }
+    let is i64 as queued with mut = 0;
+    if (thread.thr_get(tid, thread.THR_RB_BAND + thread.RB_ON_CPU) != 0) { queued = 1; }
+    // Both averages before anything changes: the old one counts the thread
+    // (queued, or running in that band), the new one must not.
+    let is i64 as v_old = band_avg_vruntime(cpu, old, running_in_band(cpu, old));
+    let is i64 as v_new = band_avg_vruntime(cpu, new_band, running_in_band(cpu, new_band));
+    let is i64 as w_old with mut = thread.thr_weight(tid);
+    if (w_old <= 0) { w_old = thread.BASE_WEIGHT; }
+    let is i64 as sl with mut = thread.thr_slice(tid);
+    if (sl <= 0) { sl = thread.DEFAULT_SLICE_NS; }
+    let is i64 as lag with mut = (v_old - thread.thr_vruntime(tid)) * w_old / thread.BASE_WEIGHT;
+    if (lag > thread.SLEEPER_BONUS_NS) { lag = thread.SLEEPER_BONUS_NS; }
+    if (lag < 0 - sl) { lag = 0 - sl; }
+    if (queued == 1) { runq.runlist_remove(cpu, old, tid); }
+    let is i64 as w_new = band_weight(new_band);
+    thread.thr_set(tid, 24, new_band);
+    thread.thr_set(tid, 32, w_new);
+    let is i64 as v = v_new - lag * thread.BASE_WEIGHT / w_new;
+    thread.thr_set(tid, 48, v);
+    thread.thr_set(tid, 56, v + sl * thread.BASE_WEIGHT / w_new);
+    thread.thr_set(tid, 200, 0);
+    thread.thr_set(tid, 208, 0);
+    if (queued == 1) { runq.runlist_insert(cpu, new_band, tid); }
+}
+
 fn update_vruntime(cpu as i64, tid as i64, elapsed_ns as i64) as void {
     let is i64 as w = thread.thr_weight(tid);
     let is i64 as delta = elapsed_ns * thread.BASE_WEIGHT / w;
@@ -137,29 +187,54 @@ fn update_vruntime(cpu as i64, tid as i64, elapsed_ns as i64) as void {
 // Deadline class: admission test (§6.1)
 // ============================================================
 
-fn dl_total_utilization(cpu as i64) as i64 {
-    // Returns utilization as percentage (walk this cpu's deadline tree).
-    let is i64 as total with mut = 0;
-    let is i64 as n with mut = rb.rb_leftmost(runq.dl_root(cpu));
-    while (n != 0) {
-        let is i64 as tid = rb.nd_val(n);
-        let is i64 as rt = thread.thr_get(tid, 136);
-        let is i64 as pd = thread.thr_get(tid, 144);
-        if (pd > 0) {
-            total = total + (rt * 100 / pd);
-        }
-        n = rb.rb_next(n);
-    }
-    return total;
+// The deadline reservations admitted on each cpu, in thousandths of a percent
+// of it, under that cpu's sched lock. Counted when a reservation is taken and
+// given back when the thread leaves the class or dies — NOT summed from the
+// deadline tree, which holds only the threads that are runnable this instant:
+// a deadline thread spends most of its time asleep between periods (that is
+// what it is), and a sum over the tree admitted reservations without limit.
+let is [16]i64 as dl_admitted with mut;
+
+fn dl_share(tid as i64) as i64 {
+    let is i64 as pd = thread.thr_get(tid, 144);
+    if (pd <= 0) { return 0; }
+    return thread.thr_get(tid, 136) * 100000 / pd;
+}
+
+fn dl_total_utilization(cpu as i64) as i64 { return dl_admitted[cpu] / 1000; }
+
+// A deadline thread on `cpu` died: its reservation is free again. Called by
+// schedule() as it queues the dead thread for the reaper.
+fn dl_forget(cpu as i64, tid as i64) as void {
+    if (thread.thr_class(tid) != thread.SCHED_CLASS_DEADLINE) { return; }
+    dl_admitted[cpu] = dl_admitted[cpu] - dl_share(tid);
+    dlt_unlink(cpu, tid);
+    thread.thr_set(tid, 16, thread.SCHED_CLASS_QOS);
 }
 
 fn sched_set_deadline(tid as i64, runtime_ns as i64, period_ns as i64, deadline_ns as i64) as i64 {
+    if ((thread.thr_caps(tid) & thread.CAP_SCHED_REALTIME) == 0) { return 0 - 1; }   // EPERM
+    return set_deadline(tid, runtime_ns, period_ns, deadline_ns);
+}
+
+// The deadline class for `tid`: runtime_ns of cpu in every period_ns, each
+// period's share done within deadline_ns of its start (CBS: a thread that
+// overruns its runtime waits for its next period, so it cannot take more).
+// The caller has checked the authority (SYS_SCHED_DEADLINE: HW_REALTIME).
+// 0; -2 for arguments that do not make a reservation; -3 when this cpu's
+// deadline threads would together ask for more than MAX_DL_UTIL_PCT.
+// runtime_ns 0 leaves the class: back to the thread's QoS band.
+fn set_deadline(tid as i64, runtime_ns as i64, period_ns as i64, deadline_ns as i64) as i64 {
     let is i64 as cpu with mut = 0;
     let is i64 as saved_flags = runq.lock_home(tid, &cpu);
-    // Check capability
-    if ((thread.thr_caps(tid) & thread.CAP_SCHED_REALTIME) == 0) {
+    if (runtime_ns == 0) {
+        leave_deadline_locked(cpu, tid);
         lock.release_irq(runq.sched_lock_ptr(cpu), saved_flags);
-        return 0 - 1;  // EPERM
+        return 0;
+    }
+    if (runtime_ns < 0 || period_ns <= 0 || deadline_ns <= 0) {
+        lock.release_irq(runq.sched_lock_ptr(cpu), saved_flags);
+        return 0 - 2;
     }
     if (runtime_ns > deadline_ns) {
         lock.release_irq(runq.sched_lock_ptr(cpu), saved_flags);
@@ -170,12 +245,31 @@ fn sched_set_deadline(tid as i64, runtime_ns as i64, period_ns as i64, deadline_
         return 0 - 2;
     }
 
-    // Admission test against THIS cpu's existing deadline load.
-    let is i64 as new_util = runtime_ns * 100 / period_ns;
-    let is i64 as total = dl_total_utilization(cpu) + new_util;
-    if (total > thread.MAX_DL_UTIL_PCT) {
+    // Admission test against THIS cpu's existing deadline load. A thread
+    // already in the class is replacing its reservation: its old share is not
+    // counted against the new one.
+    let is i64 as new_util = runtime_ns * 100000 / period_ns;
+    let is i64 as own with mut = 0;
+    if (thread.thr_class(tid) == thread.SCHED_CLASS_DEADLINE) { own = dl_share(tid); }
+    let is i64 as total = dl_admitted[cpu] - own + new_util;
+    if (total > thread.MAX_DL_UTIL_PCT * 1000) {
         lock.release_irq(runq.sched_lock_ptr(cpu), saved_flags);
         return 0 - 3;  // EBUSY
+    }
+    // Admitted. An old reservation goes first (out of the deadline tree, which
+    // is ordered by the deadline about to change), then the new one is taken.
+    leave_deadline_locked(cpu, tid);
+    // The caller itself, mid-slice: what it ran until now is charged as what it
+    // was, and the budget counts from here — else the first charge took the
+    // whole slice out of a fresh budget. A reschedule on the way out of the
+    // call arms the tick for the budget's end.
+    let is i64 as self with mut = 0;
+    if (tid == runq.current_tid() && cpu == runq.this_cpu()) {
+        self = 1;
+        let is i64 as t = timer.current_time_ns();
+        let is i64 as ran = t - runq.current_start_ns();
+        if (ran > 0 && thread.thr_class(tid) == thread.SCHED_CLASS_QOS) { update_vruntime(cpu, tid, ran); }
+        runq.set_current_start_ns(t);
     }
 
     // Remove from QoS band if currently there
@@ -186,6 +280,7 @@ fn sched_set_deadline(tid as i64, runtime_ns as i64, period_ns as i64, deadline_
     }
 
     thread.thr_set(tid, 16, thread.SCHED_CLASS_DEADLINE);
+    dl_admitted[cpu] = dl_admitted[cpu] + new_util;
     thread.thr_set(tid, 136, runtime_ns);
     thread.thr_set(tid, 144, period_ns);
     thread.thr_set(tid, 152, deadline_ns);
@@ -197,9 +292,136 @@ fn sched_set_deadline(tid as i64, runtime_ns as i64, period_ns as i64, deadline_
     if (thread.thr_state(tid) == thread.THREAD_RUNNABLE) {
         runq.dl_insert(cpu, tid);
     }
+    if (self == 1) { smp.this_cpu_set_need_resched(1); }
 
     lock.release_irq(runq.sched_lock_ptr(cpu), saved_flags);
     return 0;
+}
+
+// Back from the deadline class to the thread's QoS band (its original one),
+// re-filed where it was queued. Under `cpu`'s sched lock, `cpu` its home.
+fn leave_deadline_locked(cpu as i64, tid as i64) as void {
+    if (thread.thr_class(tid) != thread.SCHED_CLASS_DEADLINE) { return; }
+    dl_admitted[cpu] = dl_admitted[cpu] - dl_share(tid);
+    let is i64 as st = thread.thr_state(tid);
+    if (st == thread.THREAD_RUNNABLE) { runq.dl_remove(cpu, tid); }
+    let is i64 as throttled = thread.thr_get(tid, thread.THR_DLT_ON);
+    dlt_unlink(cpu, tid);
+    let is i64 as band = thread.thr_get(tid, 216);
+    thread.thr_set(tid, 16, thread.SCHED_CLASS_QOS);
+    thread.thr_set(tid, 24, band);
+    thread.thr_set(tid, 32, band_weight(band));
+    if (st == thread.THREAD_RUNNABLE) {
+        place_fresh(cpu, band, tid);
+        runq.runlist_insert(cpu, band, tid);
+    } else if (throttled != 0 && st == thread.THREAD_SUSPENDED) {
+        // Out of budget, waiting for its period: it is runnable again now.
+        thread.thr_set(tid, 8, thread.THREAD_RUNNABLE);
+        place_fresh(cpu, band, tid);
+        runq.runlist_insert(cpu, band, tid);
+        runq.set_nr_running(cpu, runq.nr_running(cpu) + 1);
+    }
+}
+
+// Move a QoS thread to `band` — as its own band, the one the anti-abuse budget
+// demotes from and promotes back to — re-filed in its cpu's tree if it is
+// queued there. `boost` goes to THR_FG_BOOST: 1 when the band is the
+// foreground's, which the thread loses with the foreground. A thread in the
+// deadline class keeps its class; the band is where it returns to.
+fn set_band(tid as i64, band as i64, boost as i64) as void {
+    let is i64 as cpu with mut = 0;
+    let is i64 as f = runq.lock_home(tid, &cpu);
+    set_band_locked(cpu, tid, band, boost);
+    lock.release_irq(runq.sched_lock_ptr(cpu), f);
+}
+
+fn set_band_locked(cpu as i64, tid as i64, band as i64, boost as i64) as void {
+    if (thread.thr_state(tid) == thread.THREAD_DEAD) { return; }
+    thread.thr_set(tid, thread.THR_FG_BOOST, boost);
+    thread.thr_set(tid, 216, band);
+    if (thread.thr_class(tid) != thread.SCHED_CLASS_QOS) { return; }
+    band_move(cpu, tid, band);
+    let is *smp.PerCpu as pc = smp.get_per_cpu(cpu);
+    if (cast(i64, pc) != 0) { pc.need_resched = 1; }
+}
+
+// The foreground moved: `tid` follows its process — into QOS_ACTIVE if the
+// process is now in the foreground and the thread is a normal one, back to
+// QOS_NORMAL if the foreground put it there and the process has left it.
+// Decided under the thread's own sched lock, so a thread being created right
+// now — which reads FLAG_FOREGROUND under that lock — is either done and seen
+// here, or sees the flag as it already is.
+fn foreground_follow(tid as i64) as void {
+    let is i64 as cpu with mut = 0;
+    let is i64 as f = runq.lock_home(tid, &cpu);
+    let is i64 as p = thread.thr_process_ptr(tid);
+    if (p != 0 && thread.thr_state(tid) != thread.THREAD_DEAD) {
+        let is i64 as fg = proc.proc_flags(p) & proc.FLAG_FOREGROUND;
+        let is i64 as boosted = thread.thr_get(tid, thread.THR_FG_BOOST);
+        if (boosted == 1 && fg == 0) {
+            set_band_locked(cpu, tid, thread.QOS_NORMAL, 0);
+        } else if (boosted == 0 && fg != 0 && thread.thr_get(tid, 216) == thread.QOS_NORMAL) {
+            set_band_locked(cpu, tid, thread.QOS_ACTIVE, 1);
+        }
+    }
+    lock.release_irq(runq.sched_lock_ptr(cpu), f);
+}
+
+// A deadline thread waking from a sleep (CBS's wake rule). The budget it has
+// left belongs to the deadline it had; when that deadline has passed, or the
+// budget left would run it faster than its reservation up to that deadline
+// (budget / time-to-deadline > runtime / period), it starts a fresh period now.
+// Without this a thread that sleeps between periods — what a deadline thread
+// does — woke with the deadline of a period long gone: the earliest in the
+// tree, ahead of every other reservation whatever theirs, on the scraps of an
+// old budget. Under the home cpu's sched lock, before dl_insert.
+fn dl_wake(tid as i64) as void {
+    let is i64 as now = timer.current_time_ns();
+    let is i64 as dl = thread.thr_get(tid, 176);
+    let is i64 as budget = thread.thr_get(tid, 160);
+    let is i64 as fresh with mut = 0;
+    if (dl <= now) { fresh = 1; }
+    else if (budget * thread.thr_get(tid, 144) > (dl - now) * thread.thr_get(tid, 136)) { fresh = 1; }
+    if (fresh == 1) {
+        thread.thr_set(tid, 160, thread.thr_get(tid, 136));
+        thread.thr_set(tid, 168, now);
+        thread.thr_set(tid, 176, now + thread.thr_get(tid, 152));
+    }
+}
+
+// ============================================================
+// The bands above NORMAL, held to a share of each cpu
+// ============================================================
+//
+// INPUT, RENDER and ACTIVE run strictly ahead of NORMAL, which is what makes
+// the screen and the program in front answer first. Strict priority with only
+// per-thread limits lets a GROUP starve everything below: a focused terminal
+// running `yes` is two threads (the program and the terminal drawing it), each
+// under its own limit and together the whole cpu — netd, a download, the
+// window the user just opened, all stopped. So the bands above NORMAL share one
+// limit per cpu: HI_CAP_PCT of every HI_WINDOW_NS while anything below them is
+// waiting (Linux holds its real-time classes to 95% of a second the same way).
+// Past it they wait for the next window; with nothing below waiting they run
+// on — the limit takes no cpu from anyone. Under the cpu's sched lock.
+let is i64 as HI_WINDOW_NS with mut = 100000000;
+let is i64 as HI_CAP_PCT   with mut = 80;
+let is [16]i64 as hi_win_start with mut;
+let is [16]i64 as hi_used with mut;
+
+// Time the running thread of a band above NORMAL took on `cpu`.
+fn hi_charge(cpu as i64, now as i64, elapsed as i64) as void {
+    if (now - hi_win_start[cpu] >= HI_WINDOW_NS) {
+        hi_win_start[cpu] = now;
+        hi_used[cpu] = 0;
+    }
+    hi_used[cpu] = hi_used[cpu] + elapsed;
+}
+
+// 1 when the bands above NORMAL have had their share of this window on `cpu`.
+fn hi_spent(cpu as i64, now as i64) as i64 {
+    if (now - hi_win_start[cpu] >= HI_WINDOW_NS) { return 0; }
+    if (hi_used[cpu] * 100 < HI_WINDOW_NS * HI_CAP_PCT) { return 0; }
+    return 1;
 }
 
 // CBS budget enforcement (§6.3) — called from schedule() with the
@@ -281,7 +503,13 @@ fn dl_check_replenish(cpu as i64) as void {
 
 fn qos_budget_check(cpu as i64, tid as i64, elapsed_ns as i64) as void {
     let is i64 as band = thread.thr_band(tid);
-    let is i64 as max_pct = runq.bb_get(cpu, band, 0);
+    // A thread demoted into a band with no limit is still measured by the
+    // limit of the band it came from: that is how it earns the way back. It
+    // used to be measured by the band it was in — NORMAL, with no limit — so
+    // the check returned here and a demoted thread never came back up.
+    let is i64 as pb with mut = band;
+    if (runq.bb_get(cpu, band, 0) >= 100 && band > thread.thr_get(tid, 216)) { pb = thread.thr_get(tid, 216); }
+    let is i64 as max_pct = runq.bb_get(cpu, pb, 0);
     if (max_pct >= 100) { return; }  // no enforcement for this band
 
     // Accumulate CPU time
@@ -300,8 +528,8 @@ fn qos_budget_check(cpu as i64, tid as i64, elapsed_ns as i64) as void {
             let is i64 as violations = thread.thr_get(tid, 200) + 1;
             thread.thr_set(tid, 200, violations);
             thread.thr_set(tid, 208, 0);  // reset below_count
-            let is i64 as demo_thresh = runq.bb_get(cpu, band, 3);
-            if (demo_thresh > 0) {
+            let is i64 as demo_thresh = runq.bb_get(cpu, pb, 3);
+            if (demo_thresh > 0 && band < thread.QOS_NORMAL) {
                 if (violations >= demo_thresh) {
                     demote_thread(cpu, tid);
                 }
@@ -310,7 +538,7 @@ fn qos_budget_check(cpu as i64, tid as i64, elapsed_ns as i64) as void {
             let is i64 as below = thread.thr_get(tid, 208) + 1;
             thread.thr_set(tid, 208, below);
             thread.thr_set(tid, 200, 0);  // reset violations
-            let is i64 as promo_thresh = runq.bb_get(cpu, band, 2);
+            let is i64 as promo_thresh = runq.bb_get(cpu, pb, 2);
             if (promo_thresh > 0) {
                 if (below >= promo_thresh) {
                     let is i64 as orig = thread.thr_get(tid, 216);
@@ -329,34 +557,14 @@ fn qos_budget_check(cpu as i64, tid as i64, elapsed_ns as i64) as void {
 fn demote_thread(cpu as i64, tid as i64) as void {
     let is i64 as band = thread.thr_band(tid);
     if (band >= thread.QOS_LAZY) { return; }
-    let is i64 as new_band = band + 1;
-    if (thread.thr_state(tid) == thread.THREAD_RUNNABLE) {
-        runq.runlist_remove(cpu, band, tid);
-    }
-    thread.thr_set(tid, 24, new_band);
-    thread.thr_set(tid, 32, band_weight(new_band));
-    thread.thr_set(tid, 200, 0);
-    thread.thr_set(tid, 208, 0);
-    if (thread.thr_state(tid) == thread.THREAD_RUNNABLE) {
-        runq.runlist_insert(cpu, new_band, tid);
-    }
+    band_move(cpu, tid, band + 1);
 }
 
 fn promote_thread(cpu as i64, tid as i64) as void {
     let is i64 as band = thread.thr_band(tid);
     let is i64 as orig = thread.thr_get(tid, 216);
     if (band <= orig) { return; }
-    let is i64 as new_band = band - 1;
-    if (thread.thr_state(tid) == thread.THREAD_RUNNABLE) {
-        runq.runlist_remove(cpu, band, tid);
-    }
-    thread.thr_set(tid, 24, new_band);
-    thread.thr_set(tid, 32, band_weight(new_band));
-    thread.thr_set(tid, 200, 0);
-    thread.thr_set(tid, 208, 0);
-    if (thread.thr_state(tid) == thread.THREAD_RUNNABLE) {
-        runq.runlist_insert(cpu, new_band, tid);
-    }
+    band_move(cpu, tid, band - 1);
 }
 
 // ============================================================
