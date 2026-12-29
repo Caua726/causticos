@@ -15,6 +15,8 @@
 use "lock.cst" as lock;
 use "serial.cst" as serial;
 use "util.cst" as util;
+use "heap.cst" as heap;
+use "abi.cst" as abi;
 
 struct StorageDevice {
     name as [32]u8;
@@ -42,6 +44,34 @@ struct StorageDevice {
     // when the device kept the buffer (it must not be reused).
     read_submit  as fn(*u8, i64, i64, *u8) as i64;
     read_wait    as fn(*u8, i64) as i32;
+
+    // --- Appended for DEV_BLOCK, partitions and runtime mounts. Every one is
+    // i64 (mixed widths are what the compiler still gets wrong); the model is
+    // six words read as 48 bytes. The registrant sets hw and model (and, for a
+    // partition, parent..type1); register() sets everything from id on.
+    hw           as i64;   // the *Hardware node the disk sits on, 0 for none
+    parent       as *StorageDevice;   // the disk a partition is on; 0 for a disk
+    part_num     as i64;   // 1-based number in the partition table; 0 for a disk
+    part_start   as i64;   // first sector on the parent
+    part_sectors as i64;   // sectors it spans
+    guid0        as i64;   // unique partition GUID, the table's 16 bytes
+    guid1        as i64;
+    type0        as i64;   // partition type GUID, likewise
+    type1        as i64;
+    model0       as i64;   // the drive's model, 48 bytes NUL-padded
+    model1       as i64;
+    model2       as i64;
+    model3       as i64;
+    model4       as i64;
+    model5       as i64;
+    id           as i64;   // unique for the boot, never reused
+    refs         as i64;   // the registry's, each open key's, each mount's
+    mounted      as i64;   // volumes mounted from it (0 or 1)
+    writers      as i64;   // keys open on it for writing (0 or 1)
+    raw_inflight as i64;   // raw writes running on it now
+    gone         as i64;   // out of the registry; freed with its last reference
+    is_root      as i64;   // "/" is mounted from it
+    slot         as i64;   // its DEV_BLOCK entry (blockdev.cst), -1 before it has one
 }
 
 // ============================================================
@@ -62,11 +92,38 @@ let is i64 as PRIO_LIVE_ROOT = 100;   // the live root shipped inside the ISO
 
 // ============================================================
 // Registry
+//
+// A list of every device, disks and partitions alike, under stor_lk. Every walk
+// takes the lock, and a pointer kept past it carries a reference (get/put): a
+// partition leaves the list when its disk's table is read again (gpt.cst), and
+// is freed with its last reference — the registry's, a block key's or a mount's
+// — never under a reader. A disk is a driver's own memory and never leaves.
 // ============================================================
 
 let is i64 as devices with mut = 0;
 let is lock.TicketLock as stor_lk with mut;
 let is i64 as device_count with mut = 0;
+let is i64 as next_id with mut = 0;
+
+// What becomes of a device as it comes and goes, set once by main (blockdev.cst
+// gives it its DEV_BLOCK entry and reads a disk's partition table). Pointers,
+// not imports: blockdev and gpt sit above this file.
+let is i64 as publish_fn with mut = 0;   // fn(*StorageDevice) as void
+let is i64 as vanish_fn with mut = 0;    // fn(*StorageDevice) as void
+
+fn set_hooks(publish as i64, vanish as i64) as void {
+    publish_fn = publish;
+    vanish_fn = vanish;
+}
+
+fn reg_lock() as void { lock.acquire(&stor_lk); }
+fn reg_unlock() as void { lock.release(&stor_lk); }
+
+fn _name_len(dev as *StorageDevice) as i64 {
+    let is i64 as n with mut = 0;
+    while (n < 32 && dev.name[n] != cast(u8, 0)) { n = n + 1; }
+    return n;
+}
 
 fn register(dev as *StorageDevice) as i32 {
     if (cast(i64, dev) == 0)           { return cast(i32, 0 - 1); }
@@ -75,9 +132,17 @@ fn register(dev as *StorageDevice) as i32 {
     if (cast(i64, dev.flush) == 0)     { return cast(i32, 0 - 2); }
 
     // Under a lock, not preempt_disable: the AHCI bind (phase 2, any cpu) and
-    // the live root can register at the same time. Readers walk the list
-    // without it — devices are only pushed, each whole before it is published.
+    // the live root can register at the same time.
     lock.acquire(&stor_lk);
+    next_id = next_id + 1;
+    dev.id = next_id;
+    dev.refs = 1;                       // the registry's own
+    dev.mounted = 0;
+    dev.writers = 0;
+    dev.raw_inflight = 0;
+    dev.gone = 0;
+    dev.is_root = 0;
+    dev.slot = 0 - 1;
     dev.next = cast(*StorageDevice, devices);
     devices = cast(i64, dev);
     device_count = device_count + 1;
@@ -96,7 +161,52 @@ fn register(dev as *StorageDevice) as i32 {
     serial.print("B, prio ", 8);
     util.print_num(dev.boot_prio);
     serial.println(")", 1);
+    if (publish_fn != 0) { call(cast(fn(*StorageDevice) as void, publish_fn), dev); }
     return 0;
+}
+
+// Take `dev` out of the list (a partition whose table entry went). Caller
+// holds stor_lk (gpt.cst, which decides under it that nothing holds the
+// partition but the registry). The registry's reference is dropped by the
+// caller with put(), after the lock: freeing is not done under it.
+fn unlink_locked(dev as *StorageDevice) as void {
+    let is *StorageDevice as prev with mut = cast(*StorageDevice, 0);
+    let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
+    while (cast(i64, d) != 0) {
+        if (cast(i64, d) == cast(i64, dev)) {
+            if (cast(i64, prev) == 0) { devices = cast(i64, d.next); }
+            else { prev.next = d.next; }
+            dev.gone = 1;
+            device_count = device_count - 1;
+            return;
+        }
+        prev = d;
+        d = d.next;
+    }
+}
+
+// After unlink_locked and the lock dropped: the device's DEV_BLOCK entry goes
+// quiet, and the registry lets go of it.
+fn retire(dev as *StorageDevice) as void {
+    serial.print("storage: removed ", 17);
+    serial.println(cast(*u8, &dev.name[0]), _name_len(dev));
+    if (vanish_fn != 0) { call(cast(fn(*StorageDevice) as void, vanish_fn), dev); }
+    put(dev);
+}
+
+fn get(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.refs = dev.refs + 1;
+    lock.release(&stor_lk);
+}
+
+// Drop a reference. A partition out of the registry is freed with its last.
+fn put(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.refs = dev.refs - 1;
+    let is i64 as free = cast(i64, dev.refs <= 0 && dev.gone != 0 && cast(i64, dev.parent) != 0);
+    lock.release(&stor_lk);
+    if (free != 0) { heap.kfree(cast(i64, dev)); }
 }
 
 fn head() as *StorageDevice {
@@ -109,10 +219,13 @@ fn head() as *StorageDevice {
 // the last equal-priority device seen, which is the oldest, win.
 //
 // Returns null when nothing has declared itself a candidate yet, which is the
-// normal state during the window before the disk driver has bound.
+// normal state during the window before the disk driver has bound. A disk is
+// never removed, and only disks and the live root have a priority, so the
+// pointer stays good without a reference.
 fn root_pick() as *StorageDevice {
     let is *StorageDevice as best with mut = cast(*StorageDevice, 0);
     let is i64 as best_prio with mut = 0;
+    lock.acquire(&stor_lk);
     let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
     while (cast(i64, d) != 0) {
         if (d.boot_prio > 0 && d.boot_prio >= best_prio) {
@@ -121,11 +234,11 @@ fn root_pick() as *StorageDevice {
         }
         d = d.next;
     }
+    lock.release(&stor_lk);
     return best;
 }
 
-// Look a device up by name, for `root=` on the kernel command line. Names are
-// short and few, so a linear walk is the whole implementation.
+// Look a device up by name, for `root=` on the kernel command line.
 fn find_named(name as *u8, name_len as i64) as *StorageDevice {
     return find(name, name_len);
 }
@@ -134,9 +247,7 @@ fn count() as i64 {
     return device_count;
 }
 
-// Lookup by name (zero-terminated or full 32 bytes). Returns first
-// match or null. Case-sensitive.
-fn find(name as *u8, name_len as i64) as *StorageDevice {
+fn _named_locked(name as *u8, name_len as i64) as *StorageDevice {
     let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
     while (cast(i64, d) != 0) {
         let is i64 as j with mut = 0;
@@ -155,6 +266,154 @@ fn find(name as *u8, name_len as i64) as *StorageDevice {
         d = d.next;
     }
     return cast(*StorageDevice, 0);
+}
+
+// Lookup by name (zero-terminated or full 32 bytes), with a reference the
+// caller puts. Null when there is none. Case-sensitive.
+fn find_get(name as *u8, name_len as i64) as *StorageDevice {
+    lock.acquire(&stor_lk);
+    let is *StorageDevice as d = _named_locked(name, name_len);
+    if (cast(i64, d) != 0) { d.refs = d.refs + 1; }
+    lock.release(&stor_lk);
+    return d;
+}
+
+// Lookup by name with no reference: for a caller that only asks whether it is
+// there, or holds the device otherwise.
+fn find(name as *u8, name_len as i64) as *StorageDevice {
+    lock.acquire(&stor_lk);
+    let is *StorageDevice as d = _named_locked(name, name_len);
+    lock.release(&stor_lk);
+    return d;
+}
+
+// The partition whose unique GUID is (g0, g1) — the 16 bytes as the table
+// stores them, low 8 in g0 — with a reference; null when none is registered.
+fn find_guid_get(g0 as i64, g1 as i64) as *StorageDevice {
+    lock.acquire(&stor_lk);
+    let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
+    while (cast(i64, d) != 0) {
+        if (cast(i64, d.parent) != 0 && d.guid0 == g0 && d.guid1 == g1) {
+            d.refs = d.refs + 1;
+            lock.release(&stor_lk);
+            return d;
+        }
+        d = d.next;
+    }
+    lock.release(&stor_lk);
+    return cast(*StorageDevice, 0);
+}
+
+// ============================================================
+// Who holds what on a disk. A disk and its partitions are one family: a
+// volume mounted from any of them rules out raw writes to all of them, since a
+// partition's sectors are the disk's.
+// ============================================================
+
+fn disk_of(dev as *StorageDevice) as *StorageDevice {
+    if (cast(i64, dev.parent) != 0) { return dev.parent; }
+    return dev;
+}
+
+// Sum of `what` (0 mounted, 1 raw_inflight, 2 is_root) over dev's family.
+// Caller holds stor_lk.
+fn _family_locked(dev as *StorageDevice, what as i64) as i64 {
+    let is *StorageDevice as disk = disk_of(dev);
+    let is i64 as n with mut = 0;
+    let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
+    while (cast(i64, d) != 0) {
+        if (cast(i64, d) == cast(i64, disk) || cast(i64, d.parent) == cast(i64, disk)) {
+            if (what == 0) { n = n + d.mounted; }
+            else if (what == 1) { n = n + d.raw_inflight; }
+            else { n = n + d.is_root; }
+        }
+        d = d.next;
+    }
+    return n;
+}
+
+// A raw write is about to run on dev: 0, or abi.E_BUSY while a volume on the
+// disk is mounted. Paired with raw_write_end.
+fn raw_write_begin(dev as *StorageDevice) as i64 {
+    lock.acquire(&stor_lk);
+    if (_family_locked(dev, 0) != 0) { lock.release(&stor_lk); return abi.E_BUSY; }
+    dev.raw_inflight = dev.raw_inflight + 1;
+    lock.release(&stor_lk);
+    return 0;
+}
+
+fn raw_write_end(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.raw_inflight = dev.raw_inflight - 1;
+    lock.release(&stor_lk);
+}
+
+// A volume is about to be mounted from dev: 0 with a reference taken for the
+// mount, or E_NOENT (it left the registry), E_BUSY (a volume on its disk is
+// mounted from it or its disk, or a raw write is running on the disk).
+// Volumes on two different partitions of one disk may both be mounted; a
+// volume on the whole disk excludes every partition, and the other way round.
+fn mount_take(dev as *StorageDevice) as i64 {
+    lock.acquire(&stor_lk);
+    if (dev.gone != 0) { lock.release(&stor_lk); return abi.E_NOENT; }
+    let is *StorageDevice as disk = disk_of(dev);
+    let is i64 as clash with mut = 0;
+    if (dev.mounted != 0) { clash = 1; }
+    else if (cast(i64, disk) == cast(i64, dev)) { clash = _family_locked(dev, 0); }
+    else if (disk.mounted != 0) { clash = 1; }
+    if (clash == 0 && _family_locked(dev, 1) != 0) { clash = 1; }
+    if (clash != 0) { lock.release(&stor_lk); return abi.E_BUSY; }
+    dev.mounted = 1;
+    dev.refs = dev.refs + 1;
+    lock.release(&stor_lk);
+    return 0;
+}
+
+fn mount_drop(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.mounted = 0;
+    dev.is_root = 0;
+    lock.release(&stor_lk);
+    put(dev);
+}
+
+fn set_root(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.is_root = 1;
+    lock.release(&stor_lk);
+}
+
+// A key wants to write dev: 0, or E_BUSY while another holds it for writing.
+fn writer_take(dev as *StorageDevice) as i64 {
+    lock.acquire(&stor_lk);
+    if (dev.writers != 0) { lock.release(&stor_lk); return abi.E_BUSY; }
+    dev.writers = 1;
+    lock.release(&stor_lk);
+    return 0;
+}
+
+fn writer_drop(dev as *StorageDevice) as void {
+    lock.acquire(&stor_lk);
+    dev.writers = 0;
+    lock.release(&stor_lk);
+}
+
+// abi.BLOCK_F_* for dev as it is now.
+fn flags_of(dev as *StorageDevice) as i64 {
+    lock.acquire(&stor_lk);
+    let is i64 as f with mut = 0;
+    if (cast(i64, dev.parent) != 0) {
+        f = f | abi.BLOCK_F_PARTITION;
+        if (dev.mounted != 0 || disk_of(dev).mounted != 0) { f = f | abi.BLOCK_F_MOUNTED; }
+        if (dev.is_root != 0 || disk_of(dev).is_root != 0) { f = f | abi.BLOCK_F_ROOT; }
+    } else {
+        if (_family_locked(dev, 0) != 0) { f = f | abi.BLOCK_F_MOUNTED; }
+        if (_family_locked(dev, 2) != 0) { f = f | abi.BLOCK_F_ROOT; }
+    }
+    if (dev.is_volatile == 1) { f = f | abi.BLOCK_F_VOLATILE; }
+    if (dev.writers != 0) { f = f | abi.BLOCK_F_WRITER; }
+    lock.release(&stor_lk);
+    return f;
 }
 
 // ============================================================
@@ -188,13 +447,27 @@ fn flush(d as *StorageDevice) as i32 {
 }
 
 // Flush every registered device's write cache — the shutdown sync. The FS is
-// write-through, so this is a defensive last barrier before power is cut.
+// write-through, so this is a defensive last barrier before power is cut. The
+// list is copied out with a reference each under the lock, and flushed after:
+// a flush sleeps on the disk.
 fn sync_all() as void {
-    let is i64 as d with mut = devices;
-    while (d != 0) {
-        let is *StorageDevice as dev = cast(*StorageDevice, d);
+    let is [64]i64 as held;
+    let is i64 as n with mut = 0;
+    lock.acquire(&stor_lk);
+    let is *StorageDevice as d with mut = cast(*StorageDevice, devices);
+    while (cast(i64, d) != 0 && n < 64) {
+        d.refs = d.refs + 1;
+        held[n] = cast(i64, d);
+        n = n + 1;
+        d = d.next;
+    }
+    lock.release(&stor_lk);
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is *StorageDevice as dev = cast(*StorageDevice, held[i]);
         flush(dev);
-        d = cast(i64, dev.next);
+        put(dev);
+        i = i + 1;
     }
 }
 
