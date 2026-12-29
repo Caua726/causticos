@@ -18,6 +18,7 @@ use "segment.cst" as segment;
 use "kobject.cst" as kobject;
 use "userspace.cst" as userspace;
 use "ucode.cst" as uc;
+use "rcu.cst" as rcu;
 
 // User VAs the smoke uses. Anywhere in the lower half is fine; we
 // pick spaced-out 4 KiB pages so a copy/paste typo doesn't silently
@@ -432,9 +433,97 @@ fn vma_strict_smoke() as void {
 // frames and its data); unmapping a whole one gives back exactly 512 pages; a
 // commit that covers no whole aligned 2 MiB uses 4 KiB pages; and the aspace
 // going gives back everything.
+// What the other cpus free on their own, done before a count: retired objects
+// (rcu.cst), threads that died in the smokes before (their idle loops reap
+// them), and the per-cpu caches, so the count below moves only with this test.
+fn huge_settle() as void {
+    rcu.barrier(cast(i64, fn_ptr(sched.yield_cpu)));
+    sched.reap_drain_all();
+    pmm.pcp_drain_all();
+}
+
+let is i64 as huge_first with mut = 0;
+fn huge_bad(n as i64) as void { if (huge_first == 0) { huge_first = n; } }
+
+// One round: every mapping check, and whether the page counts came out exact
+// (counts[0] = the 512 an unmapped 2 MiB page gives back, counts[1] = end
+// minus start). 1 when every mapping check held.
+fn huge_round(counts as *i64) as i32 {
+    let is i32 as ok with mut = cast(i32, 1);
+    let is i64 as pr = vma.PROT_USER | vma.PROT_WRITE | vma.PROT_NX;
+    let is i64 as H = vmm.HUGE_SIZE;
+    let is i64 as P = 4096;
+    huge_settle();
+    let is i64 as base = pmm.free_count_exact();
+    let is *vma.Aspace as a = vma.aspace_create();
+    if (cast(i64, a) == 0) { pmm.panic("huge_smoke: aspace", 18); }
+
+    let is i64 as R = vma.reserve(a, 0, 3 * H, pr, 0);
+    if (R < 0 || (R & 0x1FFFFF) != 0) { huge_bad(1); ok = cast(i32, 0); }
+    if (vma.commit(a, R, 3 * H, pr) != cast(i32, 0)) { huge_bad(2); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R) == 0) { huge_bad(3); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R + H) == 0) { huge_bad(4); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R + 2 * H + 5 * P) == 0) { huge_bad(5); ok = cast(i32, 0); }
+    if (a.committed_bytes != 3 * H) { huge_bad(6); ok = cast(i32, 0); }
+    // Zeroed, and writable through its frames.
+    let is i64 as ph = vmm.virt_to_phys_walk(a.pml4_phys, R + H + 3 * P);
+    let is i64 as ph_keep = vmm.virt_to_phys_walk(a.pml4_phys, R + H);
+    if (ph == 0 || ph_keep == 0 || ph - ph_keep != 3 * P) { huge_bad(7); ok = cast(i32, 0); }
+    else {
+        let is *i64 as q = cast(*i64, pmm.phys_to_virt(ph));
+        if (q[0] != 0 || q[511] != 0) { huge_bad(8); ok = cast(i32, 0); }
+        let is *i64 as k = cast(*i64, pmm.phys_to_virt(ph_keep));
+        k[0] = 0x4B4B;
+    }
+
+    // A 4 KiB hole in the middle 2 MiB page: split, the rest kept in place.
+    if (vma.decommit(a, R + H + 3 * P, P) != cast(i32, 0)) { huge_bad(9); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R + H) != 0) { huge_bad(10); ok = cast(i32, 0); }
+    if (vmm.pte_lookup(a.pml4_phys, R + H + 3 * P) != 0) { huge_bad(11); ok = cast(i32, 0); }
+    if (vmm.virt_to_phys_walk(a.pml4_phys, R + H) != ph_keep) { huge_bad(12); ok = cast(i32, 0); }
+    if (vmm.virt_to_phys_walk(a.pml4_phys, R + H + 4 * P) != ph_keep + 4 * P) { huge_bad(13); ok = cast(i32, 0); }
+    let is *i64 as k2 = cast(*i64, pmm.phys_to_virt(ph_keep));
+    if (k2[0] != 0x4B4B) { huge_bad(14); ok = cast(i32, 0); }
+    if (a.committed_bytes != 3 * H - P) { huge_bad(15); ok = cast(i32, 0); }
+    if (pmm.page_is_free(pmm.phys_to_pfn(ph)) == cast(i32, 0)) { huge_bad(16); ok = cast(i32, 0); }
+    // Refill the hole: a 4 KiB page into the split table.
+    if (vma.commit(a, R + H + 3 * P, P, pr) != cast(i32, 0)) { huge_bad(17); ok = cast(i32, 0); }
+    if (vmm.pte_lookup(a.pml4_phys, R + H + 3 * P) == 0) { huge_bad(18); ok = cast(i32, 0); }
+
+    // The first 2 MiB unmapped whole: 512 pages back at once.
+    let is i64 as before = pmm.free_count_exact();
+    if (vma.munmap(a, R, H) != cast(i32, 0)) { huge_bad(19); ok = cast(i32, 0); }
+    counts[0] = pmm.free_count_exact() - before;
+    if (vmm.pte_lookup(a.pml4_phys, R) != 0) { huge_bad(21); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R + 2 * H) == 0) { huge_bad(22); ok = cast(i32, 0); }   // the last one untouched
+
+    // A munmap cutting the last 2 MiB page in two: the head stays mapped.
+    if (vma.munmap(a, R + 2 * H + H / 2, H / 2) != cast(i32, 0)) { huge_bad(23); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, R + 2 * H) != 0) { huge_bad(24); ok = cast(i32, 0); }
+    if (vmm.pte_lookup(a.pml4_phys, R + 2 * H) == 0) { huge_bad(25); ok = cast(i32, 0); }
+    if (vmm.pte_lookup(a.pml4_phys, R + 2 * H + H / 2) != 0) { huge_bad(26); ok = cast(i32, 0); }
+
+    // A commit that holds no whole aligned 2 MiB: 4 KiB pages only.
+    let is i64 as S = vma.reserve(a, 0, 3 * H, pr, 0);
+    if (vma.commit(a, S + P, 2 * H - 2 * P, pr) != cast(i32, 0)) { huge_bad(27); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, S + P) != 0) { huge_bad(28); ok = cast(i32, 0); }
+    if (vmm.huge_entry(a.pml4_phys, S + H) != 0) { huge_bad(29); ok = cast(i32, 0); }
+    if (vmm.pte_lookup(a.pml4_phys, S + H) == 0) { huge_bad(30); ok = cast(i32, 0); }
+
+    vma.aspace_destroy(a);
+    huge_settle();
+    counts[1] = pmm.free_count_exact() - base;
+    return ok;
+}
+
+// The page counts are of the whole machine, and the other cpus free and take
+// pages of their own at any moment (their idle loops reap, zero, free what
+// rcu.cst retired), so one round's count can be off by what landed in its
+// window. A leak is not: what these operations lose they lose every round. So
+// the counts must come out exact in one of up to four rounds, and every
+// mapping check must hold in all of them.
 fn vma_huge_smoke() as void {
     serial.println("userspace.huge_smoke: start", 27);
-    let is i32 as ok with mut = cast(i32, 1);
     let is i64 as pr = vma.PROT_USER | vma.PROT_WRITE | vma.PROT_NX;
     let is i64 as H = vmm.HUGE_SIZE;
     let is i64 as P = 4096;
@@ -448,69 +537,31 @@ fn vma_huge_smoke() as void {
     vma.commit(w, W2 + P, P, pr);
     vma.munmap(w, W1 + H, P);
     vma.aspace_destroy(w);
-    pmm.pcp_drain_all();
-    let is i64 as base = pmm.free_count();
-    let is *vma.Aspace as a = vma.aspace_create();
-    if (cast(i64, a) == 0) { pmm.panic("huge_smoke: aspace", 18); }
-
-    let is i64 as R = vma.reserve(a, 0, 3 * H, pr, 0);
-    if (R < 0 || (R & 0x1FFFFF) != 0) { ok = cast(i32, 0); }
-    if (vma.commit(a, R, 3 * H, pr) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R) == 0) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R + H) == 0) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R + 2 * H + 5 * P) == 0) { ok = cast(i32, 0); }
-    if (a.committed_bytes != 3 * H) { ok = cast(i32, 0); }
-    // Zeroed, and writable through its frames.
-    let is i64 as ph = vmm.virt_to_phys_walk(a.pml4_phys, R + H + 3 * P);
-    let is i64 as ph_keep = vmm.virt_to_phys_walk(a.pml4_phys, R + H);
-    if (ph == 0 || ph_keep == 0 || ph - ph_keep != 3 * P) { ok = cast(i32, 0); }
-    else {
-        let is *i64 as q = cast(*i64, pmm.phys_to_virt(ph));
-        if (q[0] != 0 || q[511] != 0) { ok = cast(i32, 0); }
-        let is *i64 as k = cast(*i64, pmm.phys_to_virt(ph_keep));
-        k[0] = 0x4B4B;
+    let is [2]i64 as cn;
+    let is i64 as round with mut = 0;
+    let is i64 as exact with mut = 0;
+    while (round < 4 && exact == 0) {
+        if (huge_round(&cn[0]) != cast(i32, 1)) {
+            serial.print("userspace.huge_smoke: first failed check ", 41);
+            util.print_num(huge_first);
+            serial.println("", 0);
+            pmm.panic("huge_smoke FAIL", 15);
+        }
+        if (cn[0] == 512 && cn[1] == 0) { exact = 1; }
+        round = round + 1;
     }
-
-    // A 4 KiB hole in the middle 2 MiB page: split, the rest kept in place.
-    if (vma.decommit(a, R + H + 3 * P, P) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R + H) != 0) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, R + H + 3 * P) != 0) { ok = cast(i32, 0); }
-    if (vmm.virt_to_phys_walk(a.pml4_phys, R + H) != ph_keep) { ok = cast(i32, 0); }
-    if (vmm.virt_to_phys_walk(a.pml4_phys, R + H + 4 * P) != ph_keep + 4 * P) { ok = cast(i32, 0); }
-    let is *i64 as k2 = cast(*i64, pmm.phys_to_virt(ph_keep));
-    if (k2[0] != 0x4B4B) { ok = cast(i32, 0); }
-    if (a.committed_bytes != 3 * H - P) { ok = cast(i32, 0); }
-    if (pmm.page_is_free(pmm.phys_to_pfn(ph)) == cast(i32, 0)) { ok = cast(i32, 0); }
-    // Refill the hole: a 4 KiB page into the split table.
-    if (vma.commit(a, R + H + 3 * P, P, pr) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, R + H + 3 * P) == 0) { ok = cast(i32, 0); }
-
-    // The first 2 MiB unmapped whole: 512 pages back at once.
-    pmm.pcp_drain_all();
-    let is i64 as before = pmm.free_count();
-    if (vma.munmap(a, R, H) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (pmm.free_count() - before != 512) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, R) != 0) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R + 2 * H) == 0) { ok = cast(i32, 0); }   // the last one untouched
-
-    // A munmap cutting the last 2 MiB page in two: the head stays mapped.
-    if (vma.munmap(a, R + 2 * H + H / 2, H / 2) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, R + 2 * H) != 0) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, R + 2 * H) == 0) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, R + 2 * H + H / 2) != 0) { ok = cast(i32, 0); }
-
-    // A commit that holds no whole aligned 2 MiB: 4 KiB pages only.
-    let is i64 as S = vma.reserve(a, 0, 3 * H, pr, 0);
-    if (vma.commit(a, S + P, 2 * H - 2 * P, pr) != cast(i32, 0)) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, S + P) != 0) { ok = cast(i32, 0); }
-    if (vmm.huge_entry(a.pml4_phys, S + H) != 0) { ok = cast(i32, 0); }
-    if (vmm.pte_lookup(a.pml4_phys, S + H) == 0) { ok = cast(i32, 0); }
-
-    vma.aspace_destroy(a);
-    pmm.pcp_drain_all();
-    if (pmm.free_count() != base) { ok = cast(i32, 0); }
-    if (ok == cast(i32, 1)) { serial.println("userspace.huge_smoke: PASS", 26); }
-    else { pmm.panic("huge_smoke FAIL", 15); }
+    if (exact == 0) {
+        serial.print("userspace.huge_smoke: pages back from 2 MiB=", 44);
+        util.print_num(cn[0]);
+        serial.print(" end-start=", 11);
+        if (cn[1] < 0) { serial.print("-", 1); util.print_num(0 - cn[1]); } else { util.print_num(cn[1]); }
+        serial.println("", 0);
+        pmm.panic("huge_smoke FAIL: pages lost every round", 39);
+    }
+    serial.print("userspace.huge_smoke: rounds=", 29);
+    util.print_num(round);
+    serial.println("", 0);
+    serial.println("userspace.huge_smoke: PASS", 26);
 }
 
 fn vma_split_smoke() as void {

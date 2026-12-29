@@ -1,0 +1,237 @@
+// rcu.cst — read without a lock, free once nobody can still be reading.
+//
+// A structure read far more than it changes (the thread table, the pid table,
+// the name cache) is read with no lock at all: a reader turns preemption off
+// (read_lock), follows the pointers, and turns it back on (read_unlock). A
+// writer, under whatever lock its structure has, unpublishes an object — one
+// store takes it out of every path a reader could start on — and hands it to
+// retire(). It is freed after a grace period: once every cpu has passed a
+// quiescent point, a place where it can be holding nothing read that way.
+//
+// Quiescent points (quiesce):
+//   - schedule(), past its preemption gate: a reader cannot span a switch,
+//     because it holds preemption off;
+//   - the top of the idle loop, which holds nothing;
+//   - an interrupt on its way back to ring 3 (idt irq_return_to_user): the cpu
+//     was in user mode, and the handler that ran has finished its reads.
+// Each is a per-cpu count, bumped and then fenced: the bump has to be visible
+// before anything this cpu reads afterwards, or a writer could see the old
+// count, then the new one, while this cpu holds a pointer it read in between.
+//
+// A grace period is a snapshot of every cpu's count, taken after a fence (the
+// unpublishing stores visible first); it is over when each count has moved. A
+// cpu that does not move — asleep in hlt with no interrupt due, or running one
+// user thread with nothing to switch to — is sent a reschedule IPI once the
+// period has gone on for KICK_NS: an idle one wakes into the idle loop's top,
+// one in user mode comes back through irq_return_to_user. Either is a
+// quiescent point; nothing is waited for that would not otherwise come. Not
+// sooner, idle or not: a woken cpu runs its idle loop's work (stealing,
+// reaping, zeroing) at a moment nobody chose, and the frees here can wait.
+//
+// Objects wait in two batches: the one being filled, and the one whose grace
+// period is running. No allocation: the object carries its own link — three
+// words at `link_off` that no reader looks at (the role of the Linux
+// rcu_head): the next link, the function that frees it, and the object.
+//
+// poll() moves things along. It runs from retire(), and from every pass of the
+// idle loop.
+use "smp.cst" as smp;
+use "lapic.cst" as lapic;
+use "lock.cst" as lock;
+use "timer.cst" as timer;
+
+let is i64 as MAXCPU with imut = 16;
+let is i64 as KICK_NS with imut = 2000000;        // 2 ms
+
+let is [16]i64 as qs_count with mut;               // per-cpu quiescent count
+
+let is lock.TicketLock as rcu_lk with mut;
+let is i64 as fill_head with mut = 0;              // the batch being filled
+let is i64 as fill_n with mut = 0;
+let is i64 as wait_head with mut = 0;              // the batch in its grace period
+let is i64 as wait_n with mut = 0;
+let is [16]i64 as wait_seen with mut;              // each cpu's count when it began
+let is i64 as wait_since with mut = 0;             // when it began, ns
+let is i64 as last_kick with mut = 0;
+
+// Counters, for the smoke and for anyone asking.
+let is i64 as freed_total with mut = 0;
+let is i64 as periods with mut = 0;
+let is i64 as kicks with mut = 0;
+
+fn read_lock() as void {
+    if (lock.preempt_track != 0) { lock.preempt_inc(); }
+}
+
+fn read_unlock() as void {
+    if (lock.preempt_track != 0) {
+        lock.preempt_dec();
+        lock.preempt_check();
+    }
+}
+
+// This cpu holds nothing read under read_lock.
+fn quiesce(cpu as i64) as void {
+    if (cpu < 0 || cpu >= MAXCPU) { return; }
+    qs_count[cpu] = qs_count[cpu] + 1;
+    lock.mfence();
+}
+
+// Send cpu c a reschedule IPI: it wakes, or comes back through an interrupt,
+// and passes a quiescent point.
+fn _kick(c as i64) as void {
+    let is *smp.PerCpu as pc = smp.get_per_cpu(c);
+    if (cast(i64, pc) != 0 && pc.lapic_id >= 0) {
+        lapic.send_resched_ipi_to(pc.lapic_id);
+        kicks = kicks + 1;
+    }
+}
+
+// This cpu's id, or -1 before per-cpu state exists (early boot: one cpu).
+fn _cpu() as i64 {
+    if (lock.preempt_track == 0) { return 0 - 1; }
+    return lock.gs_load(8);
+}
+
+// Snapshot every cpu's count for the batch now starting its grace period.
+// Caller holds rcu_lk.
+fn _start_period(now as i64) as void {
+    lock.mfence();                                  // the unpublishing stores first
+    let is i64 as n = smp.get_cpu_count();
+    let is i64 as c with mut = 0;
+    while (c < n && c < MAXCPU) {
+        wait_seen[c] = qs_count[c];
+        c = c + 1;
+    }
+    wait_since = now;
+}
+
+// Has every cpu passed a quiescent point since the waiting batch began?
+// Kicks the ones that have not, when it has gone on long enough. Caller holds
+// rcu_lk.
+fn _period_over(now as i64, self as i64) as i64 {
+    let is i64 as n = smp.get_cpu_count();
+    let is i64 as over with mut = 1;
+    let is i64 as kick with mut = 0;
+    if (now - wait_since >= KICK_NS && now - last_kick >= KICK_NS) { kick = 1; }
+    let is i64 as c with mut = 0;
+    while (c < n && c < MAXCPU) {
+        if (qs_count[c] == wait_seen[c]) {
+            over = 0;
+            if (c != self && kick == 1) { _kick(c); }
+        }
+        c = c + 1;
+    }
+    if (kick == 1 && over == 0) { last_kick = now; }
+    return over;
+}
+
+// Move the batches along: free the waiting one if its grace period is over,
+// then start the next. Cheap when there is nothing to do (one unlocked look).
+fn poll() as void {
+    if (wait_head == 0 && fill_head == 0) { return; }
+    let is i64 as now = timer.current_time_ns();
+    let is i64 as self = _cpu();
+    let is i64 as done with mut = 0;
+    lock.acquire(&rcu_lk);
+    if (wait_head != 0 && _period_over(now, self) == 1) {
+        done = wait_head;
+        wait_head = 0;
+        wait_n = 0;
+        periods = periods + 1;
+    }
+    if (wait_head == 0 && fill_head != 0) {
+        wait_head = fill_head;
+        wait_n = fill_n;
+        fill_head = 0;
+        fill_n = 0;
+        _start_period(now);
+    }
+    lock.release(&rcu_lk);
+    if (done != 0) { lock.atomic_add(&freed_total, _free_links(done)); }
+}
+
+// The lists hold LINKS: three words inside the object, at the offset its kind
+// chose — the next link, the free function, and the object's own address.
+// Freeing reads all three before calling the function, which may reuse them.
+fn _free_links(head as i64) as i64 {
+    let is i64 as n with mut = 0;
+    let is i64 as l with mut = head;
+    while (l != 0) {
+        let is *i64 as w = cast(*i64, l);
+        let is i64 as next = w[0];
+        let is fn(i64) as void as f = cast(fn(i64) as void, w[1]);
+        let is i64 as obj = w[2];
+        call(f, obj);
+        n = n + 1;
+        l = next;
+    }
+    return n;
+}
+
+// Free `obj` with `free_fn(obj)` once no reader can hold it. The caller has
+// already unpublished it. `link_off` names LINK_WORDS words inside it that no
+// reader reads.
+let is i64 as LINK_WORDS with imut = 3;
+
+fn retire(obj as i64, link_off as i64, free_fn as i64) as void {
+    let is i64 as l = obj + link_off;
+    let is *i64 as w = cast(*i64, l);
+    w[1] = free_fn;
+    w[2] = obj;
+    lock.acquire(&rcu_lk);
+    w[0] = fill_head;
+    fill_head = l;
+    fill_n = fill_n + 1;
+    lock.release(&rcu_lk);
+    poll();
+}
+
+// Wait for a grace period: everything unpublished before the call can no
+// longer be held by any reader when it returns. Sleepable callers only (it
+// yields while it waits), and never inside read_lock.
+fn synchronize(yield_fn as i64) as void {
+    let is [16]i64 as seen;
+    lock.mfence();
+    let is i64 as n = smp.get_cpu_count();
+    let is i64 as c with mut = 0;
+    while (c < n && c < MAXCPU) { seen[c] = qs_count[c]; c = c + 1; }
+    let is i64 as t0 = timer.current_time_ns();
+    let is i64 as self = _cpu();
+    let is [16]i64 as kicked;
+    c = 0;
+    while (c < MAXCPU) { kicked[c] = 0; c = c + 1; }
+    let is i64 as late with mut = 0;
+    while (1 == 1) {
+        let is i64 as over with mut = 1;
+        if (late == 0 && timer.current_time_ns() - t0 >= KICK_NS) { late = 1; }
+        c = 0;
+        while (c < n && c < MAXCPU) {
+            if (c != self && qs_count[c] == seen[c]) {
+                over = 0;
+                if (kicked[c] == 0 && late == 1) {
+                    _kick(c);
+                    kicked[c] = 1;
+                }
+            }
+            c = c + 1;
+        }
+        if (over == 1) { return; }
+        let is fn() as void as y = cast(fn() as void, yield_fn);
+        call(y);
+    }
+}
+
+fn pending() as i64 { return fill_n + wait_n; }
+
+// Wait until nothing retired is left waiting: every batch freed. For a caller
+// about to count free memory (the smokes), which a free landing in the middle
+// would throw off. Sleepable callers only, never inside read_lock.
+fn barrier(yield_fn as i64) as void {
+    while (pending() != 0) {
+        poll();
+        if (pending() == 0) { return; }
+        let is fn() as void as y = cast(fn() as void, yield_fn);
+        call(y);
+    }
+}

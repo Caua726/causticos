@@ -13,6 +13,7 @@ use "pmm.cst" as pmm;
 use "heap.cst" as heap;
 use "smp.cst" as smp;
 use "lock.cst" as lock;
+use "rcu.cst" as rcu;
 
 // ============================================================
 // Constants
@@ -256,21 +257,14 @@ let is lock.TicketLock as tid_lock with mut;
 //   - an entry is written pointer first, tid second, so a reader that sees the
 //     tid sees its pointer;
 //   - a full table (live + tombstones past 3/4) is rebuilt complete, then
-//     published with one store; the old one is retired, and freed only once
-//     every cpu has since passed a quiescent point — schedule() past its
-//     preemption gate, or the top of its idle loop — which a lookup cannot
-//     span, because thread_ptr holds preemption off while it reads.
+//     published with one store; the old one goes to rcu.retire, and is freed
+//     once no cpu can still be reading it (rcu.cst): thread_ptr holds
+//     preemption off while it reads, as rcu.read_lock does.
 let is i64 as TID_EMPTY = 0 - 1;
 let is i64 as TID_TOMB  = 0 - 2;
-let is i64 as TID_HDR_WORDS = 4;          // cap, used, live, reserved
+let is i64 as TID_HDR_WORDS = 6;          // cap, used, live, the rcu link (3 words)
+let is i64 as TID_RCU_LINK = 24;          // byte offset of the rcu link
 let is i64 as tid_tab with mut = 0;
-
-// Retired tables waiting for their grace period: the table, and each cpu's
-// quiescent count when it was retired.
-let is i64 as TID_RETIRE_MAX = 8;
-let is [8]i64 as tid_retired with mut;
-let is [128]i64 as tid_retired_seen with mut;     // TID_RETIRE_MAX * 16 cpus
-let is [16]i64 as cpu_quiesce with mut;           // per-cpu quiescent count
 
 fn tid_tab_alloc(cap as i64) as i64 {
     let is i64 as t = heap.kmalloc((TID_HDR_WORDS + cap * 2) * 8, pmm.ALLOC_ZERO);
@@ -333,56 +327,6 @@ fn tid_tab_put(t as i64, tid as i64, ptr as i64) as void {
     pmm.panic("tid table full", 14);
 }
 
-// This cpu is at a point where it holds no table pointer. Called from
-// schedule() past the preemption gate and from the top of the idle loop.
-fn tid_quiesce(cpu as i64) as void {
-    cpu_quiesce[cpu] = cpu_quiesce[cpu] + 1;
-}
-
-// Free the retired tables whose grace period is over: every cpu that is up has
-// been quiescent since they were retired. Caller holds tid_lock.
-fn tid_reclaim_locked() as void {
-    let is i64 as ncpu = smp.get_cpu_count();
-    let is i64 as r with mut = 0;
-    while (r < TID_RETIRE_MAX) {
-        if (tid_retired[r] != 0) {
-            let is i64 as all with mut = 1;
-            let is i64 as c with mut = 0;
-            while (c < ncpu) {
-                if (cpu_quiesce[c] == tid_retired_seen[r * 16 + c]) { all = 0; }
-                c = c + 1;
-            }
-            if (all == 1) {
-                heap.kfree(tid_retired[r]);
-                tid_retired[r] = 0;
-            }
-        }
-        r = r + 1;
-    }
-}
-
-fn tid_retire_locked(t as i64) as void {
-    tid_reclaim_locked();
-    let is i64 as ncpu = smp.get_cpu_count();
-    let is i64 as r with mut = 0;
-    while (r < TID_RETIRE_MAX) {
-        if (tid_retired[r] == 0) {
-            let is i64 as c with mut = 0;
-            while (c < ncpu) {
-                tid_retired_seen[r * 16 + c] = cpu_quiesce[c];
-                c = c + 1;
-            }
-            tid_retired[r] = t;
-            return;
-        }
-        r = r + 1;
-    }
-    // Eight rebuilds inside one grace period: something keeps every cpu from
-    // ever reaching schedule() or its idle loop, and the table cannot be
-    // replaced safely. Say so rather than free memory that may be in use.
-    pmm.panic("tid table: no retire slot (a cpu never quiesces)", 48);
-}
-
 // Caller holds tid_lock.
 fn tid_set_ptr(tid as i64, ptr as i64) as void {
     let is *i64 as h = cast(*i64, tid_tab);
@@ -402,7 +346,7 @@ fn tid_set_ptr(tid as i64, ptr as i64) as void {
         let is i64 as old = tid_tab;
         asm("\n");
         tid_tab = nt;                                 // one store publishes it
-        tid_retire_locked(old);
+        rcu.retire(old, TID_RCU_LINK, cast(i64, fn_ptr(heap.kfree)));
     }
     tid_tab_put(tid_tab, tid, ptr);
 }

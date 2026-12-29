@@ -136,6 +136,7 @@ SMOKE_MARKERS=(
     'surface_smoke: PASS'
     'vfswatch_smoke: PASS'
     'userspace.vmatree_smoke: PASS'
+    'rcu_smoke: PASS'
     'dummy.dma: PASS'
     'dummy.portio: PASS'
     'dummy.memory: PASS'
