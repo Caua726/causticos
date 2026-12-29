@@ -34,6 +34,7 @@ use "mutex.cst"   as mutex;
 use "heap.cst"    as heap;
 use "namecache.cst" as namecache;
 use "pagecache.cst" as pagecache;
+use "rcu.cst" as rcu;
 
 // Serialises filesystem operations. The backing FS (fat32) keeps shared
 // scratch buffers with no internal lock, so two processes doing file I/O on
@@ -1241,7 +1242,39 @@ fn write(f as *VfsFile, buf as *u8, n as i64) as i64 {
     mutex.release(&fs_lock);
     return r;
 }
+// stat with no lock, when the name cache already knows the answer: the mount
+// list (only ever added to, each mount published whole) and the cache are both
+// read under rcu.read_lock. 1 with *rc set when answered — 0, or the cached
+// "no such file" — and 0 when the locked path has to: a miss, or bytes still
+// waiting in the write-behind, whose size the cache does not have yet (a stat
+// right after the caller's own write must see it).
+fn stat_fast(path as *u8, path_len as i64, out as *VfsStat, rc as *i32) as i64 {
+    if (path_len <= 0 || wb_file != 0) { return 0; }
+    rcu.read_lock();
+    let is i64 as rel_off with mut = 0;
+    let is *VfsMount as mnt = resolve_mount(path, path_len, &rel_off);
+    if (cast(i64, mnt) == 0) { rcu.read_unlock(); return 0; }
+    let is *u8 as rel = cast(*u8, cast(i64, path) + rel_off);
+    let is i64 as rel_len = path_len - rel_off;
+    let is i64 as ef_len with mut = rel_len;
+    let is *u8 as ef_path with mut = rel;
+    if (rel_len == 0) { ef_path = cast(*u8, "/"); ef_len = 1; }
+    let is namecache.NcRes as r;
+    let is i64 as got = namecache.lookup_rcu(cast(i64, mnt), ef_path, ef_len, mnt.flags & MOUNT_FOLD_CASE, &r);
+    rcu.read_unlock();
+    if (got == 0) { return 0; }
+    if (r.rc != 0) { *rc = cast(i32, r.rc); return 1; }
+    out.size = r.size;
+    out.first_cluster = r.first;
+    out.attr = r.attr;
+    if ((r.attr & cast(i64, ATTR_DIR)) != 0) { out.is_dir = 1; } else { out.is_dir = 0; }
+    *rc = 0;
+    return 1;
+}
+
 fn stat_path(path as *u8, path_len as i64, out as *VfsStat) as i32 {
+    let is i32 as frc with mut = 0;
+    if (stat_fast(path, path_len, out, &frc) == 1) { return frc; }
     mutex.acquire(&fs_lock);
     wb_flush();
     let is i32 as r = stat_path_inner(path, path_len, out);
@@ -1912,6 +1945,44 @@ fn self_test() as void {
     close(rr);
     unlink(cast(*u8, "/vfs-ra.bin"), 11);
     serial.println("vfs.test: read-ahead sees writes OK", 35);
+
+    // --- stat without the lock (stat_fast): the name cache read under rcu ---
+    //
+    // Once a name was looked up, stat answers from the cache with no lock:
+    // the size a write changed (entry_changed rewrote it under its sequence
+    // count), a "no such file" until something creates it, nothing once it is
+    // gone. A write still in the write-behind sends stat to the locked path.
+    let is i32 as frc with mut = 0;
+    let is VfsStat as fs1;
+    if (stat_path(cast(*u8, "/vfs-nc.bin"), 11, &fs1) != VFS_ENOENT) { test_fail("nc: absent", 10); return; }
+    if (stat_fast(cast(*u8, "/vfs-nc.bin"), 11, &fs1, &frc) != 1 || frc != VFS_ENOENT) {
+        test_fail("nc: a cached no-such-file answered without the lock", 51); return;
+    }
+    let is *VfsFile as nf = open(cast(*u8, "/vfs-nc.bin"), 11, O_RDWR | O_CREAT | O_TRUNC);
+    if (cast(i64, nf) == 0) { test_fail("nc: create", 10); return; }
+    if (stat_fast(cast(*u8, "/vfs-nc.bin"), 11, &fs1, &frc) == 1 && frc == VFS_ENOENT) {
+        test_fail("nc: a no-such-file outlived the create", 38); return;
+    }
+    _ra_fill(0);
+    if (write(nf, cast(*u8, &test_buf[0]), 100) != 100) { test_fail("nc: write", 9); return; }
+    // The write may sit in the write-behind: stat goes the locked way and sees it.
+    if (stat_path(cast(*u8, "/vfs-nc.bin"), 11, &fs1) != 0 || fs1.size != 100) {
+        test_fail("nc: stat sees the caller's own write", 36); return;
+    }
+    if (stat_fast(cast(*u8, "/vfs-nc.bin"), 11, &fs1, &frc) != 1 || frc != 0 || fs1.size != 100) {
+        test_fail("nc: a known name answered without the lock", 42); return;
+    }
+    if (write(nf, cast(*u8, &test_buf[0]), 900) != 900) { test_fail("nc: write 2", 11); return; }
+    close(nf);
+    if (stat_fast(cast(*u8, "/vfs-nc.bin"), 11, &fs1, &frc) != 1 || frc != 0 || fs1.size != 1000) {
+        test_fail("nc: the size a write changed, without the lock", 46); return;
+    }
+    unlink(cast(*u8, "/vfs-nc.bin"), 11);
+    if (stat_fast(cast(*u8, "/vfs-nc.bin"), 11, &fs1, &frc) == 1 && frc == 0) {
+        test_fail("nc: an unlinked name answered", 29); return;
+    }
+    if (stat_path(cast(*u8, "/vfs-nc.bin"), 11, &fs1) != VFS_ENOENT) { test_fail("nc: unlinked", 12); return; }
+    serial.println("vfs.test: stat without the lock OK", 34);
 
     // --- mkdir + readdir + rmdir ---
     if (mkdir(cast(*u8, "/vfs-dir"), 8) != 0) {

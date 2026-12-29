@@ -22,9 +22,22 @@
 //     entries are dropped.
 // Errors other than "not found" are not kept.
 //
-// Locking: every caller holds vfs.fs_lock, so this has none of its own.
+// Locking: every change holds vfs.fs_lock. A lookup may hold it too (lookup)
+// or not (lookup_rcu, under rcu.read_lock: stat's hit path, no lock at all).
+// For the second:
+//   - an entry is complete, key included, before the store that links it into
+//     its bucket;
+//   - one taken out stays readable until rcu.cst says no cpu can be reading it
+//     (drop retires it rather than freeing it), and its hnext is left as it was,
+//     so a reader standing on it walks on;
+//   - first and size, which entry_changed rewrites in place, are read under a
+//     sequence count: a reader that saw it move reads again;
+//   - a lockless hit does not touch the LRU; it sets `ref`, and eviction gives a
+//     referenced tail a second chance (the CLOCK rule) instead of dropping it.
 // Bounded: at most NC_MAX entries, least recently used out first.
 use "heap.cst" as heap;
+use "rcu.cst" as rcu;
+use "lock.cst" as lock;
 
 let is i64 as NC_MAX with imut = 2048;
 let is i64 as NC_BUCKETS with imut = 1024;           // power of two
@@ -47,9 +60,14 @@ struct NcEnt {
     attr as i64;
     ent_cluster as i64;
     ent_off as i64;
-    pad as i64;
+    seq as i64;          // odd while first/size are being rewritten
+    ref as i64;          // a lockless hit since eviction last looked
+    rl0 as i64;          // the rcu link (rcu.retire): no reader reads these
+    rl1 as i64;
+    rl2 as i64;
 }
-let is i64 as NC_HDR with imut = 128;
+let is i64 as NC_HDR with imut = 160;
+let is i64 as NC_RCU_LINK with imut = 136;   // byte offset of rl0
 
 // What a lookup hands back.
 struct NcRes {
@@ -70,6 +88,10 @@ let is i64 as count with mut = 0;
 let is i64 as neg_gen with mut = 1;
 let is i64 as hits with mut = 0;
 let is i64 as misses with mut = 0;
+// Lockless lookups count on their own cpu's line: a shared counter written by
+// every stat on every cpu would be the contention this path exists to avoid.
+let is [128]i64 as pc_hits with mut;      // 16 cpus x 8 (one cache line each)
+let is [128]i64 as pc_misses with mut;
 
 fn fold_byte(c as u8, fold as i64) as u8 {
     if (fold != 0 && c >= cast(u8, 65) && c <= cast(u8, 90)) { return cast(u8, cast(i64, c) + 32); }
@@ -129,7 +151,8 @@ fn drop(e as *NcEnt) as void {
     }
     lru_unlink(e);
     count = count - 1;
-    heap.kfree(me);
+    // Out of every chain; a lockless reader may still be on it.
+    rcu.retire(me, NC_RCU_LINK, cast(i64, fn_ptr(heap.kfree)));
 }
 
 fn key_eq(e as *NcEnt, mount as i64, h as i64, p as *u8, n as i64, fold as i64) as i64 {
@@ -173,6 +196,48 @@ fn lookup(mount as i64, p as *u8, n as i64, fold as i64, out as *NcRes) as i64 {
     return 0;
 }
 
+// lookup without fs_lock: the caller holds rcu.read_lock. 1 and *out filled
+// on a hit, 0 on anything else — a miss, a negative entry from before a
+// create — which the caller then asks the locked path. Changes nothing but the
+// entry's `ref` and this cpu's counters.
+fn lookup_rcu(mount as i64, p as *u8, n as i64, fold as i64, out as *NcRes) as i64 {
+    let is i64 as cpu = lock.gs_load(8) & 15;
+    if (n <= 0 || n > NC_PATH_MAX) { return 0; }
+    let is i64 as h = key_hash(mount, p, n, fold);
+    let is i64 as cur with mut = hb[h & (NC_BUCKETS - 1)];
+    while (cur != 0) {
+        let is *NcEnt as e = cast(*NcEnt, cur);
+        if (key_eq(e, mount, h, p, n, fold) == 1) {
+            if (e.rc != 0 && e.ngen != neg_gen) { pc_misses[cpu * 8] = pc_misses[cpu * 8] + 1; return 0; }
+            let is i64 as tries with mut = 0;
+            while (tries < 64) {
+                let is i64 as s1 = e.seq;
+                asm("\n");
+                if ((s1 & 1) == 0) {
+                    out.rc = e.rc;
+                    out.parent = e.parent;
+                    out.first = e.first;
+                    out.size = e.size;
+                    out.attr = e.attr;
+                    out.ent_cluster = e.ent_cluster;
+                    out.ent_off = e.ent_off;
+                    asm("\n");
+                    if (e.seq == s1) {
+                        if (e.ref == 0) { e.ref = 1; }
+                        pc_hits[cpu * 8] = pc_hits[cpu * 8] + 1;
+                        return 1;
+                    }
+                }
+                tries = tries + 1;
+            }
+            return 0;                                // rewritten all along: ask the lock
+        }
+        cur = e.hnext;
+    }
+    pc_misses[cpu * 8] = pc_misses[cpu * 8] + 1;
+    return 0;
+}
+
 // Remember what (mount, path) resolved to. r.rc is 0 or the not-found error.
 fn insert(mount as i64, p as *u8, n as i64, fold as i64, r as *NcRes) as void {
     if (n <= 0 || n > NC_PATH_MAX) { return; }
@@ -185,7 +250,21 @@ fn insert(mount as i64, p as *u8, n as i64, fold as i64, r as *NcRes) as void {
         cur = e.hnext;
         if (key_eq(e, mount, h, p, n, fold) == 1) { drop(e); }
     }
-    while (count >= NC_MAX && lru_tail != 0) { drop(cast(*NcEnt, lru_tail)); }
+    // Full: the least recent out, unless a lockless hit has used it since —
+    // that one goes to the front with its mark cleared. Each entry is looked
+    // at once at most, so this ends.
+    let is i64 as looked with mut = 0;
+    while (count >= NC_MAX && lru_tail != 0) {
+        let is *NcEnt as t = cast(*NcEnt, lru_tail);
+        if (t.ref != 0 && looked < count) {
+            t.ref = 0;
+            lru_unlink(t);
+            lru_front(t);
+            looked = looked + 1;
+        } else {
+            drop(t);
+        }
+    }
     let is i64 as mem = heap.kmalloc(NC_HDR + n, cast(i32, 0));
     if (mem == 0) { return; }                         // not remembering is always correct
     let is *NcEnt as e = cast(*NcEnt, mem);
@@ -200,12 +279,14 @@ fn insert(mount as i64, p as *u8, n as i64, fold as i64, r as *NcRes) as void {
     e.attr = r.attr;
     e.ent_cluster = r.ent_cluster;
     e.ent_off = r.ent_off;
-    e.pad = 0;
+    e.seq = 0;
+    e.ref = 0;
     let is *u8 as k = key_of(e);
     let is i64 as i with mut = 0;
     while (i < n) { k[i] = fold_byte(p[i], fold); i = i + 1; }
     let is i64 as b = h & (NC_BUCKETS - 1);
     e.hnext = hb[b];
+    asm("\n");                    // the whole entry before the store that publishes it
     hb[b] = mem;
     e.enext = 0;
     if (e.rc == 0) {
@@ -232,8 +313,12 @@ fn entry_changed(mount as i64, ec as i64, eo as i64, first as i64, size as i64) 
     while (cur != 0) {
         let is *NcEnt as e = cast(*NcEnt, cur);
         if (e.mount == mount && e.ent_cluster == ec && e.ent_off == eo) {
+            e.seq = e.seq + 1;      // odd: a lockless reader reads again
+            asm("\n");
             e.first = first;
             e.size = size;
+            asm("\n");
+            e.seq = e.seq + 1;
         }
         cur = e.enext;
     }
@@ -261,5 +346,15 @@ fn flush(mount as i64) as void {
 }
 
 fn entries() as i64 { return count; }
-fn hit_count() as i64 { return hits; }
-fn miss_count() as i64 { return misses; }
+fn hit_count() as i64 {
+    let is i64 as n with mut = hits;
+    let is i64 as c with mut = 0;
+    while (c < 16) { n = n + pc_hits[c * 8]; c = c + 1; }
+    return n;
+}
+fn miss_count() as i64 {
+    let is i64 as n with mut = misses;
+    let is i64 as c with mut = 0;
+    while (c < 16) { n = n + pc_misses[c * 8]; c = c + 1; }
+    return n;
+}

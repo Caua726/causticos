@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -91,6 +92,17 @@ static int bounce(struct duplex d, int64_t n) {
         samples[r] = (now_ns() - t0) / n;
     }
     return 0;
+}
+
+#define PAR 4
+#define PAR_N 20000
+static void *stat_worker(void *arg) {
+    (void)arg;
+    struct stat st;
+    intptr_t ok = 1;
+    for (int64_t k = 0; k < PAR_N; k++)
+        if (stat("/bench.dat", &st)) ok = 0;
+    return (void *)ok;
 }
 
 static void make_pair(struct duplex *mine, struct duplex *peer) {
@@ -187,6 +199,33 @@ int main(int argc, char **argv) {
         }
         close(fd);
         report("read_4k", n);
+    }
+    {   // stat
+        struct stat st;
+        int64_t n = 20000;
+        for (int r = 0; r < ROUNDS; r++) {
+            int64_t t0 = now_ns();
+            for (int64_t k = 0; k < n; k++)
+                if (stat("/bench.dat", &st)) fail("stat");
+            samples[r] = (now_ns() - t0) / n;
+        }
+        if (st.st_size != FILE_BYTES) fail("stat size");
+        report("stat", n);
+    }
+    {   // stat_par
+        for (int r = 0; r < ROUNDS; r++) {
+            pthread_t th[PAR];
+            int64_t t0 = now_ns();
+            for (int i = 0; i < PAR; i++)
+                if (pthread_create(&th[i], 0, stat_worker, 0)) fail("thread");
+            for (int i = 0; i < PAR; i++) {
+                void *ok;
+                pthread_join(th[i], &ok);
+                if (!ok) fail("stat_par");
+            }
+            samples[r] = (now_ns() - t0) / (PAR * PAR_N);
+        }
+        report("stat_par", PAR * PAR_N);
     }
     {   // spawn_wait
         char *av[] = {"true", 0};

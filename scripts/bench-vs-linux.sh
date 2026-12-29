@@ -94,7 +94,7 @@ for smp in $SMPS; do
     echo
     echo "=== smp $smp, $MEM, KVM (-cpu host); median of 7 rounds ==="
     printf '%-12s %12s %12s %9s\n' "op" "causticos" "Linux" "cos/linux"
-    for op in syscall yield thread_rt proc_rt port_thread_rt port_proc_rt open_read read_4k spawn_wait mem_8m walk_64m; do
+    for op in syscall yield thread_rt proc_rt port_thread_rt port_proc_rt open_read read_4k stat stat_par spawn_wait mem_8m walk_64m; do
         # Linux has no port: its IPC round trip is the pipe's.
         lop="$op"
         case "$op" in port_thread_rt) lop=thread_rt ;; port_proc_rt) lop=proc_rt ;; esac
