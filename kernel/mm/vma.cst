@@ -582,6 +582,29 @@ fn back_anon_page(pml4 as i64, va as i64, prot as i64) as i32 {
     return 0;
 }
 
+// One zeroed 2 MiB page at va (aligned), the frames an order-9 block. 0, or
+// -1 when the buddy has no such block or a table could not be made — the
+// caller backs the span with 4 KiB pages instead.
+fn back_anon_huge(pml4 as i64, va as i64, prot as i64) as i32 {
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_ZERO, cast(i32, 9), pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { return cast(i32, 0 - 1); }
+    if (vmm.vmm_map_huge(pml4, va, pmm.pfn_to_phys(pfn), vmm.PTE_PRESENT | vmm.PTE_USER | prot) != 0) {
+        pmm.free_pages(pfn, cast(i32, 9));
+        return cast(i32, 0 - 1);
+    }
+    return 0;
+}
+
+// 1 when the 2 MiB at va lies inside one anonymous area: a 2 MiB page never
+// straddles two (each can be unmapped, or have its rights changed, alone).
+fn huge_fits(a as *Aspace, va as i64) as i64 {
+    let is *Vma as v = vma_find(a, va);
+    if (cast(i64, v) == 0) { return 0; }
+    if ((v.flags & VMA_FILE) != 0) { return 0; }
+    if (v.end < va + vmm.HUGE_SIZE) { return 0; }
+    return 1;
+}
+
 // back_anon_page into a leaf table the caller already holds (vmm.leaf_table).
 fn back_anon_leaf(pt as i64, va as i64, prot as i64) as i32 {
     let is i32 as pfn = pmm.alloc_pages(
@@ -601,40 +624,105 @@ fn back_anon_leaf(pt as i64, va as i64, prot as i64) as i32 {
 let is i64 as TLB_BATCH = 64;
 
 // Unmap npages from `start`, freeing the present anon frames (is_file==0 →
-// VMA_FILE frames belong to the owner, unmap only). Batched: per chunk, unmap +
-// collect phys, one shootdown if any anon frame will be freed (and
-// do_shootdown), then free. Returns the anon page count freed (committed_bytes
-// delta). do_shootdown=0 for a dying aspace (no cpu holds its CR3).
+// VMA_FILE frames belong to the owner, unmap only). Returns the anon page count
+// freed (committed_bytes delta). do_shootdown=0 for a dying aspace (no cpu
+// holds its CR3).
+//
+// A 2 MiB span at a time: one with no table under it is skipped whole (a
+// sparse reservation used to cost a four-level walk per page), a 2 MiB page
+// goes back as one block after one shootdown, and the 4 KiB pages of a table
+// are batched — frames buffered, one shootdown for the batch, then freed — so a
+// freed frame is never reused while a stale remote TLB entry points at it, for
+// one IPI per batch instead of per page. A 2 MiB page only partly in the range
+// is a caller's bug: split_huge_edges runs first.
 fn tlb_batch_unmap_free(pml4 as i64, start as i64, npages as i64,
                         is_file as i64, do_shootdown as i32) as i64 {
     let is [64]i64 as phys_buf;
+    let is i64 as nbuf with mut = 0;
+    let is i64 as b_lo with mut = 0;           // the batch's VA range, for its shootdown
+    let is i64 as b_hi with mut = 0;
     let is i64 as freed with mut = 0;
-    let is i64 as done with mut = 0;
-    while (done < npages) {
-        let is i64 as chunk with mut = npages - done;
-        if (chunk > TLB_BATCH) { chunk = TLB_BATCH; }
-        let is i64 as nfree with mut = 0;
-        let is i64 as i with mut = 0;
-        while (i < chunk) {
-            let is i64 as old = vmm.vmm_unmap_page(pml4, start + (done + i) * pmm.PAGE_SIZE);
-            if (old != 0 && is_file == 0) {
-                phys_buf[nfree] = old;
-                nfree = nfree + 1;
+    let is i64 as end = start + npages * pmm.PAGE_SIZE;
+    let is i64 as c with mut = start;
+    while (c < end) {
+        let is i64 as se = _span_end(c, end);
+        let is i64 as pt = vmm.leaf_table(pml4, c);
+        if (pt == 1) {
+            if ((c & 0x1FFFFF) != 0 || se - c != vmm.HUGE_SIZE) {
+                pmm.panic("unmap: part of a 2 MiB page", 27);
             }
-            i = i + 1;
+            let is i64 as hp = vmm.vmm_unmap_huge(pml4, c);
+            if (hp != 0 && is_file == 0) {
+                if (do_shootdown == cast(i32, 1)) { tlb.tlb_shootdown(pml4, c, vmm.HUGE_PAGES); }
+                pmm.free_pages(pmm.phys_to_pfn(hp), cast(i32, 9));
+                freed = freed + vmm.HUGE_PAGES;
+            }
+        } else if (pt != 0) {
+            let is i64 as q with mut = c;
+            while (q < se) {
+                if (vmm.leaf_mapped(pt, q) != 0) {
+                    let is i64 as old = vmm.vmm_unmap_page(pml4, q);
+                    if (old != 0 && is_file == 0) {
+                        if (nbuf == 0) { b_lo = q; }
+                        b_hi = q + pmm.PAGE_SIZE;
+                        phys_buf[nbuf] = old;
+                        nbuf = nbuf + 1;
+                        if (nbuf == TLB_BATCH) {
+                            freed = freed + unmap_batch_free(pml4, cast(*i64, &phys_buf[0]), nbuf, b_lo, b_hi, do_shootdown);
+                            nbuf = 0;
+                        }
+                    }
+                }
+                q = q + pmm.PAGE_SIZE;
+            }
         }
-        if (nfree > 0 && do_shootdown == cast(i32, 1)) {
-            tlb.tlb_shootdown(pml4, start + done * pmm.PAGE_SIZE, chunk);
-        }
-        let is i64 as f with mut = 0;
-        while (f < nfree) {
-            pmm.free_pages(pmm.phys_to_pfn(phys_buf[f]), cast(i32, 0));
-            f = f + 1;
-        }
-        freed = freed + nfree;
-        done = done + chunk;
+        c = se;
+    }
+    if (nbuf > 0) {
+        freed = freed + unmap_batch_free(pml4, cast(*i64, &phys_buf[0]), nbuf, b_lo, b_hi, do_shootdown);
     }
     return freed;
+}
+
+// One batch of tlb_batch_unmap_free: the shootdown over [lo, hi), then the frames.
+fn unmap_batch_free(pml4 as i64, buf as *i64, n as i64, lo as i64, hi as i64,
+                    do_shootdown as i32) as i64 {
+    if (do_shootdown == cast(i32, 1)) {
+        tlb.tlb_shootdown(pml4, lo, (hi - lo) / pmm.PAGE_SIZE);
+    }
+    let is i64 as f with mut = 0;
+    while (f < n) {
+        pmm.free_pages(pmm.phys_to_pfn(buf[f]), cast(i32, 0));
+        f = f + 1;
+    }
+    return n;
+}
+
+// Split the 2 MiB pages that [start, end) cuts through — at most the one
+// holding start and the one holding end — so the range can be unmapped a page
+// at a time. Each split takes a page table: E_NOMEM when there is none, with
+// nothing changed that matters (a split page maps the same frames). 0 otherwise.
+fn split_huge_edges(a as *Aspace, start as i64, end as i64) as i32 {
+    if ((start & 0x1FFFFF) != 0) {
+        if (split_huge_at(a, start) != 0) { return cast(i32, abi.E_NOMEM); }
+    }
+    if ((end & 0x1FFFFF) != 0) {
+        if (split_huge_at(a, end) != 0) { return cast(i32, abi.E_NOMEM); }
+    }
+    return 0;
+}
+
+fn split_huge_at(a as *Aspace, va as i64) as i32 {
+    let is i64 as e = vmm.huge_entry(a.pml4_phys, va);
+    if (e == 0) { return 0; }
+    let is i64 as pt = vmm.alloc_table_page(cast(i32, 0));
+    if (pt < 0) { return cast(i32, 0 - 1); }
+    let is i64 as base = vmm.huge_base(va);
+    vmm.vmm_split_huge(a.pml4_phys, va, pt);
+    // Every cpu drops the 2 MiB entry before any of the 4 KiB ones changes.
+    tlb.tlb_shootdown(a.pml4_phys, base, vmm.HUGE_PAGES);
+    pmm.split_alloc(pmm.phys_to_pfn(vmm.huge_base(vmm.pte_addr(e))), cast(i32, 9));
+    return 0;
 }
 
 // Unmap a whole VMA's pages, freeing its anon frames. Returns the anon page
@@ -669,6 +757,12 @@ fn reserve_locked(a as *Aspace, va_hint as i64, len as i64,
         if (vma_range_overlaps(a, start, start + size) != 0) {
             return cast(i64, 0 - 1);
         }
+    } else if (size >= vmm.HUGE_SIZE) {
+        // Room for a 2 MiB-aligned start, so a commit of it can use 2 MiB
+        // pages: up to 2 MiB less 4 KiB of address space, never memory.
+        let is i64 as picked = vma_find_free_va(a, start, size + vmm.HUGE_SIZE - pmm.PAGE_SIZE);
+        if (picked < 0) { return cast(i64, 0 - 1); }
+        start = vmm.huge_base(picked + vmm.HUGE_SIZE - 1);
     } else {
         let is i64 as picked = vma_find_free_va(a, start, size);
         if (picked < 0) { return cast(i64, 0 - 1); }
@@ -745,14 +839,14 @@ fn commit_locked(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
 
     // PRE-CHECK before touching anything → honest E_NOMEM with no rollback on
     // the normal path. Budget (if set) AND the real physical free count. The
-    // pmm.free_total read races other allocators, but it's only a fast reject;
+    // pmm.free_count() read races other allocators, but it's only a fast reject;
     // back_anon_page under pmm_lock is the authority and rolls back on failure.
     if (a.budget != 0) {
         if (a.committed_bytes + a.bookkeeping_bytes + need_bytes > a.budget) {
             return cast(i32, abi.E_NOMEM);
         }
     }
-    if (cast(i64, pmm.free_total) < absent) { return cast(i32, abi.E_NOMEM); }
+    if (pmm.free_count() < absent) { return cast(i32, abi.E_NOMEM); }
 
     // The leaf table is read once per span, before this call maps anything
     // in it: what was absent then is exactly what this call backs (a table
@@ -762,6 +856,14 @@ fn commit_locked(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
     while (c < end) {
         let is i64 as se = _span_end(c, end);
         let is i64 as pt with mut = vmm.leaf_table(a.pml4_phys, c);
+        // A whole aligned 2 MiB with nothing under it, inside one area: one
+        // 2 MiB page when the buddy has a block for it.
+        if (pt == 0 && se - c == vmm.HUGE_SIZE && (c & 0x1FFFFF) == 0 && huge_fits(a, c) == 1) {
+            if (back_anon_huge(a.pml4_phys, c, prot) == 0) {
+                backed = backed + vmm.HUGE_PAGES;
+                pt = 1;
+            }
+        }
         if (pt != 1) {
             let is i64 as q with mut = c;
             while (q < se) {
@@ -793,12 +895,14 @@ fn commit_locked(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
 // decommit_locked: drop the frames backing [vaddr, vaddr+len), keeping the
 // reservation (the VMA stays). All anon, so the batch helper frees every present
 // page with a batched cross-cpu shootdown before reuse.
-fn decommit_locked(a as *Aspace, vaddr as i64, len as i64) as void {
+fn decommit_locked(a as *Aspace, vaddr as i64, len as i64) as i32 {
     let is i64 as start = page_align_down(vaddr);
     let is i64 as end = page_align_up(vaddr + len);
+    if (split_huge_edges(a, start, end) != 0) { return cast(i32, abi.E_NOMEM); }
     let is i64 as npages = (end - start) / pmm.PAGE_SIZE;
     let is i64 as dropped = tlb_batch_unmap_free(a.pml4_phys, start, npages, 0, cast(i32, 1));
     a.committed_bytes = a.committed_bytes - dropped * pmm.PAGE_SIZE;
+    return 0;
 }
 
 // unmap_range_pages: unmap [os, oe) of a live aspace (partial-overlap munmap),
@@ -923,6 +1027,9 @@ fn munmap(a as *Aspace, va as i64, len as i64) as i32 {
     let is i64 as start = page_align_down(va);
     let is i64 as end = page_align_up(va + len);
     lock.acquire(lk_ptr(a));
+    // A 2 MiB page the range cuts through becomes 4 KiB pages first; without
+    // a page table for that, nothing is unmapped.
+    if (split_huge_edges(a, start, end) != 0) { lock.release(lk_ptr(a)); return cast(i32, 0 - 1); }
     let is i32 as removed = release_locked(a, start, end);
     lock.release(lk_ptr(a));
     if (removed == 0) { return cast(i32, 0 - 1); }
@@ -953,9 +1060,9 @@ fn commit(a as *Aspace, vaddr as i64, len as i64, prot as i64) as i32 {
 fn decommit(a as *Aspace, vaddr as i64, len as i64) as i32 {
     if (cast(i64, a) == 0) { return cast(i32, abi.E_INVAL); }
     lock.acquire(lk_ptr(a));
-    decommit_locked(a, vaddr, len);
+    let is i32 as rc = decommit_locked(a, vaddr, len);
     lock.release(lk_ptr(a));
-    return 0;
+    return rc;
 }
 
 // mmap_phys: map an existing physically-contiguous range

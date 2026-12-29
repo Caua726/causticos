@@ -35,6 +35,7 @@ let is i32 as USAGE_PAGE_TABLE  = 2;
 let is i32 as USAGE_KERNEL_HEAP = 3;
 let is i32 as USAGE_BOOT_RESERVED = 5;
 let is i32 as USAGE_LOADED      = 6;   // the kernel image and the modules loaded with it
+let is i32 as USAGE_CPU_CACHE   = 7;   // free, held in a cpu's page cache (pcp below)
 
 // frame_meta[pfn] — one u8 per page (1 byte), down from the 12-byte
 // PageInfo (12x less resident: ~384KB -> ~32KB in 128MB). The block's
@@ -687,6 +688,15 @@ fn page_state(pfn as i32) as i32 { return fm_state(frame_meta_read(pfn)); }
 fn page_usage(pfn as i32) as i32 { return fm_usage(frame_meta_read(pfn)); }
 fn page_is_head(pfn as i32) as i32 { return fm_head(frame_meta_read(pfn)); }
 
+// 1 when the page is free: in the buddy, or in a cpu's page cache (which
+// keeps it marked allocated to itself so the buddy leaves it alone).
+fn page_is_free(pfn as i32) as i32 {
+    let is i32 as m = frame_meta_read(pfn);
+    if (fm_state(m) == PAGE_FREE) { return cast(i32, 1); }
+    if (fm_state(m) == PAGE_ALLOCATED && fm_usage(m) == USAGE_CPU_CACHE) { return cast(i32, 1); }
+    return cast(i32, 0);
+}
+
 fn page_set(pfn as i32, state as i32, usage as i32, order as i32, head as i32) as void {
     frame_meta_write(pfn, fm_build(state, usage, order, head));
 }
@@ -1158,83 +1168,245 @@ fn record_fail(order as i32, flags as i32) as void {
     last_fail_largest = largest;
 }
 
-// owner is kept for API stability; A1 dropped per-page owner tracking
-// (it returns with refcount/CoW later), so it is not threaded down here.
 // ============================================================
-// Pre-zeroed frame pool. A small cache of order-0 frames already wiped during
-// idle time, so a commit's ALLOC_ZERO doesn't pay the per-page zeroing burst
-// inline. Pooled frames are buddy-ALLOCATED (off the free list) but counted as
-// available in free_total — the buddy-alloc decrement is cancelled by a +1 when
-// pooled, so free_total = (buddy free) + (pool), and the budget pre-check stays
-// honest. The idle loop calls pzero_refill_one; alloc_pages serves from here
-// first for normal-zone order-0 zero allocs.
+// Per-cpu page cache
+//
+// Single pages — most of what is allocated and freed: page tables, the pages a
+// commit backs, heap growth — come and go through a small cache per cpu, so the
+// buddy's lock is taken once per batch rather than once per page, and a page
+// freed on a cpu is the next one that cpu hands out (still in its caches).
+// Linux keeps the same lists (per_cpu_pages).
+//
+// Each cpu has two lists: pages as freed ("dirty"), and pages already wiped
+// ("zeroed"), which that cpu's idle loop fills (pzero_refill_one) so a
+// commit's ALLOC_ZERO does not pay for the wipe. An empty list takes
+// PCP_BATCH pages from the buddy under one lock; a dirty list past PCP_HIGH
+// gives PCP_BATCH back the same way. A cached page is free: it counts in
+// free_total, and its frame_meta says ALLOCATED with USAGE_CPU_CACHE (so the
+// buddy never merges it, and freeing it again is caught). free_total is the
+// buddy's own count; free_count() adds the caches. A refill keeps the buddy
+// above min_reserve, so the reserve stays where ALLOC_EMERGENCY reaches it.
+// An allocation the buddy cannot meet drains every cpu's lists first.
+//
+// Each cpu's lists have their own lock, taken with interrupts off: only that
+// cpu takes it, except a drain from another, so it is always uncontended
+// unless memory is short. Order: a cpu's lock, then pmm_lock.
 // ============================================================
-let is i32 as PZERO_CAP = 64;            // 256 KiB cap
-let is [64]i32 as pzero_pool;
-let is i32 as pzero_count with mut = cast(i32, 0);
+let is i64 as PCP_CPUS  = 16;            // smp.MAX_CPUS
+let is i32 as PCP_CAP   = 64;            // per list
+let is i32 as PCP_BATCH = 16;
+let is i32 as PCP_HIGH  = 48;            // dirty pages kept before giving back
+let is i32 as PCP_ZCAP  = 32;            // zeroed pages the idle loop keeps ready
+let is [1024]i32 as pcp_dirty;           // [cpu * PCP_CAP + i]
+let is [1024]i32 as pcp_zero;
+let is [16]i32 as pcp_ndirty;
+let is [16]i32 as pcp_nzero;
+let is [16]i64 as pcp_locks;             // a lock.TicketLock each
 
-// The byte loop the compiler emits for `while (i < n) { p[i] = 0; }` is the
-// hot half of ALLOC_ZERO; the string engine does it in one instruction.
+// The kernel's general string-engine wipe; see memzero_asm.
 fn memzero(dst as *u8, n as i64) as void {
     asm("call memzero_asm\n");
     return;
 }
 
-// Pop a pre-zeroed frame, re-tagged with the caller's usage, or PFN_NONE.
-fn pzero_get(usage as i32) as i32 {
-    let is i64 as pflags = lock.acquire_irq(&pmm_lock);
-    if (pzero_count <= cast(i32, 0)) {
-        lock.release_irq(&pmm_lock, pflags);
-        return PFN_NONE;
+// This cpu's index for the cache, or -1 before the per-cpu areas exist (early
+// boot: the buddy directly).
+fn pcp_cpu() as i64 {
+    if (lock.gs_load(0) == 0) { return 0 - 1; }
+    let is i64 as c = lock.gs_load(8);            // PerCpu.cpu_id
+    if (c < 0 || c >= PCP_CPUS) { return 0 - 1; }
+    return c;
+}
+
+fn pcp_lock(c as i64) as *lock.TicketLock {
+    return cast(*lock.TicketLock, &pcp_locks[c]);
+}
+
+// Up to PCP_BATCH single pages off the buddy into cpu c's dirty list, under
+// one pmm_lock. Caller holds c's lock. Returns how many it took.
+fn pcp_refill_locked(c as i64) as i32 {
+    let is i64 as pf = lock.acquire_irq(&pmm_lock);
+    let is i32 as got with mut = cast(i32, 0);
+    let is i32 as n with mut = pcp_ndirty[c];
+    while (got < PCP_BATCH && n < PCP_CAP && free_total - got - min_reserve > cast(i32, 0)) {
+        let is i32 as fo with mut = cast(i32, 0 - 1);
+        let is i32 as pfn with mut = PFN_NONE;
+        let is i32 as so with mut = cast(i32, 0);
+        while (so <= MAX_BLOCK_ORDER) {
+            let is i32 as cand = fl_get(so);
+            if (cand != PFN_NONE) { fo = so; pfn = cand; so = MAX_BLOCK_ORDER + cast(i32, 1); }
+            so = so + cast(i32, 1);
+        }
+        if (fo < cast(i32, 0)) { got = PCP_BATCH; }
+        else {
+            remove_free(fo, pfn);
+            let is i32 as co with mut = fo;
+            while (co > cast(i32, 0)) {
+                co = co - cast(i32, 1);
+                let is i32 as upper = pfn + (cast(i32, 1) << co);
+                mark_free(upper, co);
+                insert_free(co, upper);
+            }
+            mark_alloc(pfn, cast(i32, 0), USAGE_CPU_CACHE);
+            pcp_dirty[c * cast(i64, PCP_CAP) + cast(i64, n)] = pfn;
+            n = n + cast(i32, 1);
+            got = got + cast(i32, 1);
+        }
     }
-    pzero_count = pzero_count - cast(i32, 1);
-    let is i32 as pfn = pzero_pool[pzero_count];
-    free_total = free_total - cast(i32, 1);          // now truly used
-    mark_alloc(pfn, cast(i32, 0), usage);            // re-tag usage (already alloc'd + zeroed)
-    lock.release_irq(&pmm_lock, pflags);
+    pcp_ndirty[c] = n;
+    free_total = free_total - got;
+    lock.release_irq(&pmm_lock, pf);
+    return got;
+}
+
+// Give `count` pages from the top of cpu c's dirty list back to the buddy,
+// under one pmm_lock. Caller holds c's lock.
+fn pcp_flush_locked(c as i64, count as i32) as void {
+    let is i64 as pf = lock.acquire_irq(&pmm_lock);
+    let is i32 as k with mut = cast(i32, 0);
+    while (k < count && pcp_ndirty[c] > cast(i32, 0)) {
+        let is i32 as n = pcp_ndirty[c] - cast(i32, 1);
+        pcp_ndirty[c] = n;
+        let is i32 as pfn = pcp_dirty[c * cast(i64, PCP_CAP) + cast(i64, n)];
+        mark_free(pfn, cast(i32, 0));
+        merge_insert(pfn, cast(i32, 0));
+        k = k + cast(i32, 1);
+    }
+    free_total = free_total + k;
+    lock.release_irq(&pmm_lock, pf);
+}
+
+// One page from this cpu's cache, tagged `usage`, wiped when `zero`; PFN_NONE
+// when the cpu has no cache yet or the buddy has nothing either.
+fn pcp_alloc(c as i64, zero as i32, usage as i32) as i32 {
+    let is *lock.TicketLock as l = pcp_lock(c);
+    let is i64 as f = lock.acquire_irq(l);
+    let is i32 as pfn with mut = PFN_NONE;
+    let is i32 as wiped with mut = cast(i32, 0);
+    if (zero != cast(i32, 0) && pcp_nzero[c] > cast(i32, 0)) {
+        pcp_nzero[c] = pcp_nzero[c] - cast(i32, 1);
+        pfn = pcp_zero[c * cast(i64, PCP_CAP) + cast(i64, pcp_nzero[c])];
+        wiped = cast(i32, 1);
+    } else {
+        if (pcp_ndirty[c] == cast(i32, 0)) { pcp_refill_locked(c); }
+        if (pcp_ndirty[c] > cast(i32, 0)) {
+            pcp_ndirty[c] = pcp_ndirty[c] - cast(i32, 1);
+            pfn = pcp_dirty[c * cast(i64, PCP_CAP) + cast(i64, pcp_ndirty[c])];
+        } else if (pcp_nzero[c] > cast(i32, 0)) {
+            pcp_nzero[c] = pcp_nzero[c] - cast(i32, 1);
+            pfn = pcp_zero[c * cast(i64, PCP_CAP) + cast(i64, pcp_nzero[c])];
+            wiped = cast(i32, 1);
+        }
+    }
+    if (pfn != PFN_NONE) {
+        page_set(pfn, PAGE_ALLOCATED, usage, cast(i32, 0), cast(i32, 1));
+    }
+    lock.release_irq(l, f);
+    if (pfn != PFN_NONE && zero != cast(i32, 0) && wiped == cast(i32, 0)) {
+        memzero(cast(*u8, phys_to_virt(pfn_to_phys(pfn))), PAGE_SIZE);
+    }
     return pfn;
 }
 
-// Add one freshly-zeroed frame to the pool (called from the idle loop). Returns
-// 1 if it added one, 0 if the pool is full or out of memory.
-fn pzero_refill_one() as i32 {
-    let is i64 as pf0 = lock.acquire_irq(&pmm_lock);
-    let is i32 as full0 with mut = cast(i32, 0);
-    if (pzero_count >= PZERO_CAP) { full0 = cast(i32, 1); }
-    lock.release_irq(&pmm_lock, pf0);
-    if (full0 != cast(i32, 0)) { return cast(i32, 0); }
+// A single page back into this cpu's cache. Caller checked it is an
+// allocated head.
+fn pcp_free(c as i64, pfn as i32) as void {
+    let is *lock.TicketLock as l = pcp_lock(c);
+    let is i64 as f = lock.acquire_irq(l);
+    if (pcp_ndirty[c] >= PCP_HIGH) { pcp_flush_locked(c, PCP_BATCH); }
+    page_set(pfn, PAGE_ALLOCATED, USAGE_CPU_CACHE, cast(i32, 0), cast(i32, 1));
+    pcp_dirty[c * cast(i64, PCP_CAP) + cast(i64, pcp_ndirty[c])] = pfn;
+    pcp_ndirty[c] = pcp_ndirty[c] + cast(i32, 1);
+    lock.release_irq(l, f);
+}
 
-    // Allocate a frame WITHOUT zeroing (buddy path decrements free_total).
-    let is i32 as pfn = alloc_pages(cast(i32, 0), cast(i32, 0), USAGE_KERNEL, cast(i32, 0));
-    if (pfn == PFN_NONE) { return cast(i32, 0); }
-    let is i64 as ptr = phys_to_virt(pfn_to_phys(pfn));
-    let is *u8 as zp = cast(*u8, ptr);
-    memzero(zp, PAGE_SIZE);
-
-    let is i64 as pflags = lock.acquire_irq(&pmm_lock);
-    let is i32 as full1 with mut = cast(i32, 0);
-    if (pzero_count >= PZERO_CAP) { full1 = cast(i32, 1); }
-    else {
-        pzero_pool[pzero_count] = pfn;
-        pzero_count = pzero_count + cast(i32, 1);
-        free_total = free_total + cast(i32, 1);      // count as available again
+// Every cpu's cached pages back to the buddy (an allocation it could not
+// meet, or a caller that needs the buddy whole). Returns how many.
+fn pcp_drain_all() as i64 {
+    let is i64 as total with mut = 0;
+    let is i64 as c with mut = 0;
+    while (c < PCP_CPUS) {
+        let is *lock.TicketLock as l = pcp_lock(c);
+        let is i64 as f = lock.acquire_irq(l);
+        let is i32 as nd = pcp_ndirty[c];
+        if (nd > cast(i32, 0)) { pcp_flush_locked(c, nd); }
+        // The zeroed list goes back too; it is wiped again when it refills.
+        let is i64 as pf = lock.acquire_irq(&pmm_lock);
+        let is i32 as nz = pcp_nzero[c];
+        let is i32 as k with mut = cast(i32, 0);
+        while (k < nz) {
+            let is i32 as pfn = pcp_zero[c * cast(i64, PCP_CAP) + cast(i64, k)];
+            mark_free(pfn, cast(i32, 0));
+            merge_insert(pfn, cast(i32, 0));
+            k = k + cast(i32, 1);
+        }
+        pcp_nzero[c] = cast(i32, 0);
+        free_total = free_total + nz;
+        lock.release_irq(&pmm_lock, pf);
+        lock.release_irq(l, f);
+        total = total + cast(i64, nd) + cast(i64, nz);
+        c = c + 1;
     }
-    lock.release_irq(&pmm_lock, pflags);
-    if (full1 != cast(i32, 0)) { free_pages(pfn, cast(i32, 0)); return cast(i32, 0); }  // race: pool filled
+    return total;
+}
+
+// Pages free: the buddy's and every cpu's cache. Read without locks — a
+// figure for reports and fast rejects, not a promise.
+fn free_count() as i64 {
+    let is i64 as n with mut = cast(i64, free_total);
+    let is i64 as c with mut = 0;
+    while (c < PCP_CPUS) {
+        n = n + cast(i64, pcp_ndirty[c]) + cast(i64, pcp_nzero[c]);
+        c = c + 1;
+    }
+    return n;
+}
+
+// Called by this cpu's idle loop: wipe one page into its zeroed list. 1 if it
+// added one, 0 when the list is full or there is no page to spare.
+fn pzero_refill_one() as i32 {
+    let is i64 as c = pcp_cpu();
+    if (c < 0) { return cast(i32, 0); }
+    let is *lock.TicketLock as l = pcp_lock(c);
+    let is i64 as f = lock.acquire_irq(l);
+    if (pcp_nzero[c] >= PCP_ZCAP) { lock.release_irq(l, f); return cast(i32, 0); }
+    if (pcp_ndirty[c] == cast(i32, 0)) { pcp_refill_locked(c); }
+    if (pcp_ndirty[c] == cast(i32, 0)) { lock.release_irq(l, f); return cast(i32, 0); }
+    pcp_ndirty[c] = pcp_ndirty[c] - cast(i32, 1);
+    let is i32 as pfn = pcp_dirty[c * cast(i64, PCP_CAP) + cast(i64, pcp_ndirty[c])];
+    // Wiped with the lock held: only this cpu uses the list, and only a drain
+    // from another would wait (one page, ~100 ns).
+    memzero(cast(*u8, phys_to_virt(pfn_to_phys(pfn))), PAGE_SIZE);
+    pcp_zero[c * cast(i64, PCP_CAP) + cast(i64, pcp_nzero[c])] = pfn;
+    pcp_nzero[c] = pcp_nzero[c] + cast(i32, 1);
+    lock.release_irq(l, f);
     return cast(i32, 1);
+}
+
+// Turn an allocated block of 2^order pages into 2^order single-page
+// allocations, each freed on its own (a 2 MiB mapping partly unmapped).
+fn split_alloc(pfn as i32, order as i32) as void {
+    let is i32 as m = frame_meta_read(pfn);
+    if (fm_state(m) != PAGE_ALLOCATED || fm_head(m) == cast(i32, 0)) { panic("split: not an allocated head", 28); }
+    let is i32 as usage = fm_usage(m);
+    let is i32 as cnt = cast(i32, 1) << order;
+    let is i32 as i with mut = cast(i32, 0);
+    while (i < cnt) {
+        page_set(pfn + i, PAGE_ALLOCATED, usage, cast(i32, 0), cast(i32, 1));
+        i = i + cast(i32, 1);
+    }
 }
 
 fn alloc_pages(flags as i32, order as i32, usage as i32, owner as i32) as i32 {
     if (order > MAX_BLOCK_ORDER) { return PFN_NONE; }
 
-    // Fast path: a pre-zeroed order-0 frame for a normal-zone ALLOC_ZERO (the
-    // common commit/back-page case). Skips the inline per-page wipe.
-    if (order == cast(i32, 0)) {
-        if ((flags & ALLOC_ZERO) != cast(i32, 0)) {
-            if ((flags & ALLOC_BELOW_4G) == cast(i32, 0)) {
-                let is i32 as pooled = pzero_get(usage);
-                if (pooled != PFN_NONE) { return pooled; }
-            }
+    // A single page from this cpu's cache (pcp above), unless it must be
+    // below 4 GiB or dip into the reserve: those go to the buddy.
+    if (order == cast(i32, 0) && (flags & (ALLOC_BELOW_4G | ALLOC_EMERGENCY)) == cast(i32, 0)) {
+        let is i64 as c = pcp_cpu();
+        if (c >= 0) {
+            let is i32 as cached = pcp_alloc(c, flags & ALLOC_ZERO, usage);
+            if (cached != PFN_NONE) { return cached; }
         }
     }
 
@@ -1310,6 +1482,13 @@ fn alloc_pages(flags as i32, order as i32, usage as i32, owner as i32) as i32 {
     // (non-IRQ) lock, so it cannot run from inside an interrupt, and a second
     // attempt after a reclaim that freed nothing is just a slower failure.
     lock.release_irq(&pmm_lock, pflags);
+    // Pages sitting in the cpus' caches first: they are free, only not here.
+    if (drain_retry == cast(i32, 0) && pcp_drain_all() > 0) {
+        drain_retry = cast(i32, 1);
+        let is i32 as again = alloc_pages(flags, order, usage, owner);
+        drain_retry = cast(i32, 0);
+        if (again != PFN_NONE) { return again; }
+    }
     if (img_reclaim_fn != 0 && irq_context() == 0 && reclaiming == cast(i32, 0)) {
         reclaiming = 1;
         let is i64 as freed = call(cast(fn() as i64, img_reclaim_fn));
@@ -1331,6 +1510,10 @@ fn alloc_pages(flags as i32, order as i32, usage as i32, owner as i32) as i32 {
 // allocate, but a future reclaimer that did would otherwise recurse forever.
 let is i64 as img_reclaim_fn with mut = 0;
 let is i32 as reclaiming with mut = 0;
+// An allocation retried after draining the cpu caches does not drain again.
+// Not per cpu: two cpus short of memory at once both drain and retry, and a
+// third that finds it set just goes on to reclaim.
+let is i32 as drain_retry with mut = 0;
 
 fn set_img_reclaim(fp as i64) as void { img_reclaim_fn = fp; }
 
@@ -1382,6 +1565,12 @@ fn free_pages(pfn as i32, order as i32) as void {
     // structural variant). The old refcount!=1 panic is gone with aux0.
     if (fm_state(m) != PAGE_ALLOCATED) { panic("free: not alloc", 15); }
     if (fm_head(m) == cast(i32, 0)) { panic("free: not head", 14); }
+    if (fm_usage(m) == USAGE_CPU_CACHE) { panic("free: page already free (cpu cache)", 35); }
+
+    if (order == cast(i32, 0)) {
+        let is i64 as c = pcp_cpu();
+        if (c >= 0) { pcp_free(c, pfn); return; }
+    }
 
     let is i64 as pflags = lock.acquire_irq(&pmm_lock);
 
@@ -1513,7 +1702,7 @@ fn total_bytes() as i64 {
 fn buddy_selftest() as void {
     serial.println("pmm.selftest: buddy", 19);
 
-    let is i64 as base_total = cast(i64, free_total);
+    let is i64 as base_total = free_count();
     let is i32 as fl = cast(i32, 0);
 
     // 1. Allocate blocks of varied orders.
@@ -1542,7 +1731,7 @@ fn buddy_selftest() as void {
     free_pages(p10, cast(i32, 10));
     free_pages(p2, cast(i32, 2));
     free_pages(p0, cast(i32, 0));
-    let is i64 as after_total = cast(i64, free_total);
+    let is i64 as after_total = free_count();
     if (after_total != base_total) { panic("selftest: leak", 14); }
 
     // 4. Coalescing proof (deterministic): an order-10 block, once freed,
@@ -1583,7 +1772,7 @@ fn buddy_selftest() as void {
     free_pages(b, cast(i32, 0));
 
     // Nothing left allocated; pool back to baseline.
-    let is i64 as final_total = cast(i64, free_total);
+    let is i64 as final_total = free_count();
     if (final_total != base_total) { panic("selftest: final leak", 20); }
 
     // Footprint: frame_meta (2 B/page) vs the old 12-byte PageInfo.
@@ -1604,33 +1793,61 @@ fn buddy_selftest() as void {
     serial.println("pmm.selftest: buddy PASS", 24);
 }
 
-// Pre-zeroed pool: refill a few frames, confirm an ALLOC_ZERO order-0 alloc is
-// served from the pool (count drops) and is zeroed, then drain and confirm
-// free_total round-tripped (pooled frames count as available throughout).
+// The per-cpu page cache: the idle refill wipes pages into the zeroed list and
+// ALLOC_ZERO takes one (zeroed); a freed page goes on the dirty list and is
+// the next single page handed out; a burst of frees past PCP_HIGH gives pages
+// back to the buddy; a drain empties every list; and the count of free pages
+// comes back to where it started.
 fn pzero_smoke() as void {
     serial.println("pmm.pzero_smoke: start", 22);
     let is i32 as ok with mut = cast(i32, 1);
-    let is i32 as base = free_total;
+    let is i64 as base = free_count();
+    let is i64 as c = pcp_cpu();
+    if (c < 0) { panic("pmm.pzero_smoke: no per-cpu area", 32); }
 
     let is i32 as i with mut = cast(i32, 0);
     while (i < cast(i32, 4)) { pzero_refill_one(); i = i + cast(i32, 1); }
-    if (pzero_count < cast(i32, 1)) { ok = cast(i32, 0); }
-    let is i32 as cnt_before = pzero_count;
-
+    if (pcp_nzero[c] < cast(i32, 1)) { ok = cast(i32, 0); }
+    let is i32 as nz = pcp_nzero[c];
     let is i32 as got = alloc_pages(ALLOC_ZERO, cast(i32, 0), USAGE_KERNEL, cast(i32, 0));
     if (got == PFN_NONE) { ok = cast(i32, 0); }
-    if (pzero_count != cnt_before - cast(i32, 1)) { ok = cast(i32, 0); }   // served from the pool
+    if (pcp_nzero[c] != nz - cast(i32, 1)) { ok = cast(i32, 0); }            // from the zeroed list
     let is *i64 as zp = cast(*i64, phys_to_virt(pfn_to_phys(got)));
-    if (zp[0] != 0) { ok = cast(i32, 0); }
-    if (zp[511] != 0) { ok = cast(i32, 0); }                                // last qword of the page
+    if (zp[0] != 0 || zp[511] != 0) { ok = cast(i32, 0); }
+    if (page_usage(got) != USAGE_KERNEL) { ok = cast(i32, 0); }
+    zp[7] = 0x5A5A;                                                       // dirty it
+    let is i32 as nd = pcp_ndirty[c];
     free_pages(got, cast(i32, 0));
+    if (pcp_ndirty[c] != nd + cast(i32, 1)) { ok = cast(i32, 0); }         // onto the dirty list
+    if (page_usage(got) != USAGE_CPU_CACHE) { ok = cast(i32, 0); }
+    let is i32 as again = alloc_pages(cast(i32, 0), cast(i32, 0), USAGE_KERNEL, cast(i32, 0));
+    if (again != got) { ok = cast(i32, 0); }                               // the page just freed
+    // ALLOC_ZERO on a dirty page wipes it.
+    free_pages(again, cast(i32, 0));
+    let is i32 as zgot = alloc_pages(ALLOC_ZERO, cast(i32, 0), USAGE_KERNEL, cast(i32, 0));
+    let is *i64 as zq = cast(*i64, phys_to_virt(pfn_to_phys(zgot)));
+    if (zq[7] != 0) { ok = cast(i32, 0); }
+    free_pages(zgot, cast(i32, 0));
 
-    while (pzero_count > cast(i32, 0)) {
-        let is i32 as p = pzero_get(USAGE_KERNEL);
-        if (p == PFN_NONE) { pzero_count = cast(i32, 0); }
-        else { free_pages(p, cast(i32, 0)); }
+    // A burst: 100 pages out and back; the dirty list stays bounded.
+    let is [100]i32 as burst;
+    i = cast(i32, 0);
+    while (i < cast(i32, 100)) {
+        burst[i] = alloc_pages(cast(i32, 0), cast(i32, 0), USAGE_KERNEL, cast(i32, 0));
+        if (burst[i] == PFN_NONE) { ok = cast(i32, 0); }
+        i = i + cast(i32, 1);
     }
-    if (free_total != base) { ok = cast(i32, 0); }
+    i = cast(i32, 0);
+    while (i < cast(i32, 100)) {
+        if (burst[i] != PFN_NONE) { free_pages(burst[i], cast(i32, 0)); }
+        i = i + cast(i32, 1);
+    }
+    if (pcp_ndirty[c] > PCP_HIGH) { ok = cast(i32, 0); }
+    if (free_count() != base) { ok = cast(i32, 0); }
+
+    pcp_drain_all();
+    if (pcp_ndirty[c] != cast(i32, 0) || pcp_nzero[c] != cast(i32, 0)) { ok = cast(i32, 0); }
+    if (cast(i64, free_total) != base) { ok = cast(i32, 0); }
 
     if (ok != cast(i32, 0)) { serial.println("pmm.pzero_smoke: PASS", 21); }
     else { panic("pmm.pzero_smoke FAIL", 20); }
