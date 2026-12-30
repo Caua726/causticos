@@ -51,3 +51,6 @@ bin  files
 bin  imgview
 bin  thumbgen
 bin  wallpaper
+# Putting the system on a disk (apps/instalar), and its filesystem maker.
+bin  instalar
+bin  mkfs
