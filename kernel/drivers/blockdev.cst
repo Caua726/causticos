@@ -1,0 +1,383 @@
+// blockdev.cst — DEV_BLOCK: a disk, a partition or the live root, as a key
+// whose reads and writes are its sectors (abi.cst, DEV_BLOCK).
+//
+// Every StorageDevice the registry takes gets a DEV_BLOCK entry here (the
+// registry calls publish(), wired by main.cst), and a whole disk that is not
+// volatile has its partition table read then (gpt.rescan), so its partitions
+// are registered — and published — right behind it.
+//
+// Entries are slots, one per device NAME, never reused for another name: the
+// index userspace holds for "ahci-p0p1" names "ahci-p0p1" for the whole boot,
+// and while that partition is gone (its disk's table re-read without it) the
+// slot answers E_NOENT. When a partition by that name comes back it is the
+// same slot again — the id word in DEV_INFO tells the two apart. The slot
+// count is bounded (BLK_MAX); a device past it is still registered with the
+// storage layer (it mounts, root=uuid: finds it) but has no key, and the
+// serial line says so.
+//
+// A key's reads and writes go through a bounce buffer of its own: physically
+// contiguous and below 4 GiB, which is what a disk controller DMAs to (one
+// AHCI command, one PRDT entry), up to BOUNCE bytes per command. Raw writes
+// are refused while a volume on the disk is mounted (storage.raw_write_begin):
+// nothing writes sectors from under the filesystem.
+
+use "storage.cst" as storage;
+use "gpt.cst"     as gpt;
+use "driver.cst"  as driver;
+use "kobject.cst" as kobject;
+use "heap.cst"    as heap;
+use "pmm.cst"     as pmm;
+use "lock.cst"    as lock;
+use "mutex.cst"   as mutex;
+use "serial.cst"  as serial;
+use "abi.cst"     as abi;
+
+let is i64 as BLK_MAX with imut = 32;
+let is i64 as BOUNCE_ORDER with imut = 4;              // 16 pages
+let is i64 as BOUNCE with imut = 65536;
+
+struct Slot {
+    used as i64;       // has a name: the slot is this name's for the boot
+    dev as i64;        // *storage.StorageDevice while it is registered, else 0
+    n0 as i64;         // the name, 32 bytes
+    n1 as i64;
+    n2 as i64;
+    n3 as i64;
+}
+
+let is [32]Slot as slots with mut;
+let is lock.TicketLock as blk_lk with mut;
+
+// One open key. All i64; the mutex orders two threads (or a ring worker and a
+// plain read) using one key, since the bounce buffer is the key's.
+struct BlockFile {
+    dev as i64;          // *storage.StorageDevice, with a reference
+    pos as i64;
+    writer as i64;       // opened with DEV_OPEN_WRITE
+    wrote as i64;        // something was written: flush at close, re-read a disk's table
+    bounce as i64;       // HHDM address of BOUNCE bytes, contiguous
+    ss as i64;
+    nsec as i64;
+    mx as mutex.Mutex;
+}
+
+let is kobject.KObjectOps as BLOCK_OPS with mut;
+
+fn init() as void {
+    BLOCK_OPS.read = fn_ptr(b_read);
+    BLOCK_OPS.write = fn_ptr(b_write);
+    BLOCK_OPS.close = fn_ptr(b_close);
+    BLOCK_OPS.lseek = fn_ptr(b_lseek);
+    BLOCK_OPS.pread = fn_ptr(b_pread);
+    BLOCK_OPS.pwrite = fn_ptr(b_pwrite);
+}
+
+fn _same_name(s as *Slot, dev as *storage.StorageDevice) as i64 {
+    let is *u8 as nm = cast(*u8, &s.n0);
+    let is i64 as k with mut = 0;
+    while (k < 32) {
+        if (nm[k] != dev.name[k]) { return 0; }
+        if (nm[k] == cast(u8, 0)) { return 1; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// The registry is taking dev (storage.register, no lock held, before dev is
+// on the list): give it its slot, and read a disk's partition table.
+fn publish(dev as *storage.StorageDevice) as void {
+    let is i64 as fl = lock.acquire_irq(&blk_lk);
+    let is i64 as found with mut = 0 - 1;
+    let is i64 as fresh with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < BLK_MAX && found < 0) {
+        if (slots[i].used != 0 && slots[i].dev == 0 && _same_name(&slots[i], dev) == 1) { found = i; }
+        i = i + 1;
+    }
+    i = 0;
+    while (found < 0 && i < BLK_MAX) {
+        if (slots[i].used == 0) {
+            found = i;
+            fresh = 1;
+            slots[i].used = 1;
+            let is *u8 as nm = cast(*u8, &slots[i].n0);
+            let is i64 as k with mut = 0;
+            while (k < 32) { nm[k] = dev.name[k]; k = k + 1; }
+        }
+        i = i + 1;
+    }
+    if (found >= 0) {
+        slots[found].dev = cast(i64, dev);
+        dev.slot = found;
+    }
+    lock.release_irq(&blk_lk, fl);
+    if (found < 0) {
+        serial.print("blockdev: no DEV_BLOCK entry left for ", 38);
+        let is i64 as k2 with mut = 0;
+        while (k2 < 32 && dev.name[k2] != cast(u8, 0)) { serial.putc(cast(i64, dev.name[k2])); k2 = k2 + 1; }
+        serial.println("", 0);
+    } else if (fresh == 1) {
+        driver.device_register(abi.DEV_BLOCK, cast(i64, fn_ptr(acquire)), found, dev.hw);
+    }
+    if (cast(i64, dev.parent) == 0 && dev.is_volatile == 0) {
+        let is i64 as np = gpt.rescan(dev);
+        // A disk with a partition table is not a filesystem itself: the root
+        // on it is named (root=uuid:), never guessed at the whole disk.
+        if (np > 0) { dev.boot_prio = storage.PRIO_NONE; }
+    }
+}
+
+// dev is leaving the registry (gpt.cst): its slot goes quiet.
+fn vanish(dev as *storage.StorageDevice) as void {
+    let is i64 as fl = lock.acquire_irq(&blk_lk);
+    if (dev.slot >= 0 && dev.slot < BLK_MAX && slots[dev.slot].dev == cast(i64, dev)) {
+        slots[dev.slot].dev = 0;
+    }
+    lock.release_irq(&blk_lk, fl);
+}
+
+// The device in slot `index`, with a reference; 0 when the slot is empty or
+// out of range. The slot is read under blk_lk and the reference taken under
+// the registry's lock after checking the device is still on the list: one
+// retired in between is off it (gpt unlinks before it retires).
+fn _hold(index as i64) as *storage.StorageDevice {
+    if (index < 0 || index >= BLK_MAX) { return cast(*storage.StorageDevice, 0); }
+    let is i64 as fl = lock.acquire_irq(&blk_lk);
+    let is i64 as d = slots[index].dev;
+    lock.release_irq(&blk_lk, fl);
+    if (d == 0) { return cast(*storage.StorageDevice, 0); }
+    let is *storage.StorageDevice as dev = cast(*storage.StorageDevice, d);
+    storage.reg_lock();
+    let is i64 as ok with mut = 0;
+    let is *storage.StorageDevice as w with mut = storage.head();
+    while (cast(i64, w) != 0 && ok == 0) {
+        if (cast(i64, w) == d) { ok = 1; }
+        w = w.next;
+    }
+    if (ok == 1) { dev.refs = dev.refs + 1; }
+    storage.reg_unlock();
+    if (ok == 0) { return cast(*storage.StorageDevice, 0); }
+    return dev;
+}
+
+// SYS_DEV_OPEN(DEV_BLOCK, index, flags): a key, or a small errno.
+fn acquire(ctx as i64, flags as i64) as i64 {
+    if ((flags & (0 - 1 - abi.DEV_OPEN_WRITE)) != 0) { return abi.E_INVAL; }
+    let is *storage.StorageDevice as dev = _hold(ctx);
+    if (cast(i64, dev) == 0) { return abi.E_NOENT; }
+    let is i64 as writer = flags & abi.DEV_OPEN_WRITE;
+    if (writer != 0) {
+        let is i64 as w = storage.writer_take(dev);
+        if (w != 0) { storage.put(dev); return w; }
+    }
+    let is i64 as mem = heap.kmalloc(sizeof(BlockFile), pmm.ALLOC_ZERO);
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_BELOW_4G, cast(i32, BOUNCE_ORDER),
+                                        pmm.USAGE_KERNEL, cast(i32, 0));
+    if (mem == 0 || pfn == pmm.PFN_NONE) {
+        if (mem != 0) { heap.kfree(mem); }
+        if (pfn != pmm.PFN_NONE) { pmm.free_pages(pfn, cast(i32, BOUNCE_ORDER)); }
+        if (writer != 0) { storage.writer_drop(dev); }
+        storage.put(dev);
+        return abi.E_NOMEM;
+    }
+    let is *BlockFile as bf = cast(*BlockFile, mem);
+    bf.dev = cast(i64, dev);
+    bf.pos = 0;
+    bf.writer = writer;
+    bf.wrote = 0;
+    bf.bounce = pmm.pfn_to_phys(pfn) + pmm.hhdm;
+    bf.ss = storage.sector_size(dev);
+    bf.nsec = storage.sector_count(dev);
+    mutex.name(&bf.mx, "blockdev", 8);
+    let is i64 as ko = kobject.ko_alloc(kobject.KOBJ_BLOCK, &BLOCK_OPS, mem);
+    if (ko == 0) {
+        b_close(mem);
+        return abi.E_NOMEM;
+    }
+    return ko;
+}
+
+// The CPU's string engine (memcpy_asm in random_asm.s), as pagecache uses it.
+fn _copy(dst as i64, src as i64, n as i64) as void {
+    asm("call memcpy_asm\n");
+    return;
+}
+
+// The part of [off, off+n) that is on the device, as a byte count; E_INVAL
+// for a request that is not whole sectors.
+fn _span(bf as *BlockFile, off as i64, n as i64) as i64 {
+    if (off < 0 || n < 0) { return abi.E_INVAL; }
+    if (off % bf.ss != 0 || n % bf.ss != 0) { return abi.E_INVAL; }
+    let is i64 as size = bf.nsec * bf.ss;
+    if (off >= size) { return 0; }
+    if (n > size - off) { return size - off; }
+    return n;
+}
+
+fn _pread_locked(bf as *BlockFile, buf as i64, n as i64, off as i64) as i64 {
+    let is i64 as want = _span(bf, off, n);
+    if (want <= 0) { return want; }
+    let is *storage.StorageDevice as dev = cast(*storage.StorageDevice, bf.dev);
+    let is i64 as done with mut = 0;
+    while (done < want) {
+        let is i64 as chunk with mut = want - done;
+        if (chunk > BOUNCE) { chunk = BOUNCE; }
+        let is i32 as rc = storage.read_lba(dev, (off + done) / bf.ss, chunk / bf.ss, cast(*u8, bf.bounce));
+        if (rc != 0) {
+            if (done > 0) { return done; }
+            return abi.E_IO;
+        }
+        _copy(buf + done, bf.bounce, chunk);
+        done = done + chunk;
+    }
+    return done;
+}
+
+fn _pwrite_locked(bf as *BlockFile, buf as i64, n as i64, off as i64) as i64 {
+    if (bf.writer == 0) { return abi.E_BADF; }
+    let is i64 as want = _span(bf, off, n);
+    if (want < 0) { return want; }
+    if (want == 0 && n > 0) { return abi.E_NOSPC; }
+    if (want == 0) { return 0; }
+    let is *storage.StorageDevice as dev = cast(*storage.StorageDevice, bf.dev);
+    let is i64 as g = storage.raw_write_begin(dev);
+    if (g != 0) { return g; }
+    bf.wrote = 1;
+    let is i64 as done with mut = 0;
+    while (done < want) {
+        let is i64 as chunk with mut = want - done;
+        if (chunk > BOUNCE) { chunk = BOUNCE; }
+        _copy(bf.bounce, buf + done, chunk);
+        let is i32 as rc = storage.write_lba(dev, (off + done) / bf.ss, chunk / bf.ss, cast(*u8, bf.bounce));
+        if (rc != 0) {
+            storage.raw_write_end(dev);
+            if (done > 0) { return done; }
+            return abi.E_IO;
+        }
+        done = done + chunk;
+    }
+    storage.raw_write_end(dev);
+    return done;
+}
+
+fn b_pread(priv as i64, buf as i64, n as i64, off as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    mutex.acquire(&bf.mx);
+    let is i64 as r = _pread_locked(bf, buf, n, off);
+    mutex.release(&bf.mx);
+    return r;
+}
+
+fn b_pwrite(priv as i64, buf as i64, n as i64, off as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    mutex.acquire(&bf.mx);
+    let is i64 as r = _pwrite_locked(bf, buf, n, off);
+    mutex.release(&bf.mx);
+    return r;
+}
+
+fn b_read(priv as i64, buf as i64, n as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    mutex.acquire(&bf.mx);
+    let is i64 as r = _pread_locked(bf, buf, n, bf.pos);
+    if (r > 0) { bf.pos = bf.pos + r; }
+    mutex.release(&bf.mx);
+    return r;
+}
+
+fn b_write(priv as i64, buf as i64, n as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    mutex.acquire(&bf.mx);
+    let is i64 as r = _pwrite_locked(bf, buf, n, bf.pos);
+    if (r > 0) { bf.pos = bf.pos + r; }
+    mutex.release(&bf.mx);
+    return r;
+}
+
+fn b_lseek(priv as i64, off as i64, whence as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    mutex.acquire(&bf.mx);
+    let is i64 as base with mut = 0;
+    if (whence == abi.SEEK_CUR) { base = bf.pos; }
+    else if (whence == abi.SEEK_END) { base = bf.nsec * bf.ss; }
+    else if (whence != abi.SEEK_SET) { mutex.release(&bf.mx); return abi.E_INVAL; }
+    let is i64 as np = base + off;
+    if (np < 0 || np % bf.ss != 0) { mutex.release(&bf.mx); return abi.E_INVAL; }
+    bf.pos = np;
+    mutex.release(&bf.mx);
+    return np;
+}
+
+// The last reference: what was written is made durable (the disk's cache
+// flushed), and a whole disk that was written has its table read again. The
+// answer is the first thing that failed: E_IO for the flush, E_BUSY when the
+// new table could not take effect because a partition that would change is
+// held.
+fn b_close(priv as i64) as i64 {
+    let is *BlockFile as bf = cast(*BlockFile, priv);
+    let is *storage.StorageDevice as dev = cast(*storage.StorageDevice, bf.dev);
+    let is i64 as rc with mut = abi.E_OK;
+    if (bf.wrote != 0) {
+        if (storage.flush(dev) != 0) { rc = abi.E_IO; }
+    }
+    if (bf.writer != 0) { storage.writer_drop(dev); }
+    if (bf.wrote != 0 && cast(i64, dev.parent) == 0 && dev.is_volatile == 0) {
+        let is i64 as np = gpt.rescan(dev);
+        if (np == abi.E_BUSY && rc == abi.E_OK) { rc = abi.E_BUSY; }
+    }
+    if (bf.bounce != 0) {
+        pmm.free_pages(pmm.phys_to_pfn(bf.bounce - pmm.hhdm), cast(i32, BOUNCE_ORDER));
+    }
+    storage.put(dev);
+    heap.kfree(priv);
+    return rc;
+}
+
+// The StorageDevice behind a block key (for SYS_MOUNT), or 0 when the key is
+// not one. The key's reference keeps it alive for the call.
+fn device_of(ko as i64) as *storage.StorageDevice {
+    if (kobject.ko_type(ko) != kobject.KOBJ_BLOCK) { return cast(*storage.StorageDevice, 0); }
+    let is *BlockFile as bf = cast(*BlockFile, kobject.ko_priv(ko));
+    return cast(*storage.StorageDevice, bf.dev);
+}
+
+// SYS_DEV_INFO for DEV_BLOCK: `words` (8 or DEV_INFO_EXT_WORDS) into out.
+// 0, or E_NOENT for an empty or unknown slot.
+fn info(index as i64, out as *i64, words as i64) as i64 {
+    let is *storage.StorageDevice as dev = _hold(index);
+    if (cast(i64, dev) == 0) { return abi.E_NOENT; }
+    let is i64 as k with mut = 0;
+    while (k < words) { out[k] = 0; k = k + 1; }
+    out[0] = abi.DEV_BLOCK;
+    out[1] = index;
+    let is *u8 as nm = cast(*u8, &out[4]);
+    k = 0;
+    while (k < 32) { nm[k] = dev.name[k]; k = k + 1; }
+    if (words >= abi.DEV_INFO_EXT_WORDS) {
+        out[abi.BLOCK_W_SECTORS] = storage.sector_count(dev);
+        out[abi.BLOCK_W_SECSIZE] = storage.sector_size(dev);
+        out[abi.BLOCK_W_FLAGS] = storage.flags_of(dev);
+        out[abi.BLOCK_W_PARENT] = 0 - 1;
+        if (cast(i64, dev.parent) != 0) {
+            out[abi.BLOCK_W_PARENT] = dev.parent.slot;
+            out[abi.BLOCK_W_START] = dev.part_start;
+            out[abi.BLOCK_W_PARTNUM] = dev.part_num;
+            out[abi.BLOCK_W_GUID] = dev.guid0;
+            out[abi.BLOCK_W_GUID + 1] = dev.guid1;
+            out[abi.BLOCK_W_TYPE] = dev.type0;
+            out[abi.BLOCK_W_TYPE + 1] = dev.type1;
+        }
+        out[abi.BLOCK_W_ID] = dev.id;
+        out[abi.BLOCK_W_MODEL] = dev.model0;
+        out[abi.BLOCK_W_MODEL + 1] = dev.model1;
+        out[abi.BLOCK_W_MODEL + 2] = dev.model2;
+        out[abi.BLOCK_W_MODEL + 3] = dev.model3;
+        out[abi.BLOCK_W_MODEL + 4] = dev.model4;
+        out[abi.BLOCK_W_MODEL + 5] = dev.model5;
+    }
+    storage.put(dev);
+    return 0;
+}
+
+fn publish_ptr() as i64 { return cast(i64, fn_ptr(publish)); }
+fn vanish_ptr() as i64 { return cast(i64, fn_ptr(vanish)); }
