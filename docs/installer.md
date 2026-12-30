@@ -8,8 +8,12 @@ from a terminal:
 
 ```sh
 instalar --list                                    # the disks, and whether each can take it
-instalar --disk ahci-p0 --yes [--timezone Area/City] [--keymap NAME]
+hw block instalar --disk ahci-p0 --yes [--timezone Area/City] [--keymap NAME]
 ```
+
+Writing to a disk takes a key to the disks. The launcher hands the installer
+one, but a command typed in a terminal holds none until `hw block` gives it.
+Listing the disks needs no key.
 
 ## The window
 
