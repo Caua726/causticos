@@ -18,6 +18,10 @@
 # pipeline, and Ctrl+C through QEMU's keyboard, then checks the command output.
 # `--interaction-only` isolates that real-input gate.
 #
+# And the installer (scripts/test-install.sh): the live ISO installs onto an
+# empty disk, and the disk alone then boots by BIOS, UEFI and BIOS again, each
+# boot reading what the last wrote to /var. `--install-only` runs just that.
+#
 # What the script this replaces got wrong, and why each is fixed here:
 #
 #   - It worked on build/disk.img — the same file the development flow uses — so
@@ -50,6 +54,7 @@ RUNS=1
 TOUT=25
 GATES="live persist smoke uefi nohpet"
 INTERACTION_ONLY=0
+INSTALL=1
 KEEP=0
 USE_ACCEL=0
 
@@ -68,6 +73,8 @@ usage: caustic-mk run verify -- [options]
   --uefi-only      only the uefi gate (the live ISO through OVMF, at 128M)
   --nohpet-only    only the nohpet gate (the smoke boot with no HPET)
   --interaction-only only the real shell interaction gate (ps, pipes, Ctrl+C)
+  --install-only   only the install gate (live ISO onto a disk, then the disk
+                   alone by BIOS and UEFI)
   --keep-logs      leave the serial logs in build/verify/ for inspection
   --kvm            use the host accelerator (default: TCG, so the sweep is
                    identical on every machine)
@@ -79,12 +86,13 @@ while [ $# -gt 0 ]; do
         --smp) SMPS="$2"; shift 2 ;;
         --runs) RUNS="$2"; shift 2 ;;
         --timeout) TOUT="$2"; shift 2 ;;
-        --live-only) GATES="live"; shift ;;
-        --persist-only) GATES="persist"; shift ;;
-        --smoke-only) GATES="smoke"; shift ;;
-        --uefi-only) GATES="uefi"; shift ;;
-        --nohpet-only) GATES="nohpet"; shift ;;
-        --interaction-only) GATES=""; INTERACTION_ONLY=1; shift ;;
+        --live-only) GATES="live"; INSTALL=0; shift ;;
+        --persist-only) GATES="persist"; INSTALL=0; shift ;;
+        --smoke-only) GATES="smoke"; INSTALL=0; shift ;;
+        --uefi-only) GATES="uefi"; INSTALL=0; shift ;;
+        --nohpet-only) GATES="nohpet"; INSTALL=0; shift ;;
+        --interaction-only) GATES=""; INTERACTION_ONLY=1; INSTALL=0; shift ;;
+        --install-only) GATES=""; INTERACTION_ONLY=1; INSTALL=2; shift ;;
         --keep-logs) KEEP=1; shift ;;
         --kvm) USE_ACCEL=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -327,12 +335,24 @@ for gate in $GATES; do
     done
 done
 
-echo
-echo "=== gate: interaction ($ACCEL_NAME) ==="
-if QEMU_ACCEL="$ACCEL_NAME" bash scripts/test-shell-interaction.sh; then
-    TOTAL_PASS=$((TOTAL_PASS+1))
-else
-    TOTAL_FAIL=$((TOTAL_FAIL+1))
+if [ "$INSTALL" != 2 ]; then
+    echo
+    echo "=== gate: interaction ($ACCEL_NAME) ==="
+    if QEMU_ACCEL="$ACCEL_NAME" bash scripts/test-shell-interaction.sh; then
+        TOTAL_PASS=$((TOTAL_PASS+1))
+    else
+        TOTAL_FAIL=$((TOTAL_FAIL+1))
+    fi
+fi
+if [ "$INSTALL" != 0 ]; then
+    echo
+    echo "=== gate: install ($ACCEL_NAME) ==="
+    if QEMU_ACCEL="$ACCEL_NAME" WORK="$WORK/install" bash scripts/test-install.sh; then
+        TOTAL_PASS=$((TOTAL_PASS+1))
+    else
+        TOTAL_FAIL=$((TOTAL_FAIL+1)); KEEP=1
+    fi
+    [ "$KEEP" = 1 ] || rm -rf "$WORK/install"
 fi
 echo
 echo "=== $TOTAL_PASS/$((TOTAL_PASS+TOTAL_FAIL)) checks passed ==="
