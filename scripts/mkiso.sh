@@ -84,10 +84,43 @@ cp "$LIMINE_DIR/BOOTX64.EFI"         "$STAGE/EFI/BOOT/"
 # The live root. Built fresh here rather than reused: the ISO and the root it
 # carries have to describe the same system, and a stale container is the kind of
 # mismatch that costs an hour to notice.
+# What the installer (userspace/apps/instalar) puts on a disk besides the tree
+# itself: the kernel, its symbols, Limine's EFI and BIOS loaders, and Limine's
+# BIOS boot code for a hard disk (scripts/limine-hdd.py: packaged Limine keeps
+# it inside the `limine` program, which causticos does not have). And the disk's
+# limine.conf: this one's, without the live root and with the root named by the
+# partition GUID the installer gives it, which it writes over @ROOT_UUID@.
+INSTALL_DIR="$STAGE.install"
+mkdir -p "$INSTALL_DIR"
+trap 'rm -rf "$STAGE" "$STAGE.err" "$INSTALL_DIR"' EXIT
+"$PY" scripts/limine-hdd.py "$INSTALL_DIR/limine-bios-hdd.bin"
+DISK_CMDLINE="${CMDLINE:+$CMDLINE }root=uuid:@ROOT_UUID@"
+{
+    echo "# Written by the causticos installer, from scripts/mkiso.sh."
+    echo "timeout: 0"
+    echo "quiet: yes"
+    echo ""
+    echo "/causticos"
+    echo "    protocol: limine"
+    echo "    kernel_path: boot():/boot/kernel.elf"
+    echo "    # Function names for the panic screen's backtrace (scripts/mksym.py)."
+    echo "    module_path: boot():/boot/kernel.sym"
+    echo "    # The root: the partition this file is on, by its GUID."
+    echo "    cmdline: $DISK_CMDLINE"
+    echo "    resolution: ${RESOLUTION:-1280x720x32}"
+} > "$INSTALL_DIR/limine.conf.disk"
+
 MODULE_LINE=""
 if [ "$LIVE" = 1 ]; then
     "$PY" scripts/mkroot.py --profile "$PROFILE" \
-        ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} --csvi "$STAGE/boot/rootfs.csvi" -q
+        ${ROOT_ARGS[@]+"${ROOT_ARGS[@]}"} \
+        --add "build/kernel.elf:/boot/kernel.elf" \
+        --add "$STAGE/boot/kernel.sym:/boot/kernel.sym" \
+        --add "$LIMINE_DIR/limine-bios.sys:/boot/limine/limine-bios.sys" \
+        --add "$LIMINE_DIR/BOOTX64.EFI:/boot/limine/BOOTX64.EFI" \
+        --add "$INSTALL_DIR/limine-bios-hdd.bin:/boot/limine/limine-bios-hdd.bin" \
+        --add "$INSTALL_DIR/limine.conf.disk:/boot/limine/limine.conf.disk" \
+        --csvi "$STAGE/boot/rootfs.csvi" -q
     MODULE_LINE="    module_path: boot():/boot/rootfs.csvi"
 fi
 
