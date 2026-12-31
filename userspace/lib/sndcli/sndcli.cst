@@ -6,7 +6,10 @@
 //
 //   gate()       the gate to hand a child I am about to spawn: my own
 //   adopt()      become a client through the gate, the first time I play
+//   park()       the same without waiting: attach() the end once it is readable
 //   start()      start soundd, for a program holding the converter's authority
+//   master()     set the master volume and mute; subscribe() to be told them,
+//                told() to wait for the telling
 //
 // Handing the gate on costs soundd nothing, so only a program that plays
 // becomes a client. Every spawn used to mint one.
@@ -35,6 +38,11 @@ let is i64 as sframe_bytes with mut = 0;
 // soundd's for /init, -1 when there is none. Looked at once.
 let is i64 as gate_fd with mut = 0 - 1;
 let is i64 as gate_known with mut = 0;
+// The last SEV_MASTER read while waiting for something else (await): kept,
+// not let go, so that told() hands it over. heard_new = 1 until it does.
+let is i64 as heard_vol with mut = 0;
+let is i64 as heard_mute with mut = 0;
+let is i64 as heard_new with mut = 0;
 
 fn pid() as i64 { return soundd_pid; }
 fn rate() as i64 { return srate; }
@@ -86,33 +94,49 @@ fn gate() as i64 {
     return gate_fd;
 }
 
-// Become a client through the gate: a new channel pair, one end parked there
-// for soundd to take, a byte so it looks, the other end kept and attached.
-// The gate holds one parked fd at a time, so a program parking at the same
-// moment as another waits its turn.
-fn adopt() as i64 {
-    if (ready == 1) { return 0; }
+// The first half of becoming a client, for a program that must not wait for
+// it (the window manager): a new channel pair, one end parked at the gate for
+// soundd to take and a byte so it looks — tried once. Returns the end soundd
+// will greet on: poll it READABLE, then attach() it (and close it if that
+// fails). E_AGAIN while another program's end still holds the gate's one
+// parking slot, or the gate has no room for the byte: try again later.
+// E_NOENT with no gate, E_PIPE when soundd is gone.
+fn park() as i64 {
     let is i64 as g = gate();
     if (g < 0) { return sys.E_NOENT; }
+    let is [4]i64 as ci;
+    if (sys.chan_info(g, cast(*i64, &ci[0])) != 0) { return sys.E_PIPE; }
+    if (ci[3] != 0) { return sys.E_PIPE; }               // nobody left at the other end
+    if (ci[2] < 1) { return sys.E_AGAIN; }               // the wake byte would wait
     let is [2]i64 as ch;
     if (sys.channel_create(cast(*i64, &ch[0])) != 0) { return sys.E_NOMEM; }
-    let is i64 as deadline = sys.time_ns() + 2000000000;
-    while (1 == 1) {
-        let is i64 as r = sys.fd_send(g, ch[1]);
-        if (r == 0) { break; }
-        if (r != sys.E_AGAIN || sys.time_ns() >= deadline) {
-            sys.close(ch[0]); sys.close(ch[1]);
-            if (r == sys.E_AGAIN) { return sys.E_AGAIN; }
-            return sys.E_PIPE;
-        }
-        sys.sleep_ns(1000000);
+    let is i64 as r = sys.fd_send(g, ch[1]);
+    if (r != 0) {
+        sys.close(ch[0]); sys.close(ch[1]);
+        if (r == sys.E_AGAIN) { return sys.E_AGAIN; }
+        return sys.E_PIPE;
     }
     sys.close(ch[1]);                          // soundd's now, once it takes it
     let is [1]u8 as wake;
     wake[0] = cast(u8, 1);
     if (sp.write_all(g, cast(*u8, &wake[0]), 1) < 0) { sys.close(ch[0]); return sys.E_PIPE; }
-    let is i64 as a = attach(ch[0]);
-    if (a != 0) { sys.close(ch[0]); }
+    return ch[0];
+}
+
+// Become a client through the gate: park(), then wait for the greeting. The
+// gate holds one parked fd at a time, so a program parking at the same moment
+// as another waits its turn, for up to two seconds.
+fn adopt() as i64 {
+    if (ready == 1) { return 0; }
+    let is i64 as deadline = sys.time_ns() + 2000000000;
+    let is i64 as fd with mut = park();
+    while (fd == sys.E_AGAIN && sys.time_ns() < deadline) {
+        sys.sleep_ns(1000000);
+        fd = park();
+    }
+    if (fd < 0) { return fd; }
+    let is i64 as a = attach(fd);
+    if (a != 0) { sys.close(fd); }
     return a;
 }
 
@@ -161,7 +185,8 @@ fn attach_or_start(may_start as i64) as i64 {
 // The answer about stream id of type kind (or an error about it), within
 // timeout_ns; what comes about anything else — a DRAINED nobody waited for,
 // a CLOSED — is read and let go, so that it is never taken for the answer and
-// never left to fill the channel. 0, E_INVAL for an error, E_AGAIN for none,
+// never left to fill the channel. An SEV_MASTER is read and kept for told():
+// it is a subscriber's state, not an answer, and only the last one matters. 0, E_INVAL for an error, E_AGAIN for none,
 // E_IO for a broken channel.
 fn await(id as i64, kind as i64, timeout_ns as i64) as i64 {
     let is i64 as deadline = sys.time_ns() + timeout_ns;
@@ -172,6 +197,7 @@ fn await(id as i64, kind as i64, timeout_ns as i64) as i64 {
         if ((pe[2] & sys.POLL_READABLE) != 0) {
             let is [4]i64 as m;
             if (sp.recv(ctl, cast(*i64, &m[0])) < 0) { return sys.E_IO; }
+            if (m[0] == sp.SEV_MASTER) { heard_vol = m[2]; heard_mute = m[3]; heard_new = 1; }
             if (m[1] == id && m[0] == kind) { return 0; }
             if (m[1] == id && m[0] == sp.SEV_ERROR) { return sys.E_INVAL; }
         } else if ((pe[2] & sys.POLL_CLOSED) != 0) {
@@ -233,4 +259,56 @@ fn close(id as i64) as i64 {
     if (ready == 0) { return sys.E_NOENT; }
     if (sp.send(ctl, sp.SREQ_CLOSE, id, 0, 0) < 0) { return sys.E_IO; }
     return await(id, sp.SEV_CLOSED, 500000000);
+}
+
+// ---- the master volume ----
+//
+// Neither needs a stream: a program that only controls the volume attaches
+// (attach_or_start, or park + attach) and talks on the channel that gives it.
+
+// Set the master volume (0..100) and mute (0|1). soundd clamps what it is
+// given, keeps it in /var/sound, and tells every subscriber the result.
+fn master(vol as i64, mute as i64) as i64 {
+    if (ready == 0) { return sys.E_NOENT; }
+    if (sp.send(ctl, sp.SREQ_MASTER, 0, vol, mute) < 0) { return sys.E_IO; }
+    return 0;
+}
+
+// Be told the master volume: an SEV_MASTER (a = volume, b = mute) arrives on
+// ctl_fd() now and again after every change, whoever made it. soundd sends
+// one only once everything sent before it has been read, so a subscriber is
+// never let go for being slow to read them: the next is the latest value.
+// A program with a loop of its own reads them off ctl_fd(); one without
+// waits in told().
+fn subscribe() as i64 {
+    if (ready == 0) { return sys.E_NOENT; }
+    if (sp.send(ctl, sp.SREQ_SUBSCRIBE, 0, 0, 0) < 0) { return sys.E_IO; }
+    return 0;
+}
+
+// The next SEV_MASTER, within timeout_ns: 0 with out[0] = volume and out[1] =
+// mute, E_AGAIN when none came, E_IO for a broken channel. One that await()
+// read on the way to an answer comes first; anything else is read and let go,
+// as await() does.
+fn told(out as *i64, timeout_ns as i64) as i64 {
+    if (ready == 0) { return sys.E_NOENT; }
+    if (heard_new == 1) {
+        heard_new = 0;
+        out[0] = heard_vol; out[1] = heard_mute;
+        return 0;
+    }
+    let is i64 as deadline = sys.time_ns() + timeout_ns;
+    while (sys.time_ns() < deadline) {
+        let is [3]i64 as pe;
+        pe[0] = ctl; pe[1] = sys.POLL_READABLE; pe[2] = 0;
+        sys.poll(cast(*i64, &pe[0]), 1, 50000000);
+        if ((pe[2] & sys.POLL_READABLE) != 0) {
+            let is [4]i64 as m;
+            if (sp.recv(ctl, cast(*i64, &m[0])) < 0) { return sys.E_IO; }
+            if (m[0] == sp.SEV_MASTER) { out[0] = m[2]; out[1] = m[3]; return 0; }
+        } else if ((pe[2] & sys.POLL_CLOSED) != 0) {
+            return sys.E_IO;
+        }
+    }
+    return sys.E_AGAIN;
 }
