@@ -1,0 +1,419 @@
+// lib/netconf — how each network card gets its address: by DHCP, or a fixed
+// one, and what makes a fixed one right.
+//
+// netd keeps the choice in /var/net and is the only one that writes it: a
+// program asks netd for a change (netproto REQ_IFCONF_SET), netd checks it,
+// writes the file and applies it on the spot, so what the file says and what
+// the stack does never disagree. A card the file does not name — and every
+// card when there is no file — asks DHCP, which is what a machine plugged into
+// an unknown network should do.
+//
+// The file is text, a section per card, named by its MAC address — the one
+// thing about a card that stays put when another card is added or the slots
+// change order:
+//
+//   # how each network card gets its address (netd writes it)
+//   [52:54:00:12:34:56]
+//   mode dhcp
+//
+//   [52:54:00:ab:cd:ef]
+//   mode static
+//   address 192.168.1.50
+//   netmask 255.255.255.0
+//   gateway 192.168.1.1
+//   dns 1.1.1.1
+//
+// '#' starts a comment. A gateway or a DNS server may be left out: a fixed
+// address on a network with no way out, or one with no resolver. A section
+// that does not make sense (a bad address, a mask with a hole) is taken as
+// DHCP and said on the serial line by netd: a card that asks is better than a
+// card that is silent.
+//
+// Addresses are IPv4 in host byte order, as everywhere in the stack (netip).
+use "../netip/netip.cst" as ip;
+
+let is i64 as MODE_DHCP   with imut = 0;
+let is i64 as MODE_STATIC with imut = 1;
+
+// One card's choice. Every word i64 (caustic_language_gotchas: mixed widths).
+struct Conf {
+    mode as i64;
+    ip   as i64;
+    mask as i64;
+    gw   as i64;     // 0: none
+    dns  as i64;     // 0: none
+}
+
+// The wire form (netproto REQ_IFCONF_SET's payload, EV_IFCONF's first words):
+// the five words of a Conf in order.
+let is i64 as CONF_WORDS with imut = 5;
+let is i64 as CONF_BYTES with imut = 40;
+
+fn dhcp(c as *Conf) as void {
+    c.mode = MODE_DHCP; c.ip = 0; c.mask = 0; c.gw = 0; c.dns = 0;
+    return;
+}
+
+fn same(a as *Conf, b as *Conf) as i64 {
+    if (a.mode != b.mode) { return 0; }
+    if (a.mode == MODE_DHCP) { return 1; }
+    if (a.ip != b.ip || a.mask != b.mask || a.gw != b.gw || a.dns != b.dns) { return 0; }
+    return 1;
+}
+
+// ---- what makes a fixed address right ------------------------------------------
+
+let is i64 as OK        with imut = 0;
+let is i64 as BAD_MODE  with imut = 1;   // neither dhcp nor static
+let is i64 as BAD_IP    with imut = 2;   // no address, or one no host can have
+let is i64 as BAD_MASK  with imut = 3;   // not a run of ones, or no room for hosts
+let is i64 as IP_NET    with imut = 4;   // the address is its subnet's own number
+let is i64 as IP_BCAST  with imut = 5;   // the address is its subnet's broadcast
+let is i64 as BAD_GW    with imut = 6;   // the gateway is no address a host can have
+let is i64 as GW_AWAY   with imut = 7;   // the gateway is outside the subnet
+let is i64 as GW_SELF   with imut = 8;   // the gateway is this card's own address
+let is i64 as BAD_DNS   with imut = 9;   // the DNS server is no address one can have
+
+// What is wrong, as a person reads it — one sentence, no full stop.
+fn why(code as i64) as *u8 {
+    if (code == BAD_MODE) { return "Choose automatic (DHCP) or a fixed address"; }
+    if (code == BAD_IP) { return "The address is not one a computer can have"; }
+    if (code == BAD_MASK) { return "The mask must be a run of ones, like 255.255.255.0, leaving room for hosts"; }
+    if (code == IP_NET) { return "The address is the network's own number, not a computer's"; }
+    if (code == IP_BCAST) { return "The address is the network's broadcast address, not a computer's"; }
+    if (code == BAD_GW) { return "The gateway is not an address a computer can have"; }
+    if (code == GW_AWAY) { return "The gateway is outside this network: with this address and mask it cannot be reached"; }
+    if (code == GW_SELF) { return "The gateway is this card's own address"; }
+    if (code == BAD_DNS) { return "The DNS server is not an address a computer can have"; }
+    return "";
+}
+
+// An address a host can be given: not 0.0.0.0/8, not loopback, not multicast
+// or the reserved 240/4 above it, not the limited broadcast.
+fn host_ok(a as i64) as i64 {
+    let is i64 as top = (a >> 24) & 0xFF;
+    if (a <= 0 || a > 0xFFFFFFFF) { return 0; }
+    if (top == 0 || top == 127 || top >= 224) { return 0; }
+    return 1;
+}
+
+// A mask is a run of ones then zeros. The prefix it is, 1..32; -1 when it is
+// not a mask.
+fn prefix_of(mask as i64) as i64 {
+    if (mask < 0 || mask > 0xFFFFFFFF) { return 0 - 1; }
+    let is i64 as n with mut = 0;
+    while (n < 32 && ((mask >> (31 - n)) & 1) == 1) { n = n + 1; }
+    if (ip.prefix_mask(n) != mask || n == 0) { return 0 - 1; }
+    return n;
+}
+
+// OK, or the first thing wrong with c. A DHCP choice is always right.
+fn check(c as *Conf) as i64 {
+    if (c.mode == MODE_DHCP) { return OK; }
+    if (c.mode != MODE_STATIC) { return BAD_MODE; }
+    if (host_ok(c.ip) == 0) { return BAD_IP; }
+    let is i64 as p = prefix_of(c.mask);
+    // /31 and /32 leave no room for a network and its broadcast around hosts.
+    if (p < 1 || p > 30) { return BAD_MASK; }
+    if ((c.ip & c.mask) == c.ip) { return IP_NET; }
+    if (c.ip == ip.broadcast_of(c.ip, c.mask)) { return IP_BCAST; }
+    if (c.gw != 0) {
+        if (host_ok(c.gw) == 0) { return BAD_GW; }
+        if (c.gw == c.ip) { return GW_SELF; }
+        if (ip.same_subnet(c.gw, c.ip, c.mask) == 0) { return GW_AWAY; }
+        if ((c.gw & c.mask) == c.gw || c.gw == ip.broadcast_of(c.ip, c.mask)) { return BAD_GW; }
+    }
+    if (c.dns != 0 && host_ok(c.dns) == 0) { return BAD_DNS; }
+    return OK;
+}
+
+// ---- text --------------------------------------------------------------------
+
+// A dotted quad, n bytes at s, exactly: four numbers 0..255, at most three
+// digits each, nothing else. Into *out; 1, or 0 when it is not one.
+fn parse_ip(s as *u8, n as i64, out as *i64) as i64 {
+    let is i64 as v with mut = 0;
+    let is i64 as octet with mut = 0;
+    let is i64 as digits with mut = 0;
+    let is i64 as parts with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i <= n) {
+        let is i64 as c with mut = 46;
+        if (i < n) { c = cast(i64, s[i]) & 0xFF; }
+        if (c == 46) {
+            if (digits == 0 || octet > 255) { return 0; }
+            v = (v << 8) | octet;
+            parts = parts + 1;
+            octet = 0; digits = 0;
+            if (parts > 4) { return 0; }
+        } else if (c >= 48 && c <= 57) {
+            octet = octet * 10 + (c - 48);
+            digits = digits + 1;
+            if (digits > 3) { return 0; }
+        } else {
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (parts != 4) { return 0; }
+    *out = v;
+    return 1;
+}
+
+fn _num(v as i64, out as *u8) as i64 {
+    if (v >= 100) { out[0] = cast(u8, 48 + v / 100); out[1] = cast(u8, 48 + (v / 10) % 10); out[2] = cast(u8, 48 + v % 10); return 3; }
+    if (v >= 10) { out[0] = cast(u8, 48 + v / 10); out[1] = cast(u8, 48 + v % 10); return 2; }
+    out[0] = cast(u8, 48 + v);
+    return 1;
+}
+
+// a as a dotted quad into out (16 bytes); its length.
+fn fmt_ip(a as i64, out as *u8) as i64 {
+    let is i64 as o with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 4) {
+        if (i > 0) { out[o] = cast(u8, 46); o = o + 1; }
+        o = o + _num(ip.addr_octet(a, i), cast(*u8, cast(i64, out) + o));
+        i = i + 1;
+    }
+    return o;
+}
+
+fn _hexd(v as i64) as u8 {
+    if (v < 10) { return cast(u8, 48 + v); }
+    return cast(u8, 87 + v);
+}
+
+fn _hexv(c as i64) as i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+// A MAC address, 48 bits, from its six bytes in wire order.
+fn mac_of(b as *u8) as i64 {
+    let is i64 as m with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 6) { m = (m << 8) | (cast(i64, b[i]) & 0xFF); i = i + 1; }
+    return m;
+}
+
+// mac as "52:54:00:12:34:56" into out (17 bytes); 17.
+fn fmt_mac(mac as i64, out as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < 6) {
+        let is i64 as b = (mac >> (8 * (5 - i))) & 0xFF;
+        out[i * 3] = _hexd((b >> 4) & 0xF);
+        out[i * 3 + 1] = _hexd(b & 0xF);
+        if (i < 5) { out[i * 3 + 2] = cast(u8, 58); }
+        i = i + 1;
+    }
+    return 17;
+}
+
+// "52:54:00:12:34:56" (n bytes, either case) into *out; 1, or 0.
+fn parse_mac(s as *u8, n as i64, out as *i64) as i64 {
+    if (n != 17) { return 0; }
+    let is i64 as m with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 6) {
+        let is i64 as h = _hexv(cast(i64, s[i * 3]) & 0xFF);
+        let is i64 as l = _hexv(cast(i64, s[i * 3 + 1]) & 0xFF);
+        if (h < 0 || l < 0) { return 0; }
+        if (i < 5 && s[i * 3 + 2] != cast(u8, 58)) { return 0; }
+        m = (m << 8) | (h << 4) | l;
+        i = i + 1;
+    }
+    *out = m;
+    return 1;
+}
+
+// ---- the file ------------------------------------------------------------------
+
+// Every card the file names. Sixteen is more cards than a machine has, and
+// the sections of cards not plugged in now are kept, not forgotten: the card
+// comes back, and so does its address.
+let is i64 as CARDS_MAX with imut = 16;
+
+// Parallel arrays rather than an array of Conf: a struct's array field of
+// structs is the shape the compiler has been least sure of.
+struct Table {
+    n     as i64;
+    mac   as [16]i64;
+    mode  as [16]i64;
+    ip    as [16]i64;
+    mask  as [16]i64;
+    gw    as [16]i64;
+    dns   as [16]i64;
+}
+
+fn table_init(t as *Table) as void { t.n = 0; return; }
+
+// Card mac's choice: its section's, or DHCP when the table has none.
+fn lookup(t as *Table, mac as i64, out as *Conf) as void {
+    let is i64 as i with mut = 0;
+    while (i < t.n) {
+        if (t.mac[i] == mac) {
+            out.mode = t.mode[i]; out.ip = t.ip[i]; out.mask = t.mask[i];
+            out.gw = t.gw[i]; out.dns = t.dns[i];
+            return;
+        }
+        i = i + 1;
+    }
+    dhcp(out);
+    return;
+}
+
+// Card mac's choice is c from now on. 1, or 0 when the table is full.
+fn put(t as *Table, mac as i64, c as *Conf) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < t.n && t.mac[i] != mac) { i = i + 1; }
+    if (i == t.n) {
+        if (t.n >= CARDS_MAX) { return 0; }
+        t.n = t.n + 1;
+        t.mac[i] = mac;
+    }
+    t.mode[i] = c.mode; t.ip[i] = c.ip; t.mask[i] = c.mask; t.gw[i] = c.gw; t.dns[i] = c.dns;
+    if (c.mode == MODE_DHCP) { t.ip[i] = 0; t.mask[i] = 0; t.gw[i] = 0; t.dns[i] = 0; }
+    return 1;
+}
+
+fn _space(c as u8) as i64 { return cast(i64, c == cast(u8, 32) || c == cast(u8, 9) || c == cast(u8, 13)); }
+
+fn _is(b as *u8, s as i64, e as i64, w as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (s + i < e && w[i] != cast(u8, 0)) {
+        if (b[s + i] != w[i]) { return 0; }
+        i = i + 1;
+    }
+    if (s + i == e && w[i] == cast(u8, 0)) { return 1; }
+    return 0;
+}
+
+// What read() found wrong: the line of the first section it took as DHCP for
+// it (0: none), and why (a check() code, or BAD_MODE for a line it does not
+// understand).
+let is i64 as _bad_line with mut = 0;
+let is i64 as _bad_code with mut = 0;
+fn bad_line() as i64 { return _bad_line; }
+fn bad_code() as i64 { return _bad_code; }
+
+fn _close(t as *Table, cur as i64, c as *Conf, line as i64, broken as i64) as void {
+    if (cur < 0) { return; }
+    let is i64 as code with mut = check(c);
+    if (broken != 0) { code = broken; }
+    if (code != OK) {
+        if (_bad_line == 0) { _bad_line = line; _bad_code = code; }
+        dhcp(c);
+    }
+    put(t, cur, c);
+    return;
+}
+
+// The text of /var/net (n bytes at b) into t, which it replaces. Sections are
+// taken whole: one that is wrong anywhere is DHCP (bad_line says which).
+fn parse(t as *Table, b as *u8, n as i64) as void {
+    table_init(t);
+    _bad_line = 0;
+    _bad_code = 0;
+    let is Conf as c;
+    dhcp(&c);
+    let is i64 as cur with mut = 0 - 1;      // the section's MAC, -1 before the first
+    let is i64 as sec_line with mut = 0;
+    let is i64 as broken with mut = 0;
+    let is i64 as line with mut = 0;
+    let is i64 as s with mut = 0;
+    while (s < n) {
+        let is i64 as e with mut = s;
+        while (e < n && b[e] != cast(u8, 10)) { e = e + 1; }
+        line = line + 1;
+        let is i64 as ce with mut = s;
+        while (ce < e && b[ce] != cast(u8, 35)) { ce = ce + 1; }
+        let is i64 as ks with mut = s;
+        while (ks < ce && _space(b[ks]) == 1) { ks = ks + 1; }
+        let is i64 as le with mut = ce;
+        while (le > ks && _space(b[le - 1]) == 1) { le = le - 1; }
+        if (le > ks) {
+            if (b[ks] == cast(u8, 91)) {
+                _close(t, cur, &c, sec_line, broken);
+                dhcp(&c);
+                broken = 0;
+                sec_line = line;
+                let is [1]i64 as m;
+                if (b[le - 1] == cast(u8, 93) && parse_mac(cast(*u8, cast(i64, b) + ks + 1), le - ks - 2, cast(*i64, &m[0])) == 1) {
+                    cur = m[0];
+                } else {
+                    cur = 0 - 1;
+                    if (_bad_line == 0) { _bad_line = line; _bad_code = BAD_MODE; }
+                }
+            } else if (cur >= 0) {
+                let is i64 as ke with mut = ks;
+                while (ke < le && _space(b[ke]) == 0) { ke = ke + 1; }
+                let is i64 as vs with mut = ke;
+                while (vs < le && _space(b[vs]) == 1) { vs = vs + 1; }
+                let is *u8 as v = cast(*u8, cast(i64, b) + vs);
+                let is i64 as vn = le - vs;
+                let is [1]i64 as a;
+                if (_is(b, ks, ke, "mode") == 1) {
+                    if (_is(b, vs, le, "dhcp") == 1) { c.mode = MODE_DHCP; }
+                    else if (_is(b, vs, le, "static") == 1) { c.mode = MODE_STATIC; }
+                    else if (broken == 0) { broken = BAD_MODE; }
+                } else if (_is(b, ks, ke, "address") == 1) {
+                    if (parse_ip(v, vn, cast(*i64, &a[0])) == 1) { c.ip = a[0]; } else if (broken == 0) { broken = BAD_IP; }
+                } else if (_is(b, ks, ke, "netmask") == 1) {
+                    if (parse_ip(v, vn, cast(*i64, &a[0])) == 1) { c.mask = a[0]; } else if (broken == 0) { broken = BAD_MASK; }
+                } else if (_is(b, ks, ke, "gateway") == 1) {
+                    if (parse_ip(v, vn, cast(*i64, &a[0])) == 1) { c.gw = a[0]; } else if (broken == 0) { broken = BAD_GW; }
+                } else if (_is(b, ks, ke, "dns") == 1) {
+                    if (parse_ip(v, vn, cast(*i64, &a[0])) == 1) { c.dns = a[0]; } else if (broken == 0) { broken = BAD_DNS; }
+                } else if (broken == 0) {
+                    broken = BAD_MODE;
+                }
+            }
+        }
+        s = e + 1;
+    }
+    _close(t, cur, &c, sec_line, broken);
+    return;
+}
+
+fn _put(out as *u8, o as i64, s as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (s[i] != cast(u8, 0)) { out[o + i] = s[i]; i = i + 1; }
+    return o + i;
+}
+
+fn _put_ip(out as *u8, o as i64, key as *u8, a as i64) as i64 {
+    let is i64 as k with mut = _put(out, o, key);
+    k = k + fmt_ip(a, cast(*u8, cast(i64, out) + k));
+    out[k] = cast(u8, 10);
+    return k + 1;
+}
+
+// t as the text of /var/net into out, which has room for FILE_MAX bytes. Its
+// length.
+let is i64 as FILE_MAX with imut = 4096;
+
+fn format(t as *Table, out as *u8) as i64 {
+    let is i64 as o with mut = _put(out, 0, "# How each network card gets its address, by its MAC: mode dhcp, or\n# mode static with address, netmask, gateway and dns. netd writes this file.\n");
+    let is i64 as i with mut = 0;
+    while (i < t.n) {
+        out[o] = cast(u8, 10); o = o + 1;
+        out[o] = cast(u8, 91); o = o + 1;
+        o = o + fmt_mac(t.mac[i], cast(*u8, cast(i64, out) + o));
+        out[o] = cast(u8, 93); o = o + 1;
+        out[o] = cast(u8, 10); o = o + 1;
+        if (t.mode[i] == MODE_STATIC) {
+            o = _put(out, o, "mode static\n");
+            o = _put_ip(out, o, "address ", t.ip[i]);
+            o = _put_ip(out, o, "netmask ", t.mask[i]);
+            if (t.gw[i] != 0) { o = _put_ip(out, o, "gateway ", t.gw[i]); }
+            if (t.dns[i] != 0) { o = _put_ip(out, o, "dns ", t.dns[i]); }
+        } else {
+            o = _put(out, o, "mode dhcp\n");
+        }
+        i = i + 1;
+    }
+    return o;
+}

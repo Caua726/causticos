@@ -36,6 +36,8 @@ use "../lib/nettcp/tcp_conn.cst" as tc;
 use "../lib/netdhcp/netdhcp.cst" as dhcp;
 use "../lib/netdns/netdns.cst" as dns;
 use "../lib/netproto/netproto.cst" as np;
+use "../lib/netconf/netconf.cst" as ncf;
+use "../lib/settings/varfile.cst" as vf;
 use "netd_if.cst" as nif;
 use "netd_sock.cst" as nsock;
 
@@ -59,6 +61,7 @@ let is i64 as ICMP_ID_BASE = 0x4E44;        // "ND"
 // committed; each array is reserved for CLIENT_LIMIT and never moves.
 let is *i64 as client_fd with mut = cast(*i64, 0);
 let is *i64 as client_live with mut = cast(*i64, 0);
+let is *i64 as client_watch with mut = cast(*i64, 0); // 1: told of every card's changes (REQ_IFWATCH)
 let is *i64 as poll_ents with mut = cast(*i64, 0);   // (POLL_FIXED + cap) * 3 words
 let is *i64 as polled with mut = cast(*i64, 0);      // which client each poll entry is
 let is i64 as client_cap with mut = 0;
@@ -77,6 +80,7 @@ fn clients_grow() as i64 {
     if (need > had) {
         if (sys.commit(cast(i64, client_fd) + had, need - had, rw) != 0) { return 0 - 1; }
         if (sys.commit(cast(i64, client_live) + had, need - had, rw) != 0) { return 0 - 1; }
+        if (sys.commit(cast(i64, client_watch) + had, need - had, rw) != 0) { return 0 - 1; }
         if (sys.commit(cast(i64, polled) + had, need - had, rw) != 0) { return 0 - 1; }
     }
     let is i64 as phad with mut = _pages((POLL_FIXED + client_cap) * 24);
@@ -84,7 +88,7 @@ fn clients_grow() as i64 {
     if (client_cap == 0) { phad = 0; }
     if (pneed > phad && sys.commit(cast(i64, poll_ents) + phad, pneed - phad, rw) != 0) { return 0 - 1; }
     let is i64 as i with mut = client_cap;
-    while (i < ncap) { client_fd[i] = 0 - 1; client_live[i] = 0; i = i + 1; }
+    while (i < ncap) { client_fd[i] = 0 - 1; client_live[i] = 0; client_watch[i] = 0; i = i + 1; }
     client_cap = ncap;
     return 0;
 }
@@ -94,9 +98,10 @@ fn clients_init() as i64 {
     let is i64 as rw = sys.PROT_READ | sys.PROT_WRITE;
     client_fd = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     client_live = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
+    client_watch = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     polled = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     poll_ents = cast(*i64, sys.reserve(0, _pages((POLL_FIXED + CLIENT_LIMIT) * 24), rw));
-    if (cast(i64, client_fd) <= 0 || cast(i64, client_live) <= 0
+    if (cast(i64, client_fd) <= 0 || cast(i64, client_live) <= 0 || cast(i64, client_watch) <= 0
         || cast(i64, polled) <= 0 || cast(i64, poll_ents) <= 0) { return 0 - 1; }
     return clients_grow();
 }
@@ -127,9 +132,20 @@ let is [600]u8 as dhcp_buf;
 
 // One resolver, shared: a name resolves to the same address whichever
 // interface asks, and a per-interface cache would just answer the same
-// question twice.
+// question twice. Each card knows its own server — the one its lease named,
+// or the one its fixed address came with — and the resolver asks the first
+// card's that can carry the question (dns_pick).
 let is dns.Cache as dns_cache;
 let is i64 as dns_server with mut = 0;
+let is [2]i64 as if_dns with mut;
+
+// How each card gets its address (lib/netconf): what /var/net says, kept here
+// whole — the sections of cards not plugged in too, so writing the file back
+// does not forget them — and each open card's choice in force.
+let is ncf.Table as conf_table with mut;
+let is [2]ncf.Conf as if_conf with mut;
+let is [2]i64 as link_seen with mut;
+let is i64 as link_next with mut = 0;      // when to look at the links again
 let is i64 as dns_qid with mut = 0;
 let is i64 as dns_port with mut = 0;
 let is i64 as dns_client with mut = 0 - 1;   // who is waiting, -1 = nobody
@@ -462,19 +478,25 @@ fn dhcp_act(idx as i64, act as i64) as void {
         dhcp_send(idx, dhcp.build_request(c, cast(*u8, &dhcp_buf[0]), 1), 0);
     } else if (act == dhcp.ACT_BOUND) {
         nif.configure(idx, c.my_ip, c.mask, c.router);
-        if (c.dns != 0 && dns_server == 0) { dns_server = c.dns; }
+        if_dns[idx] = c.dns;
+        dns_pick();
         log("netd: dhcp bound "); log_ip(c.my_ip);
         log(" mask "); log_ip(c.mask);
         log(" gw "); log_ip(c.router);
         if (c.dns != 0) { log(" dns "); log_ip(c.dns); }
         log("\n");
+        tell_watchers(idx);
     } else if (act == dhcp.ACT_EXPIRED) {
         // The address is no longer ours. Giving it up is not optional:
         // keeping it collides with whoever the server hands it to next.
         nif.configure(idx, 0, 0, 0);
+        if_dns[idx] = 0;
+        dns_pick();
         log("netd: dhcp lease expired\n");
+        tell_watchers(idx);
     } else if (act == dhcp.ACT_FAILED) {
         log("netd: dhcp got no answer\n");
+        tell_watchers(idx);
     }
     return;
 }
@@ -489,6 +511,200 @@ fn dhcp_input(idx as i64, u as *u8, ulen as i64) as i64 {
                                         sys.time_ns());
     if (act != dhcp.ACT_NONE) { dhcp_act(idx, act); }
     return 1;
+}
+
+// ============================================================
+// How each card gets its address (/var/net, lib/netconf)
+// ============================================================
+
+// The resolver: the server of the first card with an address and a link that
+// has one. Asked again whenever a card's address or server changes; a change
+// of server forgets what the old one answered, since the network those
+// answers came from may not be this one.
+fn dns_pick() as void {
+    let is i64 as was = dns_server;
+    dns_server = 0;
+    let is i64 as i with mut = 0;
+    while (i < nif.count() && dns_server == 0) {
+        let is *nif.Iface as f = nif.at(i);
+        if (f.ip != 0 && f.up != 0 && if_dns[i] != 0) { dns_server = if_dns[i]; }
+        i = i + 1;
+    }
+    if (dns_server != was) {
+        dns.cache_init(&dns_cache);
+        // A question in flight went to the old server: its answer, if any,
+        // is dropped (dns_input checks the source), so say so now.
+        if (dns_client >= 0) { dns_answer(0); }
+    }
+    return;
+}
+
+// Every client following the cards (REQ_IFWATCH): card idx changed.
+fn tell_watchers(idx as i64) as void {
+    let is i64 as port = nif.at(idx).port;
+    let is i64 as k with mut = 0;
+    while (k < client_cap) {
+        if (client_live[k] == 1 && client_watch[k] == 1) {
+            np.send(client_fd[k], np.EV_IFCHANGED, 0, port, 0);
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+// Card idx gets its address as c says, now. A fixed address takes over from
+// DHCP at once — the lease handed back, so the server can give it to someone
+// else — and DHCP starts over from nothing, as on a cable plugged in.
+// Neighbours learnt under the old address are forgotten: they may be on
+// another network now.
+fn conf_apply(idx as i64, c as *ncf.Conf) as void {
+    let is *nif.Iface as f = nif.at(idx);
+    let is *dhcp.Client as dc = &dhcp_cli[idx];
+    if (dhcp_on[idx] == 1 && f.ip != 0 && dc.server_id != 0
+        && (dc.state == dhcp.ST_BOUND || dc.state == dhcp.ST_RENEWING || dc.state == dhcp.ST_REBINDING)) {
+        dhcp_send(idx, dhcp.build_release(dc, cast(*u8, &dhcp_buf[0])), dc.server_id);
+        log("netd: port "); log_num(f.port); log(" lease released\n");
+    }
+    dhcp_on[idx] = 0;
+    let is *ncf.Conf as k = &if_conf[idx];
+    k.mode = c.mode; k.ip = c.ip; k.mask = c.mask; k.gw = c.gw; k.dns = c.dns;
+    arp.cache_init(nif.cache_at(idx));
+    if (c.mode == ncf.MODE_STATIC) {
+        nif.configure(idx, c.ip, c.mask, c.gw);
+        if_dns[idx] = c.dns;
+        log("netd: port "); log_num(f.port); log(" fixed "); log_ip(c.ip);
+        log(" mask "); log_ip(c.mask);
+        if (c.gw != 0) { log(" gw "); log_ip(c.gw); }
+        if (c.dns != 0) { log(" dns "); log_ip(c.dns); }
+        log("\n");
+    } else {
+        nif.configure(idx, 0, 0, 0);
+        if_dns[idx] = 0;
+        dhcp.init(dc, cast(*u8, &f.mac[0]), sys.time_ns());
+        dhcp_on[idx] = 1;
+        dhcp_act(idx, dhcp.start(dc, sys.time_ns(), sys.random_u64()));
+        log("netd: port "); log_num(f.port); log(" discovering\n");
+    }
+    dns_pick();
+    tell_watchers(idx);
+    return;
+}
+
+let is [4096]u8 as conf_text;
+
+// /var/net into conf_table. Not there: every card asks DHCP. A section that
+// makes no sense is DHCP too, and the serial line says where.
+fn conf_load() as void {
+    ncf.table_init(&conf_table);
+    let is i64 as fd = sys.open_read("/var/net");
+    if (fd < 0) { return; }
+    let is i64 as n with mut = 0;
+    while (n < ncf.FILE_MAX) {
+        let is i64 as r = sys.read(fd, cast(*u8, cast(i64, &conf_text[0]) + n), ncf.FILE_MAX - n);
+        if (r <= 0) { break; }
+        n = n + r;
+    }
+    sys.close(fd);
+    ncf.parse(&conf_table, cast(*u8, &conf_text[0]), n);
+    if (ncf.bad_line() != 0) {
+        log("netd: /var/net line "); log_num(ncf.bad_line()); log(": ");
+        log(ncf.why(ncf.bad_code())); log(" - that card asks DHCP\n");
+    }
+    return;
+}
+
+// conf_table as /var/net. 0, or the errno.
+fn conf_save() as i64 {
+    let is i64 as n = ncf.format(&conf_table, cast(*u8, &conf_text[0]));
+    return vf.put("/var/net", cast(*u8, &conf_text[0]), n);
+}
+
+fn _port_index(port as i64) as i64 {
+    let is i64 as idx with mut = 0;
+    while (idx < nif.count() && nif.at(idx).port != port) { idx = idx + 1; }
+    if (idx == nif.count()) { return 0 - 1; }
+    return idx;
+}
+
+fn do_ifconf_get(c as i64, port as i64) as void {
+    let is i64 as idx = _port_index(port);
+    if (idx < 0) { reply_err(c, 0, sys.E_NOENT); return; }
+    let is *ncf.Conf as k = &if_conf[idx];
+    let is [8]i64 as w;
+    w[0] = k.mode; w[1] = k.ip; w[2] = k.mask; w[3] = k.gw; w[4] = k.dns;
+    w[5] = if_dns[idx];
+    w[6] = 0 - 1;
+    w[7] = 0;
+    if (dhcp_on[idx] == 1) {
+        let is *dhcp.Client as dc = &dhcp_cli[idx];
+        w[6] = dc.state;
+        let is i64 as now = sys.time_ns();
+        if (nif.at(idx).ip != 0 && dc.expires_at > now) { w[7] = (dc.expires_at - now) / 1000000000; }
+    }
+    np.send_data(client_fd[c], np.EV_IFCONF, 0, port, 0, cast(*u8, &w[0]), np.IFCONF_BYTES);
+    return;
+}
+
+// A card's new choice, from payload: checked, written to /var/net, in force.
+// Nothing changes unless all three happen — a choice in force that the file
+// does not keep would be gone at the next boot without a word.
+fn do_ifconf_set(c as i64, port as i64) as void {
+    let is i64 as idx = _port_index(port);
+    if (idx < 0) { reply_err(c, 0, sys.E_NOENT); return; }
+    let is *i64 as w = cast(*i64, &payload[0]);
+    let is ncf.Conf as nc;
+    nc.mode = w[0]; nc.ip = w[1]; nc.mask = w[2]; nc.gw = w[3]; nc.dns = w[4];
+    let is i64 as code = ncf.check(&nc);
+    if (code != ncf.OK) {
+        np.send(client_fd[c], np.EV_ERROR, 0, sys.E_INVAL, code);
+        return;
+    }
+    if (nc.mode == ncf.MODE_DHCP) { ncf.dhcp(&nc); }
+    let is ncf.Table as keep with mut;
+    keep = conf_table;
+    let is i64 as mac = ncf.mac_of(cast(*u8, &nif.at(idx).mac[0]));
+    if (ncf.put(&conf_table, mac, &nc) == 0) {
+        np.send(client_fd[c], np.EV_ERROR, 0, sys.E_NOSPC, 0);
+        return;
+    }
+    let is i64 as wr = conf_save();
+    if (wr != 0) {
+        conf_table = keep;
+        log("netd: cannot write /var/net: "); log(sys.err_text(wr)); log("\n");
+        np.send(client_fd[c], np.EV_ERROR, 0, wr, 0);
+        return;
+    }
+    conf_apply(idx, &nc);
+    np.send(client_fd[c], np.EV_OK, 0, port, 0);
+    return;
+}
+
+// Links come and go under us, and the driver only says so when asked: looked
+// at once a second. A card whose link changed is reported to the watchers,
+// and one on DHCP that comes back up asks again at once rather than wait out
+// its backoff — a cable plugged in is the moment a server is there to answer.
+fn link_watch(now as i64) as i64 {
+    if (now < link_next) { return link_next; }
+    link_next = now + 1000000000;
+    let is i64 as i with mut = 0;
+    while (i < nif.count()) {
+        nif.refresh(i);
+        let is i64 as up = nif.at(i).up;
+        if (up != link_seen[i]) {
+            link_seen[i] = up;
+            log("netd: port "); log_num(nif.at(i).port);
+            if (up != 0) { log(" link up\n"); } else { log(" link down\n"); }
+            if (up != 0 && dhcp_on[i] == 1 && nif.at(i).ip == 0) {
+                let is *dhcp.Client as dc = &dhcp_cli[i];
+                dhcp.init(dc, cast(*u8, &nif.at(i).mac[0]), now);
+                dhcp_act(i, dhcp.start(dc, now, sys.random_u64()));
+            }
+            dns_pick();
+            tell_watchers(i);
+        }
+        i = i + 1;
+    }
+    return link_next;
 }
 
 // ============================================================
@@ -868,6 +1084,8 @@ fn run_timers(now as i64) as i64 {
         }
         i = i + 1;
     }
+    let is i64 as lw = link_watch(now);
+    if (lw < next) { next = lw; }
     // DHCP, per interface.
     i = 0;
     while (i < nif.count()) {
@@ -1023,6 +1241,20 @@ fn serve_client(c as i64) as i64 {
     }
     if (t == np.REQ_IFINFO) {
         do_ifinfo(c, a);
+        return 1;
+    }
+    if (t == np.REQ_IFCONF_GET) {
+        do_ifconf_get(c, a);
+        return 1;
+    }
+    if (t == np.REQ_IFCONF_SET) {
+        do_ifconf_set(c, a);
+        return 1;
+    }
+    if (t == np.REQ_IFWATCH) {
+        client_watch[c] = 0;
+        if (a == 1) { client_watch[c] = 1; }
+        np.send(client_fd[c], np.EV_OK, 0, a, 0);
         return 1;
     }
     if (t == np.REQ_SOCKET) {
@@ -1238,6 +1470,7 @@ fn drop_client(c as i64) as void {
     let is i64 as n = nsock.close_client(c);
     sys.close(client_fd[c]);
     client_live[c] = 0;
+    client_watch[c] = 0;
     client_fd[c] = 0 - 1;
     if (verbose == 1) {
         log("netd: client "); log_num(c);
@@ -1265,6 +1498,7 @@ fn admit(fd as i64) as void {
     }
     client_fd[k] = fd;
     client_live[k] = 1;
+    client_watch[k] = 0;
     n_clients = n_clients + 1;
     log("netd: client "); log_num(k); log(" joined\n");
     return;
@@ -1302,11 +1536,12 @@ fn main(argc as i64, argv as *u8) as i32 {
     nsock.init();
     dns.cache_init(&dns_cache);
     let is i64 as di with mut = 0;
-    while (di < 2) { dhcp_on[di] = 0; di = di + 1; }
+    while (di < 2) { dhcp_on[di] = 0; if_dns[di] = 0; link_seen[di] = 0; di = di + 1; }
     if (clients_init() != 0) { log("netd: no memory for the client table\n"); return cast(i32, 1); }
     let is i64 as i with mut = 0;
     while (i < MAX_PINGS) { ping_live[i] = 0; i = i + 1; }
 
+    conf_load();
     // Take every port the machine has.
     let is i64 as ports = sys.dev_count(sys.DEV_NET);
     if (ports <= 0) { log("netd: no network ports\n"); return cast(i32, 1); }
@@ -1314,13 +1549,14 @@ fn main(argc as i64, argv as *u8) as i32 {
     while (p < ports && nif.count() < 2) {
         let is i64 as idx = nif.open(p);
         if (idx >= 0) {
-            // Ask, rather than assume. The address comes from whoever is
-            // handing them out; hard-coding SLIRP's numbers would make this a
-            // stack that works in one emulator.
-            dhcp.init(&dhcp_cli[idx], cast(*u8, &nif.at(idx).mac[0]), sys.time_ns());
-            dhcp_on[idx] = 1;
-            dhcp_act(idx, dhcp.start(&dhcp_cli[idx], sys.time_ns(), sys.random_u64()));
-            log("netd: port "); log_num(p); log(" discovering\n");
+            // As /var/net says, and DHCP when it says nothing: ask, rather
+            // than assume. The address comes from whoever is handing them
+            // out; hard-coding SLIRP's numbers would make this a stack that
+            // works in one emulator.
+            link_seen[idx] = nif.at(idx).up;
+            let is ncf.Conf as cc;
+            ncf.lookup(&conf_table, ncf.mac_of(cast(*u8, &nif.at(idx).mac[0])), &cc);
+            conf_apply(idx, &cc);
         }
         p = p + 1;
     }

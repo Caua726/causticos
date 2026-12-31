@@ -50,7 +50,7 @@ if [ ! -f build/certs/srv.pem ]; then bash scripts/make-test-certs.sh >/dev/null
 # --add; /init is the runner itself.
 ADD=(--init runall)
 add() { ADD+=(--add "$2"); }
-for t in u64t kabi nett tcpt cryptot x509t appt pingt netdt httpt tlst kmapt tzt globt regext pagert cmdt imgt blitt sleept ipct scenet clockt latt portt ringt nct pct fgt; do
+for t in u64t kabi nett tcpt cryptot x509t appt pingt netdt httpt tlst kmapt tzt globt regext pagert cmdt imgt blitt sleept ipct scenet clockt latt portt ringt nct pct fgt sndmt; do
     [ -f "userspace/build/$t.cse" ] && add x "userspace/build/$t.cse"
 done
 # What the tests reach for: the daemon they spawn, the programs they drive, and
@@ -157,7 +157,7 @@ section() {
 # Three outcomes, and the third one is the point: a test the runner never
 # reached has NO VERDICT, which is not the same as a test that ran and failed,
 # and is not reported as one.
-for t in u64t kabi nett tcpt cryptot x509t appt pingt netdt httpt tlst kmapt tzt globt regext pagert cmdt imgt blitt sleept ipct scenet clockt latt portt ringt nct pct fgt; do
+for t in u64t kabi nett tcpt cryptot x509t appt pingt netdt httpt tlst kmapt tzt globt regext pagert cmdt imgt blitt sleept ipct scenet clockt latt portt ringt nct pct fgt sndmt; do
     printf '%-9s ' "$t"
     if echo "$RAW" | grep -q "^runall: <<< $t MISSING"; then
         echo "SKIP  (not built)"

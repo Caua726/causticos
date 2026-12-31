@@ -1,0 +1,368 @@
+// lib/settings — the system's choices, read and made the one way: the time
+// zone, the keyboard layout and the palette.
+//
+// Two things choose them — a command in a terminal (`timezone`, `keymap`,
+// `look`) and the Settings window (apps/config) — and both go through here, so
+// what a zone or a layout is called, which ones there are, what makes a name
+// wrong and how the choice is written are said once. The choice itself lives
+// where it always did: /var/timezone, /var/keymap, /var/look, each the user's
+// over the image's /etc file, each replaced whole (varfile) so that whoever
+// follows it — the window manager's clock, the compositor's keyboard, every
+// window's colours, all watching the file (SYS_WATCH) — never reads half of
+// one. Nothing is sent to anyone: writing the file is applying it.
+//
+// The lists (the zones, the layouts) are read into this module's own tables
+// and stay there until read again; the names are bytes in an arena, never
+// NUL-terminated, each with its length.
+use "std/os/causticos.cst" as sys;
+use "../tz/tz.cst" as tz;
+use "../keymap/keymap.cst" as km;
+use "../look/look.cst" as look;
+use "varfile.cst" as vf;
+
+// What setting a choice came to.
+let is i64 as OK      with imut = 0;
+let is i64 as BADNAME with imut = 1;   // not a name of the kind at all
+let is i64 as NONE    with imut = 2;   // a name, but there is no such one
+let is i64 as REGION  with imut = 3;   // a zone name that is a directory of zones
+let is i64 as BROKEN  with imut = 4;   // there is one, and it does not load (why: tz/km.why_ptr)
+let is i64 as WRITE   with imut = 5;   // it loads, and could not be written (varfile.stage/errno)
+
+fn _lower(c as i64) as i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+// a (an bytes) and b (bn bytes) the same but for capitals.
+fn same_ci(a as *u8, an as i64, b as *u8, bn as i64) as i64 {
+    if (an != bn) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < an) {
+        if (_lower(cast(i64, a[i]) & 0xFF) != _lower(cast(i64, b[i]) & 0xFF)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Whether nd (nn bytes) is in h (hn bytes), capitals aside; the empty text is
+// in everything.
+fn contains_ci(h as *u8, hn as i64, nd as *u8, nn as i64) as i64 {
+    if (nn == 0) { return 1; }
+    let is i64 as i with mut = 0;
+    while (i + nn <= hn) {
+        if (same_ci(cast(*u8, cast(i64, h) + i), nn, nd, nn) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _same(a as *u8, an as i64, b as *u8, bn as i64) as i64 {
+    if (an != bn) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < an) { if (a[i] != b[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+
+// The name (n bytes) and a line feed: what /var/timezone and /var/keymap hold.
+fn _put_name(path as *u8, name as *u8, n as i64) as i64 {
+    let is [80]u8 as line;
+    let is i64 as i with mut = 0;
+    while (i < n && i < 78) { line[i] = name[i]; i = i + 1; }
+    line[i] = cast(u8, 10);
+    return vf.put(path, cast(*u8, &line[0]), i + 1);
+}
+
+// ---- time zones ---------------------------------------------------------------
+
+let is i64 as ZONES_MAX with imut = 2048;
+let is i64 as ZARENA_MAX with imut = 65536;
+let is [65536]u8 as _zarena;
+let is [2048]i64 as _zoff;
+let is [2048]i64 as _zlen;
+let is i64 as _zcount with mut = 0;
+let is i64 as _zused with mut = 0;
+let is i64 as _zfull with mut = 0;
+let is tz.Zone as _z with mut;
+let is i64 as _z_ready with mut = 0;
+
+fn _zone_scratch() as *tz.Zone {
+    if (_z_ready == 0) { tz.init(&_z); _z_ready = 1; }
+    return &_z;
+}
+
+fn zone_count() as i64 { return _zcount; }
+fn zone_name(i as i64) as *u8 { return cast(*u8, cast(i64, &_zarena[0]) + _zoff[i]); }
+fn zone_len(i as i64) as i64 { return _zlen[i]; }
+// Whether the database had more zones than the tables hold: the list is then
+// short, and says so rather than pass for whole.
+fn zones_full() as i64 { return _zfull; }
+
+// Every zone under dir (a NUL-terminated path, dlen bytes), each named with
+// prefix (plen bytes) in front. The database is at most three levels deep;
+// deeper is not a zone.
+fn _walk(dir as *u8, dlen as i64, prefix as *u8, plen as i64, depth as i64) as i64 {
+    if (depth > 4) { return 0; }
+    let is i64 as fd = sys.open_read(dir);
+    if (fd < 0) { return fd; }
+    let is [320]u8 as de;
+    let is i64 as rc with mut = 0;
+    while (1 == 1) {
+        let is i64 as r = sys.readdir(fd, cast(*u8, &de[0]));
+        if (r == sys.E_NOENT) { break; }
+        if (r != 0) { rc = r; break; }
+        let is *i64 as dw = cast(*i64, cast(i64, &de[0]) + 256);   // name_len, then .., is_dir at [4]
+        let is i64 as nl = dw[0];
+        let is i64 as is_dir = dw[4];
+        // ".", "..", and "+VERSION": not zones.
+        if (nl <= 0 || de[0] == cast(u8, 46) || de[0] == cast(u8, 43)) { continue; }
+        if (plen + nl + 1 > 63 || dlen + nl + 2 > 128) { continue; }
+        if (is_dir != 0) {
+            let is [128]u8 as sub;
+            let is [64]u8 as pre;
+            let is i64 as i with mut = 0;
+            while (i < dlen) { sub[i] = dir[i]; i = i + 1; }
+            sub[dlen] = cast(u8, 47);
+            i = 0;
+            while (i < nl) { sub[dlen + 1 + i] = de[i]; i = i + 1; }
+            sub[dlen + 1 + nl] = cast(u8, 0);
+            i = 0;
+            while (i < plen) { pre[i] = prefix[i]; i = i + 1; }
+            i = 0;
+            while (i < nl) { pre[plen + i] = de[i]; i = i + 1; }
+            pre[plen + nl] = cast(u8, 47);
+            let is i64 as w = _walk(cast(*u8, &sub[0]), dlen + 1 + nl, cast(*u8, &pre[0]), plen + nl + 1, depth + 1);
+            if (w < 0) { rc = w; break; }
+        } else {
+            if (_zcount >= ZONES_MAX || _zused + plen + nl > ZARENA_MAX) { _zfull = 1; continue; }
+            let is i64 as i with mut = 0;
+            while (i < plen) { _zarena[_zused + i] = prefix[i]; i = i + 1; }
+            i = 0;
+            while (i < nl) { _zarena[_zused + plen + i] = de[i]; i = i + 1; }
+            _zoff[_zcount] = _zused;
+            _zlen[_zcount] = plen + nl;
+            _zused = _zused + plen + nl;
+            _zcount = _zcount + 1;
+        }
+    }
+    sys.close(fd);
+    return rc;
+}
+
+fn _zbefore(ao as i64, an as i64, bo as i64, bn as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < an && i < bn) {
+        if (_zarena[ao + i] < _zarena[bo + i]) { return 1; }
+        if (_zarena[ao + i] > _zarena[bo + i]) { return 0; }
+        i = i + 1;
+    }
+    if (an < bn) { return 1; }
+    return 0;
+}
+
+// Every zone /etc/zoneinfo has, in name order: zone_count() of them. 0, or the
+// negative errno the database could not be read with. zones_full() says when
+// there were more than fit.
+fn zones_read() as i64 {
+    _zcount = 0;
+    _zused = 0;
+    _zfull = 0;
+    let is i64 as rc = _walk("/etc/zoneinfo", 13, "", 0, 0);
+    if (rc < 0) { return rc; }
+    // Insertion sort: some hundreds of names, once, mostly in order already.
+    let is i64 as a with mut = 1;
+    while (a < _zcount) {
+        let is i64 as b with mut = a;
+        while (b > 0 && _zbefore(_zoff[b], _zlen[b], _zoff[b - 1], _zlen[b - 1]) == 1) {
+            let is i64 as to = _zoff[b]; _zoff[b] = _zoff[b - 1]; _zoff[b - 1] = to;
+            let is i64 as tl = _zlen[b]; _zlen[b] = _zlen[b - 1]; _zlen[b - 1] = tl;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return 0;
+}
+
+// Where the zone named name (n bytes, capitals aside) is in the list read;
+// -1 when it is not there.
+fn zone_index(name as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < _zcount) {
+        if (same_ci(zone_name(i), _zlen[i], name, n) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// The database's own spelling of name, matched one component at a time
+// without regard to case, into out (room for 64 bytes). Its length; -1 when
+// there is no such zone, -2 when it names a directory of zones.
+fn zone_canonical(name as *u8, n as i64, out as *u8) as i64 {
+    let is [128]u8 as dir;
+    let is *u8 as root = "/etc/zoneinfo";
+    let is i64 as dlen with mut = 0;
+    while (root[dlen] != cast(u8, 0)) { dir[dlen] = root[dlen]; dlen = dlen + 1; }
+    dir[dlen] = cast(u8, 0);
+    let is i64 as olen with mut = 0;
+    let is i64 as s with mut = 0;
+    while (s < n) {
+        let is i64 as e with mut = s;
+        while (e < n && name[e] != cast(u8, 47)) { e = e + 1; }
+        let is i64 as fd = sys.open_read(cast(*u8, &dir[0]));
+        if (fd < 0) { return 0 - 1; }
+        let is [320]u8 as de;
+        let is i64 as found with mut = 0;
+        let is i64 as is_dir with mut = 0;
+        let is i64 as nl with mut = 0;
+        while (found == 0 && sys.readdir(fd, cast(*u8, &de[0])) == 0) {
+            let is *i64 as dw = cast(*i64, cast(i64, &de[0]) + 256);
+            nl = dw[0];
+            if (same_ci(cast(*u8, &de[0]), nl, cast(*u8, cast(i64, name) + s), e - s) == 1) {
+                found = 1;
+                is_dir = dw[4];
+            }
+        }
+        sys.close(fd);
+        if (found == 0) { return 0 - 1; }
+        if (olen + nl + 1 > 64 || dlen + nl + 2 > 128) { return 0 - 1; }
+        let is i64 as i with mut = 0;
+        if (olen > 0) { out[olen] = cast(u8, 47); olen = olen + 1; }
+        while (i < nl) { out[olen + i] = de[i]; dir[dlen + 1 + i] = de[i]; i = i + 1; }
+        dir[dlen] = cast(u8, 47);
+        olen = olen + nl;
+        dlen = dlen + 1 + nl;
+        dir[dlen] = cast(u8, 0);
+        s = e + 1;
+        if (e >= n && is_dir != 0) { return 0 - 2; }
+        if (e < n && is_dir == 0) { return 0 - 1; }
+    }
+    out[olen] = cast(u8, 0);
+    return olen;
+}
+
+// Zone name (n bytes, any capitals) from now on, kept in /var/timezone as the
+// database spells it — that spelling into out (room for 64 bytes, NUL after)
+// and its length into *out_n. OK, BADNAME, REGION, NONE, BROKEN (tz.why_ptr
+// says why) or WRITE (varfile.stage and errno say how).
+fn zone_set(name as *u8, n as i64, out as *u8, out_n as *i64) as i64 {
+    *out_n = 0;
+    if (tz.valid_name(name, n) == 0) { return BADNAME; }
+    let is i64 as cn = zone_canonical(name, n, out);
+    if (cn == 0 - 2) { return REGION; }
+    if (cn < 0) { return NONE; }
+    *out_n = cn;
+    if (tz.load(_zone_scratch(), out, cn) != 0) { return BROKEN; }
+    if (_put_name("/var/timezone", out, cn) != 0) { return WRITE; }
+    return OK;
+}
+
+// Back to the image's zone (/etc/timezone): the user's choice removed. 0, or
+// the negative errno it could not be removed with.
+fn zone_reset() as i64 { return vf.remove("/var/timezone"); }
+
+// ---- keyboard layouts -----------------------------------------------------------
+
+let is i64 as LAYOUTS_MAX with imut = 64;
+let is [2048]u8 as _lnames;
+let is [64]i64 as _loff;
+let is [64]i64 as _llen;
+let is i64 as _lcount with mut = 0;
+let is i64 as _lrc with mut = 0;
+let is km.Keymap as _k with mut;
+let is i64 as _k_ready with mut = 0;
+
+fn _keymap_scratch() as *km.Keymap {
+    if (_k_ready == 0) { km.init(&_k); _k_ready = 1; }
+    return &_k;
+}
+
+fn layout_count() as i64 { return _lcount; }
+fn layout_name(i as i64) as *u8 { return cast(*u8, cast(i64, &_lnames[0]) + _loff[i]); }
+fn layout_len(i as i64) as i64 { return _llen[i]; }
+
+fn _lbefore(ao as i64, an as i64, bo as i64, bn as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < an && i < bn) {
+        if (_lnames[ao + i] < _lnames[bo + i]) { return 1; }
+        if (_lnames[ao + i] > _lnames[bo + i]) { return 0; }
+        i = i + 1;
+    }
+    if (an < bn) { return 1; }
+    return 0;
+}
+
+// Every layout there is: the built-in one ("us", first — it is always there),
+// then /etc/keymaps' maps in name order. layout_count() of them.
+fn layouts_read() as void {
+    _lnames[0] = cast(u8, 117); _lnames[1] = cast(u8, 115);
+    _loff[0] = 0; _llen[0] = 2;
+    _lcount = 1;
+    let is i64 as used with mut = 2;
+    let is i64 as fd = sys.open_read("/etc/keymaps");
+    if (fd >= 0) {
+        let is [320]u8 as de;
+        while (_lcount < LAYOUTS_MAX && sys.readdir(fd, cast(*u8, &de[0])) == 0) {
+            let is *i64 as nlp = cast(*i64, cast(i64, &de[0]) + 256);
+            let is i64 as nl = nlp[0] - 4;
+            if (nl > 0 && nlp[0] < 36 && de[nl] == cast(u8, 46) && de[nl + 1] == cast(u8, 109)
+                && de[nl + 2] == cast(u8, 97) && de[nl + 3] == cast(u8, 112)
+                && km.is_builtin(cast(*u8, &de[0]), nl) == 0 && used + nl <= 2048) {
+                let is i64 as j with mut = 0;
+                while (j < nl) { _lnames[used + j] = de[j]; j = j + 1; }
+                _loff[_lcount] = used; _llen[_lcount] = nl;
+                used = used + nl;
+                _lcount = _lcount + 1;
+            }
+        }
+        sys.close(fd);
+    }
+    // Insertion sort, after "us": a handful of names.
+    let is i64 as a with mut = 2;
+    while (a < _lcount) {
+        let is i64 as b with mut = a;
+        while (b > 1 && _lbefore(_loff[b], _llen[b], _loff[b - 1], _llen[b - 1]) == 1) {
+            let is i64 as to = _loff[b]; _loff[b] = _loff[b - 1]; _loff[b - 1] = to;
+            let is i64 as tl = _llen[b]; _llen[b] = _llen[b - 1]; _llen[b - 1] = tl;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    return;
+}
+
+// Where layout name (n bytes) is in the list read; -1 when it is not there.
+fn layout_index(name as *u8, n as i64) as i64 {
+    let is i64 as i with mut = 0;
+    while (i < _lcount) {
+        if (_same(layout_name(i), _llen[i], name, n) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// What km.load() answered for the last layout_set that did not load: -1 for
+// no such layout or a bad name, else the line of its map that is wrong.
+fn layout_rc() as i64 { return _lrc; }
+
+// Layout name (n bytes) from now on, kept in /var/keymap. OK, NONE (a valid
+// name with no map), BROKEN (layout_rc() and km.why_ptr say why: a bad name
+// too) or WRITE (varfile.stage and errno say how). k, when not null, gets the
+// layout loaded — its own name (km.name_ptr) is what a program shows.
+fn layout_set(name as *u8, n as i64, k as *km.Keymap) as i64 {
+    let is *km.Keymap as kk with mut = k;
+    if (cast(i64, kk) == 0) { kk = _keymap_scratch(); }
+    let is i64 as rc = km.load(kk, name, n);
+    _lrc = rc;
+    if (rc < 0 && km.valid_name(name, n) == 1) { return NONE; }
+    if (rc != 0) { return BROKEN; }
+    if (_put_name("/var/keymap", name, n) != 0) { return WRITE; }
+    return OK;
+}
+
+// Back to the image's layout (/etc/keymap). 0, or the negative errno.
+fn layout_reset() as i64 { return vf.remove("/var/keymap"); }
+
+// ---- the palette ----------------------------------------------------------------
+
+// Dark (look.DARK) or light (look.LIGHT) from now on, everywhere: /var/look
+// keeps every colour it overrides and says the mode. 0, or the negative errno.
+fn look_set(m as i64) as i64 { return look.set_mode(m); }
