@@ -22,6 +22,7 @@ use "fat32_dir.cst" as fatdir;
 use "fat32_file.cst" as fatfile;
 use "fat32_ent.cst" as fatent;
 use "fat32_test.cst" as fat32_test;
+use "gpt.cst"       as gpt;
 
 // ============================================================
 // VFS adapter functions — exposed to vfs.cst through a populated
@@ -493,6 +494,21 @@ fn ops() as *vfs.FileSystemOps { return &ops_vtable; }
 // independent of scheduler slice length and CPU speed.
 let is i64 as MOUNT_WAIT_NS = 5000000000;
 
+// The device `root=` names, or the best candidate when it names none. A
+// `root=uuid:<GUID>` partition comes back with a reference (it can leave the
+// registry when its disk's table is re-read; a name lookup is of a disk or the
+// live root, which never leave).
+fn _root_lookup(want as *u8, want_len as i64) as *storage.StorageDevice {
+    if (want_len == 0) { return storage.root_pick(); }
+    if (cmdline.root_by_uuid() != 0) {
+        let is i64 as g0 with mut = 0;
+        let is i64 as g1 with mut = 0;
+        if (gpt.parse_guid(want, want_len, &g0, &g1) == 0) { return cast(*storage.StorageDevice, 0); }
+        return storage.find_guid_get(g0, g1);
+    }
+    return storage.find(want, want_len);
+}
+
 fn mount_thread() as void {
     let is i64 as deadline = timer.current_time_ns() + MOUNT_WAIT_NS;
 
@@ -504,16 +520,12 @@ fn mount_thread() as void {
     let is *u8 as want = cmdline.root_name();
     let is i64 as want_len = cmdline.root_name_len();
 
-    let is *storage.StorageDevice as d with mut = cast(*storage.StorageDevice, 0);
-    if (want_len > 0) { d = storage.find(want, want_len); }
-    else              { d = storage.root_pick(); }
-
+    let is *storage.StorageDevice as d with mut = _root_lookup(want, want_len);
     while (cast(i64, d) == 0 && timer.current_time_ns() < deadline) {
         // sleep_for_ns instead of yield_cpu — see vfs.self_test_thread
         // for the rationale (avoid same-band starvation of A/B).
         sched.sleep_for_ns(1000000);   // 1 ms
-        if (want_len > 0) { d = storage.find(want, want_len); }
-        else              { d = storage.root_pick(); }
+        d = _root_lookup(want, want_len);
     }
     if (cast(i64, d) == 0) {
         // Say what was actually seen. "It waited and gave up" is not a
@@ -532,8 +544,15 @@ fn mount_thread() as void {
         serial.println(")", 1);
         return;
     }
+    if (storage.mount_take(d) != 0) {
+        serial.println("fat32: the root device is in use", 32);
+        if (want_len > 0 && cmdline.root_by_uuid() != 0) { storage.put(d); }
+        return;
+    }
+    if (want_len > 0 && cmdline.root_by_uuid() != 0) { storage.put(d); }   // the mount holds it now
     let is *fatvol.Fat32Volume as v = fatvol.mount(d);
-    if (cast(i64, v) == 0) { return; }
+    if (cast(i64, v) == 0) { storage.mount_drop(d); return; }
+    storage.set_root(d);
 
     // Say which volume the system is actually running on, and whether anything
     // written to it will survive a reboot. A live root is volatile by design;
@@ -630,8 +649,13 @@ fn mount_second(root_dev as *storage.StorageDevice) as void {
         _mount_refused(cast(*u8, "that device is the root"), 23);
         return;
     }
+    if (storage.mount_take(d) != 0) {
+        _mount_refused(cast(*u8, "a volume on that disk is already mounted"), 40);
+        return;
+    }
     let is *fatvol.Fat32Volume as v = fatvol.mount(d);
     if (cast(i64, v) == 0) {
+        storage.mount_drop(d);
         _mount_refused(cast(*u8, "no FAT32 volume this kernel accepts (reason above)"), 50);
         return;
     }
@@ -651,6 +675,7 @@ fn mount_second(root_dev as *storage.StorageDevice) as void {
     vfs.fs_lock_release();
     if (mr != 0) {
         fatvol.discard(v);
+        storage.mount_drop(d);
         _mount_refused(cast(*u8, "the VFS refused the path (in use, or too many mounts)"), 53);
         return;
     }
@@ -661,4 +686,45 @@ fn mount_second(root_dev as *storage.StorageDevice) as void {
     let is i64 as pi with mut = 0;
     while (pi < path_len) { serial.putc(cast(i64, path[pi])); pi = pi + 1; }
     serial.println("", 0);
+}
+
+// ============================================================
+// Mounting at run time (SYS_MOUNT, SYS_UNMOUNT).
+// ============================================================
+
+// The FAT32 volume on d at path. 0, or an abi errno (see SYS_MOUNT in abi.cst).
+// d is held by the caller for the length of the call.
+fn mount_at(d as *storage.StorageDevice, path as *u8, path_len as i64) as i64 {
+    if (path_len < 2 || path_len >= 32 || path[0] != cast(u8, 47)
+        || path[path_len - 1] == cast(u8, 47)) { return abi.E_INVAL; }
+    let is vfs.VfsStat as st;
+    let is i32 as sr = vfs.stat_path(path, path_len, &st);
+    if (sr != 0) { return vfs.err_to_abi(cast(i64, sr)); }
+    if (st.is_dir == 0) { return abi.E_NOTDIR; }
+    let is i64 as tk = storage.mount_take(d);
+    if (tk != 0) { return tk; }
+    let is *fatvol.Fat32Volume as v = fatvol.mount(d);
+    if (cast(i64, v) == 0) { storage.mount_drop(d); return abi.E_INVAL; }
+    vfs.fs_lock_acquire();
+    let is i32 as mr = vfs.mount(path, path_len, ops(), cast(*u8, v), vfs.MOUNT_FOLD_CASE);
+    vfs.fs_lock_release();
+    if (mr != 0) {
+        fatvol.discard(v);
+        storage.mount_drop(d);
+        return vfs.err_to_abi(cast(i64, mr));
+    }
+    return 0;
+}
+
+// The FAT32 volume at path, out of the tree and its device let go. 0, or an
+// abi errno (see SYS_UNMOUNT).
+fn unmount_at(path as *u8, path_len as i64) as i64 {
+    let is i64 as priv with mut = 0;
+    let is i32 as r = vfs.unmount(path, path_len, ops(), &priv);
+    if (r != 0) { return vfs.err_to_abi(cast(i64, r)); }
+    let is *fatvol.Fat32Volume as v = cast(*fatvol.Fat32Volume, priv);
+    let is *storage.StorageDevice as d = v.dev;
+    fatvol.discard(v);
+    storage.mount_drop(d);
+    return 0;
 }

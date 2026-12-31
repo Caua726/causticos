@@ -1,0 +1,517 @@
+// apps/instalar/install.cst — putting causticos on a disk: what the installer
+// does once the disk is chosen, the same for the window and for the command
+// line (instalar.cst).
+//
+// What a disk gets (docs/installer.md says why each):
+//   - a GPT: protective MBR, primary and backup tables;
+//   - partition 1, from 1 MiB to the end (as much as FAT32 can hold): an EFI
+//     system partition, FAT32, that is also the root. The firmware reads
+//     /EFI/BOOT/BOOTX64.EFI (Limine) from it, Limine reads
+//     /boot/limine/limine.conf and the kernel from it, and the kernel mounts
+//     it as "/" by its partition GUID (root=uuid:);
+//   - partition 2, in the gap before partition 1: a BIOS boot partition with
+//     Limine's stage 2, and Limine's boot sector in the MBR's code area —
+//     what `limine bios-install` does, done here because causticos has no
+//     `limine` (scripts/limine-hdd.py extracts the bytes at build time).
+//     Limine 12 will not install its BIOS stages on a GPT disk without one;
+//   - the live system's tree, but for /var: the live session's state stays
+//     behind (window layouts, thumbnails, choices made while trying it), and
+//     the installed system starts with the time zone and keyboard layout the
+//     person chose here, and /var's directories, empty.
+//
+// Progress goes out as lines on stdout, for a terminal and for the window
+// (which runs this as its child and reads them):
+//   step N COUNT TEXT       step N of COUNT has started
+//   progress PERMILLE       how far the step is, 0..1000
+//   error TEXT              it stopped; TEXT says where and why
+//   done GUID               installed; the root partition's GUID
+use "std/os/causticos.cst" as sys;
+use "std/causticos/prog.cst" as prog;
+use "../../lib/blockdev/blockdev.cst" as blk;
+use "../../lib/gpt/gpt.cst" as gpt;
+use "../../lib/fatfmt/fatfmt.cst" as fat;
+
+let is i64 as STEPS with imut = 6;
+let is i64 as MIB with imut = 1048576;
+// The smallest disk offered: the tree, a FAT32's own minimum (32.5 MiB at
+// 512-byte clusters) and room to use it.
+let is i64 as MIN_DISK with imut = 134217728;
+let is i64 as STAGE_MAX with imut = 262144;
+
+// What can be said about a disk before anything is done to it.
+let is i64 as OK with imut = 0;
+let is i64 as NO_DISK with imut = 1;        // not an entry, or a partition
+let is i64 as IS_ROOT with imut = 2;        // the system runs from it
+let is i64 as IN_USE with imut = 3;         // a volume on it is mounted, or it is open for writing
+let is i64 as TOO_SMALL with imut = 4;
+let is i64 as BAD_SECTOR with imut = 5;     // a sector size FAT32 cannot have
+let is i64 as VOLATILE with imut = 6;       // memory, not a disk
+
+fn target() as *u8 { return "/mnt"; }
+
+fn verdict(w as *i64) as i64 {
+    let is i64 as f = w[blk.W_FLAGS];
+    if ((f & blk.F_PARTITION) != 0) { return NO_DISK; }
+    if ((f & blk.F_VOLATILE) != 0) { return VOLATILE; }
+    if ((f & blk.F_ROOT) != 0) { return IS_ROOT; }
+    if ((f & (blk.F_MOUNTED | blk.F_WRITER)) != 0) { return IN_USE; }
+    let is i64 as ss = w[blk.W_SECSIZE];
+    if (ss != 512 && ss != 1024 && ss != 2048 && ss != 4096) { return BAD_SECTOR; }
+    if (blk.bytes(w) < MIN_DISK) { return TOO_SMALL; }
+    return OK;
+}
+
+fn verdict_text(v as i64) as *u8 {
+    if (v == NO_DISK) { return "not a whole disk"; }
+    if (v == IS_ROOT) { return "the system is running from it"; }
+    if (v == IN_USE) { return "in use: a volume on it is mounted"; }
+    if (v == TOO_SMALL) { return "too small: causticos needs 128 MiB"; }
+    if (v == BAD_SECTOR) { return "its sector size is not one FAT32 can use"; }
+    if (v == VOLATILE) { return "memory, not a disk"; }
+    return "";
+}
+
+// ---- reporting ----
+
+fn _line(a as *u8) as void { prog.outs(a); }
+fn _num(v as i64) as void { prog.out_num(v); }
+
+let is i64 as cur_step with mut = 0;
+let is [64]u8 as step_name with mut;
+
+fn step(n as i64, text as *u8) as void {
+    cur_step = n;
+    let is i64 as k with mut = 0;
+    while (k < 63 && text[k] != cast(u8, 0)) { step_name[k] = text[k]; k = k + 1; }
+    step_name[k] = cast(u8, 0);
+    _line("step "); _num(n); _line(" "); _num(STEPS); _line(" "); _line(text); _line("\n");
+}
+
+let is i64 as last_pm with mut = 0 - 1;
+fn progress(done as i64, total as i64) as void {
+    let is i64 as pm with mut = 1000;
+    if (total > 0) { pm = done * 1000 / total; }
+    if (pm > 1000) { pm = 1000; }
+    if (pm == last_pm) { return; }
+    last_pm = pm;
+    _line("progress "); _num(pm); _line("\n");
+}
+
+fn _progress_cb(user as i64, done as i64, total as i64) as void { progress(done, total); }
+
+// "error <step>: <what>: <errno text>"; the exit code is 1.
+fn fail(what as *u8, e as i64) as i64 {
+    _line("error ");
+    _line(cast(*u8, &step_name[0]));
+    _line(": ");
+    _line(what);
+    if (e < 0) { _line(": "); _line(sys.err_text(e)); }
+    _line("\n");
+    return 1;
+}
+
+// ---- small helpers ----
+
+fn _slen(s as *u8) as i64 { let is i64 as n with mut = 0; while (s[n] != cast(u8, 0)) { n = n + 1; } return n; }
+
+fn _cat(dst as *u8, at as i64, s as *u8) as i64 {
+    let is i64 as k with mut = 0;
+    while (s[k] != cast(u8, 0) && at + k < 255) { dst[at + k] = s[k]; k = k + 1; }
+    dst[at + k] = cast(u8, 0);
+    return at + k;
+}
+
+fn _streq(a as *u8, b as *u8) as i64 {
+    let is i64 as i with mut = 0;
+    while (a[i] != cast(u8, 0) && a[i] == b[i]) { i = i + 1; }
+    if (a[i] == b[i]) { return 1; }
+    return 0;
+}
+
+// The whole file at path into a fresh mapping; its length in *n, or 0.
+fn _slurp(path as *u8, n as *i64) as *u8 {
+    let is i64 as fd = sys.open_read(path);
+    if (fd < 0) { return cast(*u8, 0); }
+    let is i64 as size = sys.lseek(fd, 0, cast(i32, 2));
+    sys.lseek(fd, 0, cast(i32, 0));
+    if (size <= 0) { sys.close(fd); return cast(*u8, 0); }
+    let is i64 as m = sys.mmap(0, size + 4096, 3);
+    if (m <= 0) { sys.close(fd); return cast(*u8, 0); }
+    let is i64 as got with mut = 0;
+    while (got < size) {
+        let is i64 as r = sys.read(fd, cast(*u8, m + got), size - got);
+        if (r <= 0) { sys.close(fd); sys.munmap(m, size + 4096); return cast(*u8, 0); }
+        got = got + r;
+    }
+    sys.close(fd);
+    *n = size;
+    return cast(*u8, m);
+}
+
+fn _write_file(path as *u8, p as *u8, n as i64) as i64 {
+    let is i64 as fd = sys.open_write(path);
+    if (fd < 0) { return fd; }
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as w = sys.write(fd, cast(*u8, cast(i64, p) + done), n - done);
+        if (w <= 0) { sys.close(fd); if (w < 0) { return w; } return 0 - 15; }
+        done = done + w;
+    }
+    let is i64 as c = cast(i64, sys.close(fd));
+    if (c < 0) { return c; }
+    return 0;
+}
+
+// ---- copying the tree ----
+
+let is i64 as copy_total with mut = 0;
+let is i64 as copy_done with mut = 0;
+let is i64 as copy_err with mut = 0;
+let is [256]u8 as copy_where with mut;
+
+// What of the live tree is not copied, by absolute path. /dev and the target
+// are other volumes; the installer's own files are for installing; /var's
+// files are the live session's (see the header) — its directories are made.
+fn _skip(path as *u8, is_dir as i64) as i64 {
+    if (_streq(path, "/dev") == 1 || _streq(path, target()) == 1) { return 1; }
+    if (_streq(path, "/boot/limine/limine.conf.disk") == 1) { return 1; }
+    if (_streq(path, "/boot/limine/limine-bios-hdd.bin") == 1) { return 1; }
+    if (is_dir == 0) {
+        let is i64 as k with mut = 0;
+        let is *u8 as v = "/var/";
+        while (k < 5 && path[k] == v[k]) { k = k + 1; }
+        if (k == 5) { return 1; }
+    }
+    return 0;
+}
+
+fn _copy_file(src as *u8, dst as *u8, size as i64, measure as i64) as i64 {
+    if (measure == 1) { copy_total = copy_total + size; return 0; }
+    let is i64 as s = sys.open_read(src);
+    if (s < 0) { return s; }
+    let is i64 as d = sys.open_write(dst);
+    if (d < 0) { sys.close(s); return d; }
+    let is i64 as left with mut = size;
+    while (left > 0) {
+        let is i64 as c = sys.file_copy(s, d, left);
+        if (c < 0) { sys.close(s); sys.close(d); return c; }
+        if (c == 0) { left = 0; }
+        else {
+            left = left - c;
+            copy_done = copy_done + c;
+            progress(copy_done, copy_total);
+        }
+    }
+    sys.close(s);
+    let is i64 as cr = cast(i64, sys.close(d));
+    if (cr < 0) { return cr; }
+    return 0;
+}
+
+// Copy the directory at src (its absolute path, n bytes) to the same path
+// under the target; measure 1 only adds up the bytes. 0, or an errno with
+// copy_where saying which file.
+fn _copy_dir(src as *u8, n as i64, measure as i64) as i64 {
+    let is i64 as fd = sys.open_read(src);
+    if (fd < 0) { return fd; }
+    let is i64 as buf = sys.mmap(0, 16384, 3);
+    if (buf <= 0) { sys.close(fd); return 0 - 5; }
+    let is i64 as rc with mut = 0;
+    let is i64 as more with mut = 1;
+    while (more == 1 && rc == 0) {
+        let is i64 as got = sys.dir_list(fd, cast(*u8, buf), 16384);
+        if (got < 0) { rc = got; }
+        else if (got == 0) { more = 0; }
+        else {
+            let is i64 as off with mut = 0;
+            while (off < got && rc == 0) {
+                let is *i64 as r = cast(*i64, buf + off);
+                let is i64 as rl = r[0];
+                let is i64 as size = r[1];
+                let is i64 as is_dir = r[4];
+                let is i64 as nl = r[5];
+                let is *u8 as nm = cast(*u8, buf + off + 56);
+                let is i64 as dot = cast(i64, nm[0] == cast(u8, 46) && (nl == 1 || (nl == 2 && nm[1] == cast(u8, 46))));
+                if (dot == 0 && n + 1 + nl < 200) {
+                    let is [256]u8 as sp;
+                    let is i64 as k with mut = 0;
+                    if (n > 1) { while (k < n) { sp[k] = src[k]; k = k + 1; } }
+                    sp[k] = cast(u8, 47);
+                    k = k + 1;
+                    let is i64 as j with mut = 0;
+                    while (j < nl) { sp[k + j] = nm[j]; j = j + 1; }
+                    sp[k + nl] = cast(u8, 0);
+                    let is i64 as sl = k + nl;
+                    let is *u8 as spath = cast(*u8, &sp[0]);
+                    if (_skip(spath, is_dir) == 0) {
+                        let is [256]u8 as dp;
+                        let is i64 as dl = _cat(cast(*u8, &dp[0]), 0, target());
+                        _cat(cast(*u8, &dp[0]), dl, spath);
+                        if (is_dir == 1) {
+                            if (measure == 0) {
+                                let is i64 as mr = cast(i64, sys.mkdir(cast(*u8, &dp[0])));
+                                if (mr < 0 && mr != 0 - 10) { rc = mr; }
+                            }
+                            if (rc == 0) { rc = _copy_dir(spath, sl, measure); }
+                        } else {
+                            rc = _copy_file(spath, cast(*u8, &dp[0]), size, measure);
+                        }
+                        if (rc != 0 && copy_where[0] == cast(u8, 0)) { _cat(cast(*u8, &copy_where[0]), 0, spath); }
+                    }
+                }
+                off = off + rl;
+            }
+        }
+    }
+    sys.munmap(buf, 16384);
+    sys.close(fd);
+    return rc;
+}
+
+// ---- the install ----
+
+struct Choice {
+    disk as i64;          // DEV_BLOCK index of the whole disk
+    tz as *u8;            // time zone name, or 0 to leave it out
+    keymap as *u8;        // layout name, or 0
+}
+
+fn _wait_partition(disk as i64, num as i64) as i64 {
+    // The kernel reads the new table when the disk's key is closed, before
+    // close returns: the partition is there already, or the table was refused.
+    return blk.partition(disk, num);
+}
+
+// Install on c.disk. 0, or 1 with an `error` line out.
+fn run(c as *Choice) as i64 {
+    let is [32]i64 as w;
+    step(1, "Checking the disk");
+    if (blk.info(c.disk, &w[0]) != 0) { return fail("the disk is gone", 0); }
+    let is i64 as v = verdict(&w[0]);
+    if (v != OK) { return fail(verdict_text(v), 0); }
+    let is i64 as ss = w[blk.W_SECSIZE];
+    let is i64 as nsec = w[blk.W_SECTORS];
+    let is i64 as hdd_n with mut = 0;
+    let is *u8 as hdd = _slurp("/boot/limine/limine-bios-hdd.bin", &hdd_n);
+    if (cast(i64, hdd) == 0 || hdd_n <= 512 || hdd_n - 512 > STAGE_MAX) {
+        return fail("/boot/limine/limine-bios-hdd.bin is missing or damaged (not a live system?)", 0);
+    }
+    let is i64 as conf_n with mut = 0;
+    let is *u8 as conf = _slurp("/boot/limine/limine.conf.disk", &conf_n);
+    if (cast(i64, conf) == 0) { return fail("/boot/limine/limine.conf.disk is missing", 0); }
+    let is i64 as ks with mut = 0;
+    let is i64 as kernel_ok = cast(i64, sys.exists("/boot/kernel.elf") == 1 && sys.exists("/boot/limine/BOOTX64.EFI") == 1
+                                         && sys.exists("/boot/limine/limine-bios.sys") == 1);
+    if (kernel_ok == 0) { return fail("the kernel or Limine is missing from /boot", 0); }
+    progress(1, 1);
+
+    // ---- 2: the partition table, and Limine's BIOS stages ----
+    step(2, "Writing the partition table");
+    let is i64 as align = MIB / ss;
+    let is i64 as p1_first = align;
+    let is i64 as p1_last with mut = gpt.last_usable(ss, nsec);
+    if (p1_last - p1_first + 1 > 0xFFFFFFFF) { p1_last = p1_first + 0xFFFFFFFF - 1; }
+    // Whole MiBs, so the partition ends where it starts — on a boundary of any
+    // physical sector or erase block a disk has.
+    p1_last = p1_first + ((p1_last - p1_first + 1) / align) * align - 1;
+    let is fat.Geometry as g;
+    let is i64 as pr with mut = fat.plan(&g, ss, p1_last - p1_first + 1);
+    while (pr == fat.E_TOO_BIG && p1_last > p1_first + 1048576) {
+        p1_last = p1_first + (p1_last - p1_first) / 2;
+        pr = fat.plan(&g, ss, p1_last - p1_first + 1);
+    }
+    if (pr != 0) { return fail("no FAT32 fits on this disk", 0); }
+    let is i64 as p2_first = gpt.first_usable(ss);
+    let is i64 as p2_last = p1_first - 1;
+    let is i64 as stage2_secs = (hdd_n - 512 + ss - 1) / ss;
+    if (p2_last - p2_first + 1 < stage2_secs) { return fail("no room for the BIOS boot code", 0); }
+    let is [2]i64 as dguid;
+    let is [2]i64 as g1;
+    let is [2]i64 as g2;
+    if (gpt.random_guid(&dguid[0]) != 0 || gpt.random_guid(&g1[0]) != 0 || gpt.random_guid(&g2[0]) != 0) {
+        return fail("no random numbers for the partition GUIDs", 0);
+    }
+    let is [2]gpt.Part as parts;
+    parts[0].first = p1_first; parts[0].last = p1_last;
+    parts[0].t0 = gpt.ESP0; parts[0].t1 = gpt.ESP1;
+    parts[0].g0 = g1[0]; parts[0].g1 = g1[1];
+    parts[0].name = "causticos";
+    parts[1].first = p2_first; parts[1].last = p2_last;
+    parts[1].t0 = gpt.BIOS0; parts[1].t1 = gpt.BIOS1;
+    parts[1].g0 = g2[0]; parts[1].g1 = g2[1];
+    parts[1].name = "BIOS boot";
+    let is i64 as dfd = blk.open(c.disk, 1);
+    if (dfd == sys.E_PERM) {
+        // From a terminal a program holds no disk unless it is given one.
+        return fail("no key to the disks: in a terminal, run it as `hw block instalar ...`", 0);
+    }
+    if (dfd < 0) { return fail("opening the disk", dfd); }
+    let is i64 as scratch = sys.mmap(0, gpt.ARRAY_BYTES + 4096 + STAGE_MAX + 4096, 3);
+    if (scratch <= 0) { sys.close(dfd); return fail("no memory", 0); }
+    let is i64 as rc with mut = gpt.write(dfd, ss, nsec, cast(*gpt.Part, &parts[0]), 2, &dguid[0], cast(*u8, scratch));
+    if (rc != 0) { sys.close(dfd); return fail("writing the partition table", rc); }
+    progress(1, 3);
+    // Stage 2, padded to whole sectors, at the start of partition 2.
+    let is *u8 as st = cast(*u8, scratch + gpt.ARRAY_BYTES + 4096);
+    let is i64 as i with mut = 0;
+    while (i < stage2_secs * ss) {
+        if (i < hdd_n - 512) { st[i] = hdd[512 + i]; } else { st[i] = cast(u8, 0); }
+        i = i + 1;
+    }
+    rc = blk.write_at(dfd, p2_first * ss, st, stage2_secs * ss);
+    if (rc < 0) { sys.close(dfd); return fail("writing the BIOS boot code", rc); }
+    progress(2, 3);
+    // The boot sector: Limine's code over the protective MBR just written,
+    // keeping its timestamp field (218..223) and its disk signature and
+    // partition table (440..509), with stage 2's byte offset at 0x1A4 — what
+    // `limine bios-install` does (limine.c, bios_install).
+    let is *u8 as mbr = cast(*u8, scratch);
+    rc = blk.read_at(dfd, 0, mbr, ss);
+    if (rc < 0) { sys.close(dfd); return fail("reading the new MBR", rc); }
+    i = 0;
+    while (i < 440) {
+        if (i < 218 || i > 223) { mbr[i] = hdd[i]; }
+        i = i + 1;
+    }
+    let is i64 as loc = p2_first * ss;
+    i = 0;
+    while (i < 8) { mbr[0x1A4 + i] = cast(u8, (loc >> (i * 8)) & 0xFF); i = i + 1; }
+    mbr[510] = cast(u8, 0x55);
+    mbr[511] = cast(u8, 0xAA);
+    rc = blk.write_at(dfd, 0, mbr, ss);
+    if (rc < 0) { sys.close(dfd); return fail("writing the boot sector", rc); }
+    rc = cast(i64, sys.close(dfd));
+    if (rc < 0) { return fail("making the partition table take effect", rc); }
+    progress(3, 3);
+
+    // ---- 3: FAT32 on partition 1 ----
+    step(3, "Formatting");
+    let is i64 as p1 = _wait_partition(c.disk, 1);
+    if (p1 < 0) { return fail("the new partition did not appear", 0); }
+    let is [32]i64 as pw;
+    blk.info(p1, &pw[0]);
+    if (pw[blk.W_GUID] != g1[0] || pw[blk.W_GUID + 1] != g1[1]) { return fail("the new partition is not the one written", 0); }
+    let is i64 as pfd = blk.open(p1, 1);
+    if (pfd < 0) { return fail("opening the new partition", pfd); }
+    rc = fat.format(pfd, ss, pw[blk.W_SECTORS], p1_first, "CAUSTICOS", sys.random_u64() & 0xFFFFFFFF,
+                    cast(i64, fn_ptr(_progress_cb)), 0);
+    let is i64 as fc = cast(i64, sys.close(pfd));
+    if (rc != 0) { return fail("formatting", rc); }
+    if (fc < 0) { return fail("formatting", fc); }
+
+    // ---- 4: the tree ----
+    step(4, "Copying the system");
+    if (sys.exists(target()) == 0) {
+        let is i64 as mk = cast(i64, sys.mkdir(target()));
+        if (mk < 0) { return fail("making the mount point /mnt", mk); }
+    }
+    let is i64 as mfd = blk.open(p1, 0);
+    if (mfd < 0) { return fail("opening the new partition", mfd); }
+    rc = blk.mount(mfd, target());
+    sys.close(mfd);
+    if (rc < 0) { return fail("mounting the new partition at /mnt", rc); }
+    copy_total = 0;
+    copy_done = 0;
+    copy_where[0] = cast(u8, 0);
+    rc = _copy_dir("/", 1, 1);
+    if (rc == 0) { rc = _copy_dir("/", 1, 0); }
+    if (rc != 0) {
+        let is [300]u8 as m;
+        let is i64 as ml = _cat(cast(*u8, &m[0]), 0, "copying ");
+        _cat(cast(*u8, &m[0]), ml, cast(*u8, &copy_where[0]));
+        blk.unmount(target());
+        return fail(cast(*u8, &m[0]), rc);
+    }
+
+    // ---- 5: what makes it boot ----
+    step(5, "Setting up the boot loader");
+    rc = _boot_files(&g1[0], conf, conf_n, c);
+    if (rc != 0) { blk.unmount(target()); return 1; }
+
+    // ---- 6: done ----
+    step(6, "Finishing");
+    rc = blk.unmount(target());
+    if (rc < 0) { return fail("writing everything out (unmount)", rc); }
+    progress(1, 1);
+    let is [40]u8 as gt;
+    gpt.guid_text(&g1[0], cast(*u8, &gt[0]));
+    _line("done "); _line(cast(*u8, &gt[0])); _line("\n");
+    return 0;
+}
+
+// Every directory of p under the target (p's last component is not one).
+fn _mkdirs(p as *u8) as i64 {
+    let is [256]u8 as b;
+    let is i64 as i with mut = _slen(target()) + 1;
+    while (p[i] != cast(u8, 0)) {
+        if (p[i] == cast(u8, 47)) {
+            let is i64 as k with mut = 0;
+            while (k < i) { b[k] = p[k]; k = k + 1; }
+            b[i] = cast(u8, 0);
+            let is i64 as r = cast(i64, sys.mkdir(cast(*u8, &b[0])));
+            if (r < 0 && r != 0 - 10) { return r; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn _boot_files(guid as *i64, conf as *u8, conf_n as i64, c as *Choice) as i64 {
+    // The firmware's file, Limine.
+    let is i64 as r with mut = _mkdirs("/mnt/EFI/BOOT/x");
+    if (r < 0) { return fail("making /EFI/BOOT", r); }
+    let is i64 as en with mut = 0;
+    let is *u8 as efi = _slurp("/boot/limine/BOOTX64.EFI", &en);
+    if (cast(i64, efi) == 0) { return fail("reading /boot/limine/BOOTX64.EFI", 0); }
+    r = _write_file("/mnt/EFI/BOOT/BOOTX64.EFI", efi, en);
+    if (r < 0) { return fail("writing /EFI/BOOT/BOOTX64.EFI", r); }
+    progress(1, 3);
+    // limine.conf: the live system's, as mkiso made it for a disk, with the
+    // new root's GUID where it says @ROOT_UUID@.
+    let is [37]u8 as gt;
+    gpt.guid_text(guid, cast(*u8, &gt[0]));
+    let is i64 as out = sys.mmap(0, conf_n + 4096, 3);
+    if (out <= 0) { return fail("no memory", 0); }
+    let is *u8 as o = cast(*u8, out);
+    let is *u8 as mark = "@ROOT_UUID@";
+    let is i64 as on with mut = 0;
+    let is i64 as found with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < conf_n) {
+        let is i64 as k with mut = 0;
+        while (k < 11 && i + k < conf_n && conf[i + k] == mark[k]) { k = k + 1; }
+        if (k == 11) {
+            let is i64 as j with mut = 0;
+            while (j < 36) { o[on] = gt[j]; on = on + 1; j = j + 1; }
+            i = i + 11;
+            found = 1;
+        } else {
+            o[on] = conf[i];
+            on = on + 1;
+            i = i + 1;
+        }
+    }
+    if (found == 0) { return fail("limine.conf.disk has no @ROOT_UUID@", 0); }
+    r = _write_file("/mnt/boot/limine/limine.conf", o, on);
+    if (r < 0) { return fail("writing /boot/limine/limine.conf", r); }
+    progress(2, 3);
+    // The choices made here, in /var where the system reads them.
+    r = _mkdirs("/mnt/var/x");
+    if (r < 0) { return fail("making /var", r); }
+    if (cast(i64, c.tz) != 0 && c.tz[0] != cast(u8, 0)) {
+        let is [80]u8 as t;
+        let is i64 as tl with mut = _cat(cast(*u8, &t[0]), 0, c.tz);
+        tl = _cat(cast(*u8, &t[0]), tl, "\n");
+        r = _write_file("/mnt/var/timezone", cast(*u8, &t[0]), tl);
+        if (r < 0) { return fail("writing /var/timezone", r); }
+    }
+    if (cast(i64, c.keymap) != 0 && c.keymap[0] != cast(u8, 0)) {
+        let is [80]u8 as km;
+        let is i64 as kl with mut = _cat(cast(*u8, &km[0]), 0, c.keymap);
+        kl = _cat(cast(*u8, &km[0]), kl, "\n");
+        r = _write_file("/mnt/var/keymap", cast(*u8, &km[0]), kl);
+        if (r < 0) { return fail("writing /var/keymap", r); }
+    }
+    progress(3, 3);
+    return 0;
+}

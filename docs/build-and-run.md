@@ -184,6 +184,12 @@ Five gates, all against the same kernel binary the ISO ships.
 | `uefi` | the live ISO through OVMF, at 128M | the UEFI loader path, and the firmware's memory taken back |
 | `nohpet` | the `smoke` boot on a machine with no HPET (`QEMU_HPET=off`) | the clock that replaces the HPET (the ACPI PM timer) runs at the real rate: the audio smoke measures it |
 
+After the gates, two more checks run once each: `interaction` (the shell typed
+at through QEMU's keyboard) and `install` (`scripts/test-install.sh`, see
+[installer.md](installer.md)): the live ISO installs onto an empty disk with
+`instalar`, and the disk alone then boots by BIOS, UEFI and BIOS again, each
+boot counting itself in `/var`. `--install-only` runs just that one.
+
 Every gate also requires the kernel to have taken the bootloader's memory back,
 which it does only once every cpu has left the stack it booted on. The `uefi`
 gate needs UEFI firmware on the host; without it the gate is skipped, and the
@@ -194,6 +200,7 @@ caustic-mk run verify                              # 1,2,4 cpus x 1 boot x 5 gat
 caustic-mk run verify -- --smp 2 --runs 5          # hunting an intermittent
 caustic-mk run verify -- --live-only --keep-logs
 caustic-mk run verify -- --uefi-only
+caustic-mk run verify -- --install-only
 ```
 
 Everything it touches lives under `build/verify/` and is created per run, so it

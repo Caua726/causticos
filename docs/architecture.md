@@ -252,6 +252,18 @@ shell↔terminal, and all future IPC fall out of it.
   Virtio-net negotiates `VIRTIO_NET_F_STATUS` and reads the live 16-bit link
   status on every query; PCI presence is not link state. Configuration-change
   interrupts are acknowledged even when no receive queue completion is pending.
+- **Disks are a class too (`DEV_BLOCK`), and a mount is a key's.** Every disk,
+  every partition of a valid GPT (`ahci-p0p1`) and the live root (`ram0`) is a
+  block device: raw sectors behind a key, described by `DEV_INFO` with
+  `DEV_INFO_EXT` (size, sector size, model, mounted/root flags). The kernel keeps
+  the one rule a filesystem needs: no raw write reaches a disk while a volume on it
+  is mounted (`E_BUSY`), and one writer at a time. `SYS_MOUNT` puts the FAT32
+  volume on a block device the caller holds into the tree; `SYS_UNMOUNT` takes it
+  out after writing everything back, and refuses while anything is open on it.
+  Partitioning and formatting are userspace (`lib/gpt`, `lib/fatfmt`, `mkfs`,
+  `instalar` — docs/installer.md); the kernel only reads the table again when a
+  key that wrote a whole disk is closed. The root is named by its partition's
+  GUID (`root=uuid:`), never by the port the disk happens to be on.
 
 ---
 

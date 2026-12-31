@@ -14,6 +14,7 @@
 # Knobs, all read at source time:
 #
 #   QEMU_ISO    boot ISO                             (default build/causticos.iso)
+#               "none" → no CD at all: boot the disk (an installed system)
 #   QEMU_DISK   FAT32 image for AHCI, "" → no disk   (default "")
 #   QEMU_MEM    guest RAM                            (default 64M)
 #   QEMU_ACCEL  kvm|whpx|hvf|tcg                     (default tcg)
@@ -173,6 +174,21 @@ QEMU_ARGS=(
     -boot d
     -no-reboot
 )
+
+# No CD: the machine starts from its disk, as one with causticos installed
+# does — nothing of the ISO is in reach.
+if [ "$QEMU_ISO" = none ]; then
+    _qa=()
+    _i=0
+    while [ $_i -lt ${#QEMU_ARGS[@]} ]; do
+        case "${QEMU_ARGS[$_i]}" in
+            -cdrom) _i=$((_i + 2)) ;;
+            -boot) _qa+=(-boot c); _i=$((_i + 2)) ;;
+            *) _qa+=("${QEMU_ARGS[$_i]}"); _i=$((_i + 1)) ;;
+        esac
+    done
+    QEMU_ARGS=("${_qa[@]}")
+fi
 
 # Storage: one AHCI controller and one SATA disk, only when a disk was asked
 # for. Note the live root outranks a disk (storage.PRIO_LIVE_ROOT beats

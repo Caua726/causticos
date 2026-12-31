@@ -1,0 +1,218 @@
+// gpt.cst — writing a GUID partition table (UEFI 2.10, §5.3): the protective
+// MBR, the primary header and entry array at the start of the disk, and the
+// backup array and header at its end, both with their CRC32s. And the GUID
+// helpers a table needs: a random one (version 4), and the text form.
+//
+// The entry array is always 128 entries of 128 bytes — 16 KiB, what every
+// reader expects and what the spec makes the minimum — so the first usable
+// sector is 2 + 16384 / sector size (34 at 512 bytes, 6 at 4096).
+//
+// A GUID is two i64: the 16 bytes as the table stores them, low eight in g[0].
+use "std/os/causticos.cst" as sys;
+use "../blockdev/blockdev.cst" as blk;
+
+let is i64 as ENTRIES with imut = 128;
+let is i64 as ENTRY_SIZE with imut = 128;
+let is i64 as ARRAY_BYTES with imut = 16384;
+
+// The type GUIDs the installer uses, as the table stores them.
+// EFI system partition c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+let is i64 as ESP0 with imut = 0x11D2F81FC12A7328;
+let is i64 as ESP1 with imut = 0x3BC93EC9A0004BBA;
+// BIOS boot partition 21686148-6449-6e6f-744e-656564454649 ("Hah!IdontNeedEFI")
+let is i64 as BIOS0 with imut = 0x6E6F644921686148;
+let is i64 as BIOS1 with imut = 0x4946456465654E74;
+
+// One partition to write. All i64; name is up to 36 ASCII characters.
+struct Part {
+    first as i64;
+    last as i64;
+    t0 as i64;
+    t1 as i64;
+    g0 as i64;
+    g1 as i64;
+    name as *u8;
+}
+
+let is [256]i64 as crc_table with mut;
+let is i64 as crc_ready with mut = 0;
+
+fn crc32(crc as i64, p as *u8, n as i64) as i64 {
+    if (crc_ready == 0) {
+        let is i64 as i with mut = 0;
+        while (i < 256) {
+            let is i64 as c with mut = i;
+            let is i64 as k with mut = 0;
+            while (k < 8) {
+                if ((c & 1) == 1) { c = 0xEDB88320 ^ (c >> 1); } else { c = c >> 1; }
+                k = k + 1;
+            }
+            crc_table[i] = c;
+            i = i + 1;
+        }
+        crc_ready = 1;
+    }
+    let is i64 as c with mut = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+    let is i64 as j with mut = 0;
+    while (j < n) {
+        c = crc_table[(c ^ cast(i64, p[j])) & 0xFF] ^ (c >> 8);
+        j = j + 1;
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+fn put16(b as *u8, o as i64, v as i64) as void {
+    b[o] = cast(u8, v & 0xFF);
+    b[o + 1] = cast(u8, (v >> 8) & 0xFF);
+}
+fn put32(b as *u8, o as i64, v as i64) as void { put16(b, o, v); put16(b, o + 2, v >> 16); }
+fn put64(b as *u8, o as i64, v as i64) as void { put32(b, o, v); put32(b, o + 4, v >> 32); }
+
+// A random (version 4, RFC 9562) GUID. 0, or -1 when the kernel had no
+// randomness to give.
+fn random_guid(g as *i64) as i64 {
+    let is [16]u8 as b;
+    if (sys.get_random(cast(*u8, &b[0]), 16) != 16) { return 0 - 1; }
+    // Byte 7 holds the version's high nibble (the third group is stored
+    // little-endian), byte 8 the variant.
+    b[7] = cast(u8, (cast(i64, b[7]) & 0x0F) | 0x40);
+    b[8] = cast(u8, (cast(i64, b[8]) & 0x3F) | 0x80);
+    let is i64 as lo with mut = 0;
+    let is i64 as hi with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 8) {
+        lo = lo | (cast(i64, b[i]) << (i * 8));
+        hi = hi | (cast(i64, b[8 + i]) << (i * 8));
+        i = i + 1;
+    }
+    g[0] = lo;
+    g[1] = hi;
+    return 0;
+}
+
+fn _byte(g as *i64, i as i64) as i64 {
+    if (i < 8) { return (g[0] >> (i * 8)) & 0xFF; }
+    return (g[1] >> ((i - 8) * 8)) & 0xFF;
+}
+
+// The 36-character text form, lower case, into out (37 bytes with the NUL).
+fn guid_text(g as *i64, out as *u8) as void {
+    let is [16]i64 as order;
+    order[0] = 3; order[1] = 2; order[2] = 1; order[3] = 0;
+    order[4] = 5; order[5] = 4; order[6] = 7; order[7] = 6;
+    order[8] = 8; order[9] = 9; order[10] = 10; order[11] = 11;
+    order[12] = 12; order[13] = 13; order[14] = 14; order[15] = 15;
+    let is *u8 as hex = "0123456789abcdef";
+    let is i64 as o with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 16) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) { out[o] = cast(u8, 45); o = o + 1; }
+        let is i64 as v = _byte(g, order[i]);
+        out[o] = hex[v >> 4];
+        out[o + 1] = hex[v & 15];
+        o = o + 2;
+        i = i + 1;
+    }
+    out[o] = cast(u8, 0);
+}
+
+// First and last sector a partition may use on a disk of nsec sectors of ss.
+fn first_usable(ss as i64) as i64 { return 2 + ARRAY_BYTES / ss; }
+fn last_usable(ss as i64, nsec as i64) as i64 { return nsec - 2 - ARRAY_BYTES / ss; }
+
+fn _header(h as *u8, ss as i64, nsec as i64, my as i64, alt as i64, ent as i64,
+           disk as *i64, ecrc as i64) as void {
+    let is i64 as i with mut = 0;
+    while (i < ss) { h[i] = cast(u8, 0); i = i + 1; }
+    put64(h, 0, 0x5452415020494645);            // "EFI PART"
+    put32(h, 8, 0x00010000);                    // revision 1.0
+    put32(h, 12, 92);
+    put64(h, 24, my);
+    put64(h, 32, alt);
+    put64(h, 40, first_usable(ss));
+    put64(h, 48, last_usable(ss, nsec));
+    put64(h, 56, disk[0]);
+    put64(h, 64, disk[1]);
+    put64(h, 72, ent);
+    put32(h, 80, ENTRIES);
+    put32(h, 84, ENTRY_SIZE);
+    put32(h, 88, ecrc);
+    put32(h, 16, crc32(0, h, 92));
+}
+
+// Write a table with parts[0..n) to the disk key fd (whole disk, open for
+// writing) of nsec sectors of ss bytes. buf: scratch of at least
+// ARRAY_BYTES + ss bytes. disk: the disk's GUID. 0, or the errno a write gave.
+// The partitions are checked to lie in the usable range, in order and apart
+// (E_INVAL, -2, otherwise): what the kernel would refuse is never written.
+fn write(fd as i64, ss as i64, nsec as i64, parts as *Part, n as i64, disk as *i64, buf as *u8) as i64 {
+    if (n < 1 || n > ENTRIES) { return 0 - 2; }
+    let is i64 as k with mut = 0;
+    while (k < n) {
+        let is *Part as p = cast(*Part, cast(i64, parts) + k * sizeof(Part));
+        if (p.first < first_usable(ss) || p.last > last_usable(ss, nsec) || p.last < p.first) { return 0 - 2; }
+        let is i64 as j with mut = 0;
+        while (j < k) {
+            let is *Part as q = cast(*Part, cast(i64, parts) + j * sizeof(Part));
+            if (p.first <= q.last && q.first <= p.last) { return 0 - 2; }
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    // The entry array.
+    let is *u8 as arr = buf;
+    let is i64 as i with mut = 0;
+    while (i < ARRAY_BYTES) { arr[i] = cast(u8, 0); i = i + 1; }
+    k = 0;
+    while (k < n) {
+        let is *Part as p = cast(*Part, cast(i64, parts) + k * sizeof(Part));
+        let is i64 as o = k * ENTRY_SIZE;
+        put64(arr, o, p.t0);
+        put64(arr, o + 8, p.t1);
+        put64(arr, o + 16, p.g0);
+        put64(arr, o + 24, p.g1);
+        put64(arr, o + 32, p.first);
+        put64(arr, o + 40, p.last);
+        if (cast(i64, p.name) != 0) {
+            let is i64 as c with mut = 0;
+            while (c < 36 && p.name[c] != cast(u8, 0)) { put16(arr, o + 56 + c * 2, cast(i64, p.name[c])); c = c + 1; }
+        }
+        k = k + 1;
+    }
+    let is i64 as ecrc = crc32(0, arr, ARRAY_BYTES);
+    let is i64 as asec = ARRAY_BYTES / ss;
+    // Backup first, then the primary: a disk that loses power halfway is
+    // left with a header whose CRC does not hold, never with a valid primary
+    // pointing at a backup that is not there yet.
+    let is i64 as r with mut = blk.write_at(fd, (nsec - 1 - asec) * ss, arr, ARRAY_BYTES);
+    if (r < 0) { return r; }
+    let is *u8 as h = cast(*u8, cast(i64, buf) + ARRAY_BYTES);
+    _header(h, ss, nsec, nsec - 1, 1, nsec - 1 - asec, disk, ecrc);
+    r = blk.write_at(fd, (nsec - 1) * ss, h, ss);
+    if (r < 0) { return r; }
+    r = blk.write_at(fd, 2 * ss, arr, ARRAY_BYTES);
+    if (r < 0) { return r; }
+    _header(h, ss, nsec, 1, nsec - 1, 2, disk, ecrc);
+    r = blk.write_at(fd, ss, h, ss);
+    if (r < 0) { return r; }
+    // The protective MBR: one partition of type 0xEE over the whole disk (or
+    // as much of it as 32 bits can say).
+    i = 0;
+    while (i < ss) { h[i] = cast(u8, 0); i = i + 1; }
+    h[446 + 1] = cast(u8, 0x00);
+    h[446 + 2] = cast(u8, 0x02);
+    h[446 + 3] = cast(u8, 0x00);
+    h[446 + 4] = cast(u8, 0xEE);
+    h[446 + 5] = cast(u8, 0xFF);
+    h[446 + 6] = cast(u8, 0xFF);
+    h[446 + 7] = cast(u8, 0xFF);
+    put32(h, 446 + 8, 1);
+    let is i64 as cnt with mut = nsec - 1;
+    if (cnt > 0xFFFFFFFF) { cnt = 0xFFFFFFFF; }
+    put32(h, 446 + 12, cnt);
+    h[510] = cast(u8, 0x55);
+    h[511] = cast(u8, 0xAA);
+    r = blk.write_at(fd, 0, h, ss);
+    if (r < 0) { return r; }
+    return 0;
+}

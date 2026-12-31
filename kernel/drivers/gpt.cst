@@ -1,0 +1,440 @@
+// gpt.cst — a disk's GUID partition table, read and turned into one
+// StorageDevice per partition ("ahci-p0" → "ahci-p0p1", "ahci-p0p2", ...).
+//
+// What makes a table valid is the UEFI specification's list (2.10, §5.3), not
+// a guess: a protective MBR with a 0xEE entry at sector 0 (a disk later
+// formatted whole keeps a stale GPT behind it, and the 0xEE entry is how the
+// two are told apart, as Linux does); the header's signature, revision 1.x,
+// size, CRC32 and its own LBA; usable range and entry array inside the disk
+// and apart from each other; the entry array's CRC32. The primary header is at
+// LBA 1; when it fails, the backup at the disk's last sector is read instead,
+// and a backup that fails while the primary holds is said on the serial line —
+// the table is still the primary's. Nothing here writes: repairing is a
+// decision for whoever writes tables (the installer writes both).
+//
+// A partition is registered only when its entry has a type, lies inside the
+// usable range and overlaps no partition before it; the rest are reported and
+// left out. Its device checks every request against its own span before it
+// passes it on to the disk at its offset, so a filesystem on a partition can
+// never reach a sector outside it.
+//
+// rescan() is also how a new table takes effect: blockdev.cst calls it when a
+// key that wrote a whole disk's table area is closed. Partitions whose entry
+// is unchanged stay as they are (open keys and mounts on them keep working);
+// those that changed or went are removed, and new ones registered — unless one
+// that would change is held (open, or mounted), in which case nothing changes
+// and the answer is E_BUSY.
+
+use "storage.cst" as storage;
+use "pmm.cst"     as pmm;
+use "heap.cst"    as heap;
+use "serial.cst"  as serial;
+use "util.cst"    as util;
+use "abi.cst"     as abi;
+use "mutex.cst"   as mutex;
+use "crc32.cst"   as crc32;
+
+let is i64 as MAX_PARTS with imut = 128;           // registered per disk
+let is i64 as MAX_ARRAY with imut = 1048576;       // entry array bytes read at most
+let is i64 as SIG_EFI_PART with imut = 0x5452415020494645;   // "EFI PART"
+
+// One accepted entry. All i64.
+struct Part {
+    num as i64;
+    start as i64;
+    count as i64;
+    g0 as i64;
+    g1 as i64;
+    t0 as i64;
+    t1 as i64;
+    keep as i64;       // rescan: an existing partition is exactly this
+}
+
+// A header that passed every check.
+struct Hdr {
+    first_usable as i64;
+    last_usable as i64;
+    entries_lba as i64;
+    n_entries as i64;
+    entry_size as i64;
+    entries_crc as i64;
+    alt_lba as i64;
+}
+
+// Rescans of one disk at a time, and of every disk one at a time: they are
+// rare, and two of the same disk at once would register its partitions twice.
+let is mutex.Mutex as scan_mx with mut;
+
+fn _rd16(b as *u8, o as i64) as i64 { return cast(i64, b[o]) | (cast(i64, b[o + 1]) << 8); }
+fn _rd32(b as *u8, o as i64) as i64 { return _rd16(b, o) | (_rd16(b, o + 2) << 16); }
+fn _rd64(b as *u8, o as i64) as i64 { return _rd32(b, o) | (_rd32(b, o + 4) << 32); }
+
+fn _dma_page() as i64 {
+    let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_BELOW_4G | pmm.ALLOC_ZERO, cast(i32, 0),
+                                        pmm.USAGE_KERNEL, cast(i32, 0));
+    if (pfn == pmm.PFN_NONE) { return 0; }
+    return pmm.pfn_to_phys(pfn) + pmm.hhdm;
+}
+
+fn _dma_free(va as i64) as void {
+    if (va != 0) { pmm.free_pages(pmm.phys_to_pfn(va - pmm.hhdm), cast(i32, 0)); }
+}
+
+fn _say(disk as *storage.StorageDevice, what as *u8, n as i64) as void {
+    serial.print("gpt: ", 5);
+    let is i64 as k with mut = 0;
+    while (k < 32 && disk.name[k] != cast(u8, 0)) { serial.putc(cast(i64, disk.name[k])); k = k + 1; }
+    serial.print(": ", 2);
+    serial.println(what, n);
+}
+
+// Is sector 0 a protective MBR: the boot signature, and a partition entry of
+// type 0xEE (alone, or beside others in a hybrid MBR)?
+fn _protective(buf as *u8) as i64 {
+    if (buf[510] != cast(u8, 0x55) || buf[511] != cast(u8, 0xAA)) { return 0; }
+    let is i64 as i with mut = 0;
+    while (i < 4) {
+        if (buf[446 + i * 16 + 4] == cast(u8, 0xEE)) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Read and check the header at `lba` of a disk of `n` sectors of `ss` bytes,
+// into h. 1 when it is a valid header that says it lives at lba.
+fn _header(disk as *storage.StorageDevice, lba as i64, ss as i64, n as i64,
+           buf as *u8, h as *Hdr) as i64 {
+    if (lba < 1 || lba >= n) { return 0; }
+    if (storage.read_lba(disk, lba, 1, buf) != 0) { return 0; }
+    if (_rd64(buf, 0) != SIG_EFI_PART) { return 0; }
+    if ((_rd32(buf, 8) >> 16) != 1) { return 0; }                 // revision 1.x
+    let is i64 as hsz = _rd32(buf, 12);
+    if (hsz < 92 || hsz > ss) { return 0; }
+    let is i64 as want = _rd32(buf, 16);
+    buf[16] = cast(u8, 0); buf[17] = cast(u8, 0); buf[18] = cast(u8, 0); buf[19] = cast(u8, 0);
+    if (crc32.of(buf, hsz) != want) { return 0; }
+    if (_rd64(buf, 24) != lba) { return 0; }
+    h.alt_lba = _rd64(buf, 32);
+    h.first_usable = _rd64(buf, 40);
+    h.last_usable = _rd64(buf, 48);
+    h.entries_lba = _rd64(buf, 72);
+    h.n_entries = _rd32(buf, 80);
+    h.entry_size = _rd32(buf, 84);
+    h.entries_crc = _rd32(buf, 88);
+    if (h.first_usable < 2 || h.last_usable < h.first_usable || h.last_usable >= n - 1) { return 0; }
+    if (h.entry_size < 128 || (h.entry_size & 7) != 0) { return 0; }
+    if (h.n_entries < 1) { return 0; }
+    let is i64 as bytes = h.n_entries * h.entry_size;
+    if (bytes > MAX_ARRAY) { return 0; }
+    let is i64 as secs = (bytes + ss - 1) / ss;
+    // The array is in the reserved area on its side of the usable range: the
+    // primary's between its header and the first usable sector, the backup's
+    // between the last usable sector and its header.
+    if (lba == 1) {
+        if (h.entries_lba < 2 || h.entries_lba + secs > h.first_usable) { return 0; }
+    } else {
+        if (h.entries_lba <= h.last_usable || h.entries_lba + secs > lba) { return 0; }
+    }
+    return 1;
+}
+
+// The entry array a header names, read into a fresh kmalloc and checked
+// against its CRC. The buffer, or 0 (no memory, a read failed, or the CRC
+// does not match).
+fn _array(disk as *storage.StorageDevice, h as *Hdr, ss as i64, buf as *u8) as i64 {
+    let is i64 as bytes = h.n_entries * h.entry_size;
+    let is i64 as secs = (bytes + ss - 1) / ss;
+    let is i64 as arr = heap.kmalloc(secs * ss, 0);
+    if (arr == 0) { return 0; }
+    let is *u8 as a = cast(*u8, arr);
+    let is i64 as i with mut = 0;
+    while (i < secs) {
+        if (storage.read_lba(disk, h.entries_lba + i, 1, buf) != 0) { heap.kfree(arr); return 0; }
+        let is i64 as k with mut = 0;
+        while (k < ss) { a[i * ss + k] = buf[k]; k = k + 1; }
+        i = i + 1;
+    }
+    if (crc32.of(a, bytes) != h.entries_crc) { heap.kfree(arr); return 0; }
+    return arr;
+}
+
+// Parse disk's table into parts (MAX_PARTS of them): how many were accepted,
+// 0 when there is no valid table.
+fn parse(disk as *storage.StorageDevice, parts as *Part) as i64 {
+    let is i64 as ss = storage.sector_size(disk);
+    let is i64 as n = storage.sector_count(disk);
+    if (ss < 512 || ss > 4096 || n < 68) { return 0; }
+    let is i64 as page = _dma_page();
+    if (page == 0) { _say(disk, "no memory to read the partition table", 37); return 0; }
+    let is *u8 as buf = cast(*u8, page);
+    if (storage.read_lba(disk, 0, 1, buf) != 0 || _protective(buf) == 0) {
+        _dma_free(page);
+        return 0;
+    }
+    let is Hdr as pri;
+    let is Hdr as bak;
+    let is *Hdr as hdr with mut = cast(*Hdr, 0);
+    let is i64 as arr with mut = 0;
+    if (_header(disk, 1, ss, n, buf, &pri) == 1) {
+        arr = _array(disk, &pri, ss, buf);
+        if (arr != 0) { hdr = &pri; }
+        else { _say(disk, "primary partition array fails its CRC", 38); }
+    } else {
+        _say(disk, "primary GPT header is not valid", 31);
+    }
+    // The backup lives at the last sector; a primary that holds names where.
+    let is i64 as alt with mut = n - 1;
+    if (cast(i64, hdr) != 0) { alt = pri.alt_lba; }
+    let is i64 as bak_ok with mut = _header(disk, alt, ss, n, buf, &bak);
+    if (bak_ok == 1) {
+        if (cast(i64, hdr) == 0) {
+            arr = _array(disk, &bak, ss, buf);
+            if (arr != 0) { hdr = &bak; _say(disk, "using the backup GPT", 20); }
+            else { bak_ok = 0; }
+        } else if (bak.entries_crc != pri.entries_crc || bak.n_entries != pri.n_entries) {
+            _say(disk, "backup GPT differs from the primary; using the primary", 54);
+        }
+    }
+    if (bak_ok == 0 && cast(i64, hdr) != 0) { _say(disk, "backup GPT header is not valid", 30); }
+    if (cast(i64, hdr) == 0) { _dma_free(page); return 0; }
+
+    let is *u8 as a = cast(*u8, arr);
+    let is i64 as got with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < hdr.n_entries && got < MAX_PARTS) {
+        let is i64 as o = i * hdr.entry_size;
+        let is i64 as t0 = _rd64(a, o);
+        let is i64 as t1 = _rd64(a, o + 8);
+        if (t0 != 0 || t1 != 0) {
+            let is i64 as first = _rd64(a, o + 32);
+            let is i64 as last = _rd64(a, o + 40);
+            let is i64 as ok with mut = 1;
+            if (first < hdr.first_usable || last > hdr.last_usable || last < first) { ok = 0; }
+            let is i64 as j with mut = 0;
+            while (ok == 1 && j < got) {
+                let is *Part as q = cast(*Part, cast(i64, parts) + j * sizeof(Part));
+                if (first <= q.start + q.count - 1 && q.start <= last) { ok = 0; }
+                j = j + 1;
+            }
+            if (ok == 0) {
+                serial.print("gpt: entry ", 11);
+                util.print_num(i + 1);
+                serial.println(" lies outside the usable range or over another; left out", 56);
+            } else {
+                let is *Part as p = cast(*Part, cast(i64, parts) + got * sizeof(Part));
+                p.num = i + 1;
+                p.start = first;
+                p.count = last - first + 1;
+                p.t0 = t0;
+                p.t1 = t1;
+                p.g0 = _rd64(a, o + 16);
+                p.g1 = _rd64(a, o + 24);
+                p.keep = 0;
+                got = got + 1;
+            }
+        }
+        i = i + 1;
+    }
+    heap.kfree(arr);
+    _dma_free(page);
+    return got;
+}
+
+// ============================================================
+// A partition as a StorageDevice: the disk's sectors, offset and bounded.
+// priv is the partition's own StorageDevice.
+// ============================================================
+
+let is i32 as E_RANGE_IO with imut = 0 - 64;   // a request past the partition's end
+
+fn _in(p as *storage.StorageDevice, lba as i64, count as i64) as i64 {
+    if (lba < 0 || count <= 0 || lba >= p.part_sectors || count > p.part_sectors - lba) { return 0; }
+    return 1;
+}
+
+fn part_read(priv as *u8, lba as i64, count as i64, buf as *u8) as i32 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    if (_in(p, lba, count) == 0) { return E_RANGE_IO; }
+    return storage.read_lba(p.parent, p.part_start + lba, count, buf);
+}
+
+fn part_write(priv as *u8, lba as i64, count as i64, buf as *u8) as i32 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    if (_in(p, lba, count) == 0) { return E_RANGE_IO; }
+    return storage.write_lba(p.parent, p.part_start + lba, count, buf);
+}
+
+fn part_read_submit(priv as *u8, lba as i64, count as i64, buf as *u8) as i64 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    if (_in(p, lba, count) == 0) { return 0; }
+    return storage.read_submit(p.parent, p.part_start + lba, count, buf);
+}
+
+fn part_read_wait(priv as *u8, h as i64) as i32 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    return storage.read_wait(p.parent, h);
+}
+
+fn part_flush(priv as *u8) as i32 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    return storage.flush(p.parent);
+}
+
+fn part_sector_size(priv as *u8) as i64 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    return storage.sector_size(p.parent);
+}
+
+fn part_sector_count(priv as *u8) as i64 {
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, priv);
+    return p.part_sectors;
+}
+
+// A new partition device for q on disk, registered. 0, or -1 (no memory, or a
+// name that does not fit).
+fn _add(disk as *storage.StorageDevice, q as *Part) as i64 {
+    let is i64 as mem = heap.kmalloc(sizeof(storage.StorageDevice), pmm.ALLOC_ZERO);
+    if (mem == 0) { return 0 - 1; }
+    let is *storage.StorageDevice as p = cast(*storage.StorageDevice, mem);
+    let is i64 as k with mut = 0;
+    while (k < 32 && disk.name[k] != cast(u8, 0)) { p.name[k] = disk.name[k]; k = k + 1; }
+    let is [8]u8 as dig;
+    let is i64 as nd with mut = 0;
+    let is i64 as v with mut = q.num;
+    while (v > 0 || nd == 0) { dig[nd] = cast(u8, 48 + v % 10); v = v / 10; nd = nd + 1; }
+    if (k + 1 + nd > 31) { heap.kfree(mem); return 0 - 1; }
+    p.name[k] = cast(u8, 112);   // 'p'
+    k = k + 1;
+    while (nd > 0) { nd = nd - 1; p.name[k] = dig[nd]; k = k + 1; }
+    p.name[k] = cast(u8, 0);
+    p.read_lba = fn_ptr(part_read);
+    p.write_lba = fn_ptr(part_write);
+    p.flush = fn_ptr(part_flush);
+    p.sector_size = fn_ptr(part_sector_size);
+    p.sector_count = fn_ptr(part_sector_count);
+    if (storage.can_read_async(disk) == 1) {
+        p.read_submit = fn_ptr(part_read_submit);
+        p.read_wait = fn_ptr(part_read_wait);
+    }
+    p.priv = cast(*u8, p);
+    p.boot_prio = storage.PRIO_NONE;     // a root on a partition is named: root=uuid:
+    p.is_volatile = disk.is_volatile;
+    p.hw = disk.hw;
+    p.parent = disk;
+    p.part_num = q.num;
+    p.part_start = q.start;
+    p.part_sectors = q.count;
+    p.guid0 = q.g0;
+    p.guid1 = q.g1;
+    p.type0 = q.t0;
+    p.type1 = q.t1;
+    p.model0 = disk.model0; p.model1 = disk.model1; p.model2 = disk.model2;
+    p.model3 = disk.model3; p.model4 = disk.model4; p.model5 = disk.model5;
+    if (storage.register(p) != 0) { heap.kfree(mem); return 0 - 1; }
+    return 0;
+}
+
+// Read disk's table (again) and make the registry match it. The number of
+// partitions the table has, or abi.E_BUSY (a partition that would change is
+// held: nothing changed), abi.E_NOMEM. A partition whose entry is exactly as
+// before is left alone.
+fn rescan(disk as *storage.StorageDevice) as i64 {
+    if (cast(i64, disk.parent) != 0) { return abi.E_INVAL; }
+    mutex.acquire(&scan_mx);
+    let is i64 as pmem = heap.kmalloc(MAX_PARTS * sizeof(Part), pmm.ALLOC_ZERO);
+    if (pmem == 0) { mutex.release(&scan_mx); return abi.E_NOMEM; }
+    let is *Part as parts = cast(*Part, pmem);
+    let is i64 as np = parse(disk, parts);
+
+    let is [128]i64 as drop;
+    let is i64 as ndrop with mut = 0;
+    let is i64 as busy with mut = 0;
+    storage.reg_lock();
+    let is *storage.StorageDevice as d with mut = storage.head();
+    while (cast(i64, d) != 0) {
+        if (cast(i64, d.parent) == cast(i64, disk)) {
+            let is i64 as same with mut = 0;
+            let is i64 as j with mut = 0;
+            while (j < np && same == 0) {
+                let is *Part as q = cast(*Part, pmem + j * sizeof(Part));
+                if (q.keep == 0 && q.num == d.part_num && q.start == d.part_start
+                    && q.count == d.part_sectors && q.g0 == d.guid0 && q.g1 == d.guid1
+                    && q.t0 == d.type0 && q.t1 == d.type1) {
+                    q.keep = 1;
+                    same = 1;
+                }
+                j = j + 1;
+            }
+            if (same == 0) {
+                if (d.refs > 1) { busy = 1; }
+                else if (ndrop < 128) { drop[ndrop] = cast(i64, d); ndrop = ndrop + 1; }
+            }
+        }
+        d = d.next;
+    }
+    if (busy == 0) {
+        let is i64 as i with mut = 0;
+        while (i < ndrop) { storage.unlink_locked(cast(*storage.StorageDevice, drop[i])); i = i + 1; }
+    }
+    storage.reg_unlock();
+    if (busy != 0) {
+        heap.kfree(pmem);
+        mutex.release(&scan_mx);
+        _say(disk, "a partition that would change is in use; table not re-read", 59);
+        return abi.E_BUSY;
+    }
+    let is i64 as i2 with mut = 0;
+    while (i2 < ndrop) { storage.retire(cast(*storage.StorageDevice, drop[i2])); i2 = i2 + 1; }
+    let is i64 as k with mut = 0;
+    while (k < np) {
+        let is *Part as q2 = cast(*Part, pmem + k * sizeof(Part));
+        if (q2.keep == 0) {
+            if (_add(disk, q2) != 0) { _say(disk, "a partition could not be registered", 35); }
+        }
+        k = k + 1;
+    }
+    heap.kfree(pmem);
+    mutex.release(&scan_mx);
+    return np;
+}
+
+// ============================================================
+// GUIDs as people write them: "c12a7328-f81f-11d2-ba4b-00a0c93ec93b". The
+// first three groups are stored little-endian, the last two as written. Into
+// the table's 16 bytes, low eight in *g0. 1, or 0 when it is not a GUID.
+// ============================================================
+
+fn _hex(c as u8) as i64 {
+    let is i64 as v = cast(i64, c);
+    if (v >= 48 && v <= 57) { return v - 48; }
+    if (v >= 97 && v <= 102) { return v - 87; }
+    if (v >= 65 && v <= 70) { return v - 55; }
+    return 0 - 1;
+}
+
+fn parse_guid(s as *u8, n as i64, g0 as *i64, g1 as *i64) as i64 {
+    if (n != 36) { return 0; }
+    if (s[8] != cast(u8, 45) || s[13] != cast(u8, 45) || s[18] != cast(u8, 45) || s[23] != cast(u8, 45)) { return 0; }
+    // Byte i of the table comes from the text at pos[i] (two hex digits).
+    let is [16]i64 as pos;
+    pos[0] = 6;  pos[1] = 4;  pos[2] = 2;  pos[3] = 0;
+    pos[4] = 11; pos[5] = 9;
+    pos[6] = 16; pos[7] = 14;
+    pos[8] = 19; pos[9] = 21;
+    pos[10] = 24; pos[11] = 26; pos[12] = 28; pos[13] = 30; pos[14] = 32; pos[15] = 34;
+    let is i64 as lo with mut = 0;
+    let is i64 as hi with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < 16) {
+        let is i64 as a = _hex(s[pos[i]]);
+        let is i64 as b = _hex(s[pos[i] + 1]);
+        if (a < 0 || b < 0) { return 0; }
+        let is i64 as byte = a * 16 + b;
+        if (i < 8) { lo = lo | (byte << (i * 8)); }
+        else { hi = hi | (byte << ((i - 8) * 8)); }
+        i = i + 1;
+    }
+    *g0 = lo;
+    *g1 = hi;
+    return 1;
+}

@@ -45,6 +45,9 @@ use "hwkey.cst" as hwkey;
 use "tscclock.cst" as tscclock;
 use "ipcport.cst" as port;
 use "ioring.cst" as ioring;
+use "blockdev.cst" as blockdev;
+use "storage.cst" as storage;
+use "fat32.cst" as fat32;
 
 // ============================================================
 // SYS_KERN_INFO(buf, buf_size) — fill `buf` with the static KernInfo
@@ -2005,9 +2008,14 @@ fn sys_dev_open(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i
     let is i64 as ctx with mut = 0;
     let is i64 as af = driver.device_resolve(class, index, &ctx);
     if (af == 0) { return abi.E_NOENT; }                // no such (class, index)
-    let is fn(i64) as i64 as acquire = cast(fn(i64) as i64, af);
-    let is i64 as ko = call(acquire, ctx);
+    // The flags go to every acquire; a class that takes none ignores them (and
+    // one that takes some — DEV_BLOCK's DEV_OPEN_WRITE — refuses what it does
+    // not know). An acquire may answer an errno instead of an object: kernel
+    // pointers are far below -4096, so the two never meet.
+    let is fn(i64, i64) as i64 as acquire = cast(fn(i64, i64) as i64, af);
+    let is i64 as ko = call(acquire, ctx, c);
     if (ko == 0) { return abi.E_NOMEM; }                // instance exists, acquire failed
+    if (ko < 0 && ko > 0 - 4096) { return ko; }
 
     let is i64 as fd = vma.fd_alloc(cast(*vma.Aspace, asp), ko);
     if (fd < 0) { kobject.ko_unref(ko); return abi.E_MFILE; }
@@ -2048,8 +2056,8 @@ fn sys_query_devs(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as
     let is i64 as uptr = a;
     let is i64 as maxn with mut = b;
     if (maxn < 0) { return abi.E_INVAL; }
-    if (maxn > 32) { maxn = 32; }               // MAX_DEVICES — bounds the kbuf
-    let is [64]i64 as kbuf;                      // 32 instances * 2 words
+    if (maxn > 64) { maxn = 64; }               // MAX_DEVICES — bounds the kbuf
+    let is [128]i64 as kbuf;                     // 64 instances * 2 words
     let is i64 as total = driver.device_enumerate(cast(i64, &kbuf[0]), maxn);
     if (uptr != 0 && maxn > 0) {
         let is i64 as nwrite with mut = total;
@@ -2068,15 +2076,64 @@ fn sys_query_devs(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as
 // already located (via dev_count or query_devs). Writes DevInfo, 8 i64:
 // {class, index, vendor, product, name[32]}. E_NOENT when there is no
 // index-th instance of the class — the same honest answer dev_open gives.
+//
+// With DEV_INFO_EXT in the class, DEV_INFO_EXT_WORDS (32) words: the same 8,
+// then the class's own (DEV_BLOCK's BLOCK_W_*; zeros for a class with none).
+// A block device's name is the kernel's for it ("ahci-p0p1"), not its bus's.
 fn sys_dev_info(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
     let is i64 as uptr = c;
     if (uptr == 0) { return abi.E_INVAL; }
     if (b < 0) { return abi.E_INVAL; }
-    let is [8]i64 as kbuf;
-    if (driver.device_info(a, b, cast(*i64, &kbuf[0])) != driver.OK) { return abi.E_NOENT; }
+    let is i64 as ext = a & abi.DEV_INFO_EXT;
+    let is i64 as cls = a & (0 - 1 - abi.DEV_INFO_EXT);
+    let is i64 as words with mut = abi.DEV_INFO_WORDS;
+    if (ext != 0) { words = abi.DEV_INFO_EXT_WORDS; }
+    let is [32]i64 as kbuf;
+    let is i64 as k with mut = 0;
+    while (k < 32) { kbuf[k] = 0; k = k + 1; }
+    if (cls == abi.DEV_BLOCK) {
+        let is i64 as r = blockdev.info(b, cast(*i64, &kbuf[0]), words);
+        if (r != 0) { return r; }
+    } else if (driver.device_info(cls, b, cast(*i64, &kbuf[0])) != driver.OK) { return abi.E_NOENT; }
     let is i64 as pml4 = thread.thr_aspace_pml4(runq.current_tid());
-    if (userspace.copy_to_user(pml4, uptr, cast(*u8, &kbuf[0]), 64) != 0) { return abi.E_FAULT; }
+    if (userspace.copy_to_user(pml4, uptr, cast(*u8, &kbuf[0]), words * 8) != 0) { return abi.E_FAULT; }
     return 0;
+}
+
+// SYS_MOUNT(block_fd, path, len, flags) — abi.cst. The block key is the
+// authority; no hardware key is asked for.
+fn sys_mount(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if (d != 0) { return abi.E_INVAL; }
+    if (c <= 0 || c >= 32) { return abi.E_INVAL; }
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    let is [32]u8 as kpath;
+    if (userspace.copy_from_user(thread.thr_aspace_pml4(tid), cast(*u8, &kpath[0]), b, c) != 0) {
+        return abi.E_FAULT;
+    }
+    let is i64 as ko = vma.fd_take(cast(*vma.Aspace, asp), a);
+    if (ko == 0) { return abi.E_BADF; }
+    let is i64 as dev = cast(i64, blockdev.device_of(ko));
+    let is i64 as r with mut = abi.E_BADF;
+    if (dev != 0) { r = fat32.mount_at(cast(*storage.StorageDevice, dev), cast(*u8, &kpath[0]), c); }
+    kobject.ko_unref(ko);
+    return r;
+}
+
+// SYS_UNMOUNT(path, len) — abi.cst. Taking a volume away from everyone who
+// uses it is the disk's owner's call: a hardware key covering DEV_BLOCK.
+fn sys_unmount(a as i64, b as i64, c as i64, d as i64, e as i64, f as i64) as i64 {
+    if (b <= 0 || b >= 32) { return abi.E_INVAL; }
+    let is i64 as tid = runq.current_tid();
+    let is i64 as asp = thread.thr_aspace_ptr(tid);
+    if (asp == 0) { return abi.E_INVAL; }
+    if ((vma.hw_mask(cast(*vma.Aspace, asp)) & abi.HW_BLOCK) == 0) { return abi.E_PERM; }
+    let is [32]u8 as kpath;
+    if (userspace.copy_from_user(thread.thr_aspace_pml4(tid), cast(*u8, &kpath[0]), a, b) != 0) {
+        return abi.E_FAULT;
+    }
+    return fat32.unmount_at(cast(*u8, &kpath[0]), b);
 }
 
 // ============================================================
@@ -2346,6 +2403,8 @@ fn install_all() as void {
     install(abi.SYS_SCHED_DEADLINE,  cast(i64, fn_ptr(sys_sched_deadline)));
     install(abi.SYS_SCHED_QOS,       cast(i64, fn_ptr(sys_sched_qos)));
     install(abi.SYS_RING_CREATE,     cast(i64, fn_ptr(sys_ring_create)));
+    install(abi.SYS_MOUNT,           cast(i64, fn_ptr(sys_mount)));
+    install(abi.SYS_UNMOUNT,         cast(i64, fn_ptr(sys_unmount)));
     install(abi.SYS_RING_ENTER,      cast(i64, fn_ptr(sys_ring_enter)));
     install(abi.SYS_READ,            cast(i64, fn_ptr(sys_read)));
     install(abi.SYS_WRITE,           cast(i64, fn_ptr(sys_write)));

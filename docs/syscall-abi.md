@@ -96,7 +96,7 @@ whatever struct it fills.
 | 46 | `THREAD_SPAWN` | entry, arg, stack_top, block | tid \| errno (same aspace); `block` is its thread block, its fs base (0 = none) |
 | 47 | `THREAD_EXIT` | code | does not return |
 | 48 | `QUERY_DEVS` | out, max | total device count |
-| 49 | `DEV_INFO` | class, index, out | 0 \| errno |
+| 49 | `DEV_INFO` | class, index, out | 0 \| errno — `DevInfo` (8 i64). With `DEV_INFO_EXT` OR'd into `class`, `out` takes 32 i64 and the class's own facts follow; for `DEV_BLOCK` (§4): sectors, sector size, `BLOCK_F_*` flags (mounted, volatile, partition, root, open for writing), the disk a partition is on, its start, number, GUIDs, and the disk's model |
 | 50 | `NET_INFO` | net_fd, out | 0 \| errno — mtu, link state, frame_max |
 | 51 | `GET_RANDOM` | buf, len | bytes \| errno |
 | 52 | `RANDOM_QUALITY` | | `RANDOM_*` — says when the machine has no real entropy |
@@ -116,6 +116,8 @@ whatever struct it fills.
 | 66 | `FILE_COPY` | src_fd, dst_fd, len | bytes \| 0 \| errno — up to `len` bytes (at most 16 MiB, `FILE_COPY_MAX`) copied by the kernel from `src_fd`'s offset to `dst_fd`'s, both moving on by what was copied; fewer at the source's end, 0 there. The bytes never pass through the caller. `E_INVAL` unless both are files and different open files; `E_BADF` for a source not open to read or a destination not open to write |
 | 77 | `RING_CREATE` | sq_entries, out | fd \| errno — an async ring: a submission queue of `sq_entries` (a power of two, at most 4096) and a completion queue of twice that, in memory mapped into the caller; `out` gets `RingInfo` (address, the two sizes, the arrays' offsets, bytes). Files, channels, the network, timers: every operation (`NOP`, `READ`, `WRITE` by offset or position, `POLL`, `TIMEOUT`, `CANCEL`) goes through the same queues. A ring stays in its process (`E_PERM` to send it). Layout and operations: `kernel/abi.cst` at `SYS_RING_CREATE`; the program side: `userspace/lib/ioring` |
 | 78 | `RING_ENTER` | fd, to_submit, min_complete, timeout_ns | taken \| errno — takes up to `to_submit` submissions, moves every waiting operation along, and returns once `min_complete` completions are in the queue (0: no wait) or `timeout_ns` passed (negative: none). An error only when it took nothing: `E_AGAIN` (the time passed, or no room for more in flight), `E_INTR` |
+| 79 | `MOUNT` | block_fd, path, len, flags | 0 \| errno — the FAT32 volume on the block device the key names, mounted at `path` (absolute, not `/`, an existing directory nothing is mounted at: `E_NOENT`, `E_NOTDIR`, `E_EXIST`). The key is the authority, and the mount keeps its own hold on the device. `E_BUSY` when a volume on that disk is already mounted or a raw write to it is running; `E_INVAL` for a filesystem the kernel does not accept. While mounted, raw writes to the disk and its partitions are `E_BUSY` |
+| 80 | `UNMOUNT` | path, len | 0 \| errno — the volume at exactly `path` leaves the tree after what is waiting is written and the disk's cache flushed. Needs a hardware key covering `DEV_BLOCK` (`E_PERM`). `E_INVAL` when nothing is mounted there; `E_BUSY` while a file, directory key or running program is open on it, another volume is mounted under it, and always for `/` |
 
 **Pointers are user virtual addresses**; the kernel copies in/out and
 validates them (bad pointer → `E_FAULT`). All sizes/counts are bytes unless
@@ -212,6 +214,17 @@ Per-call notes:
 - **`DEV_COUNT`** (26): how many instances of `class` are registered (≥ 0).
   The enumeration counterpart of `DEV_OPEN`: ask, then `DEV_OPEN` each index
   `0..count-1`. An unserved class is honestly `0`, not an error. Pure query.
+- **`DEV_BLOCK`** (class 10, through `DEV_OPEN`): a disk or partition's sectors,
+  raw. Positions are bytes and every read, write and seek moves whole sectors
+  (`E_INVAL` otherwise); ring reads and writes take an offset as on a file.
+  Past the end: reads give 0, writes `E_NOSPC` — a partition reaches only its
+  own sectors. `DEV_OPEN_WRITE` asks for writing: one writer per device
+  (`E_BUSY`), and every write is `E_BUSY` while a volume on that disk is
+  mounted, so nothing writes under the root's filesystem. Closing a key that
+  wrote flushes the disk's cache and, for a whole disk, reads its GPT again:
+  partitions that changed are gone and new ones registered; if one that would
+  change is open or mounted, nothing changes and the close answers `E_BUSY`.
+  An index keeps naming the same device name for the whole boot.
 
 ---
 
@@ -233,6 +246,7 @@ Per-call notes:
 | | | | -20 | `E_2BIG` (spawn: more than `ARGV_MAX` of arguments) |
 | | | | -21 | `E_NOTEMPTY` (rmdir: the directory still has entries) |
 | | | | -22 | `E_CANCELED` (an async ring's operation taken back by `RING_CANCEL`) |
+| | | | -23 | `E_BUSY` (in use: a mounted volume's disk written raw, a second writer on a block device, unmounting a volume with files open) |
 
 ---
 
@@ -250,8 +264,18 @@ SEEK_SET = 0   SEEK_CUR = 1   SEEK_END = 2
 
 DEV_FB        = 0    # framebuffer → a surface
 DEV_KEYBOARD  = 1    # keyboard   → a raw-event device
+DEV_BLOCK     = 10   # a disk ("ahci-p0"), a GPT partition ("ahci-p0p1"), the live root ("ram0")
+DEV_OPEN_WRITE = 1   # DEV_OPEN flags: a block device for writing (one writer per device)
+HW_BLOCK      = 0x400  # the hardware-key bit for DEV_BLOCK, MOUNT and UNMOUNT
 
-ABI_MAJOR = 0   ABI_MINOR = 13  KERN_INFO_SIZE = 48
+DEV_INFO_EXT  = 0x100000000   # OR'd into DEV_INFO's class: 32 i64 out
+BLOCK_W_SECTORS = 8   BLOCK_W_SECSIZE = 9   BLOCK_W_FLAGS = 10   BLOCK_W_PARENT = 11
+BLOCK_W_START = 12    BLOCK_W_PARTNUM = 13  BLOCK_W_GUID = 14 (2 words)
+BLOCK_W_TYPE = 16 (2) BLOCK_W_ID = 18       BLOCK_W_MODEL = 20 (6 words, 48 bytes)
+BLOCK_F_MOUNTED = 1   BLOCK_F_VOLATILE = 2  BLOCK_F_PARTITION = 4
+BLOCK_F_ROOT = 8      BLOCK_F_WRITER = 16
+
+ABI_MAJOR = 0   ABI_MINOR = 15  KERN_INFO_SIZE = 48
 ```
 
 ---

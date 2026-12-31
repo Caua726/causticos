@@ -1,0 +1,228 @@
+// fatfmt.cst — make a FAT32 filesystem on a block device (Microsoft's FAT
+// specification, "FAT: General Overview of On-Disk Format", 1.03): what
+// `mkfs` runs, and the installer.
+//
+// Layout: 32 reserved sectors (boot sector at 0, FSInfo at 1, their backups
+// at 6 and 7), two FATs, then the data area, whose first cluster (2) is the
+// root directory. The cluster size is Microsoft's default for the volume's
+// size (4 KiB up to 8 GiB, 8 KiB to 16, 16 KiB to 32, 32 KiB beyond) —
+// never smaller than a sector — shrunk when that leaves fewer than the
+// 65525 clusters FAT32 must have, and grown when it would leave more than
+// FAT32 can number. The sector size is the device's: FAT32 says
+// bytes_per_sector, and the kernel accepts 512 to 4096.
+//
+// What is zeroed: the reserved sectors, both FATs and the root cluster — the
+// structure. The data area is not: a FAT that says every cluster is free is
+// what makes it empty, as with every mkfs.
+use "std/os/causticos.cst" as sys;
+use "../blockdev/blockdev.cst" as blk;
+use "../ioring/ioring.cst" as ioring;
+
+let is i64 as RSVD with imut = 32;
+let is i64 as NFATS with imut = 2;
+let is i64 as MIN_CLUSTERS with imut = 65525;
+let is i64 as MAX_CLUSTERS with imut = 0x0FFFFFF5 - 2;
+let is i64 as ZERO_CHUNK with imut = 1048576;
+
+let is i64 as E_TOO_SMALL with imut = 0 - 1001;     // fewer than 65525 clusters at any size
+let is i64 as E_TOO_BIG with imut = 0 - 1002;       // more sectors than FAT32 can count
+let is i64 as E_SECTOR with imut = 0 - 1003;        // a sector size FAT32 has no field for
+
+// The volume's shape, worked out before anything is written.
+struct Geometry {
+    ss as i64;
+    total as i64;
+    spc as i64;
+    fatsz as i64;
+    clusters as i64;
+    data as i64;        // first data sector
+}
+
+fn put16(b as *u8, o as i64, v as i64) as void {
+    b[o] = cast(u8, v & 0xFF);
+    b[o + 1] = cast(u8, (v >> 8) & 0xFF);
+}
+fn put32(b as *u8, o as i64, v as i64) as void { put16(b, o, v); put16(b, o + 2, v >> 16); }
+
+fn _fit(g as *Geometry) as void {
+    // FAT size: each cluster (and the two reserved entries) takes 4 bytes,
+    // and the FATs come out of the same sectors the clusters do, so iterate
+    // to the fixed point (it settles in two or three rounds).
+    let is i64 as fatsz with mut = 1;
+    let is i64 as again with mut = 1;
+    while (again == 1) {
+        let is i64 as cl = (g.total - RSVD - NFATS * fatsz) / g.spc;
+        let is i64 as need = ((cl + 2) * 4 + g.ss - 1) / g.ss;
+        if (need <= fatsz) { again = 0; } else { fatsz = need; }
+    }
+    g.fatsz = fatsz;
+    g.data = RSVD + NFATS * fatsz;
+    g.clusters = (g.total - g.data) / g.spc;
+}
+
+// The geometry for nsec sectors of ss bytes: 0, or E_TOO_SMALL, E_TOO_BIG,
+// E_SECTOR.
+fn plan(g as *Geometry, ss as i64, nsec as i64) as i64 {
+    if (ss != 512 && ss != 1024 && ss != 2048 && ss != 4096) { return E_SECTOR; }
+    if (nsec > 0xFFFFFFFF) { return E_TOO_BIG; }
+    g.ss = ss;
+    g.total = nsec;
+    let is i64 as bytes = nsec * ss;
+    let is i64 as cbytes with mut = 4096;
+    if (bytes > 8589934592) { cbytes = 8192; }
+    if (bytes > 17179869184) { cbytes = 16384; }
+    if (bytes > 34359738368) { cbytes = 32768; }
+    g.spc = cbytes / ss;
+    if (g.spc < 1) { g.spc = 1; }
+    if (nsec <= RSVD + 2) { return E_TOO_SMALL; }
+    _fit(g);
+    while (g.clusters < MIN_CLUSTERS && g.spc > 1) {
+        g.spc = g.spc / 2;
+        _fit(g);
+    }
+    if (g.clusters < MIN_CLUSTERS) { return E_TOO_SMALL; }
+    while (g.clusters > MAX_CLUSTERS && g.spc * ss < 65536) {
+        g.spc = g.spc * 2;
+        _fit(g);
+    }
+    if (g.clusters > MAX_CLUSTERS) { return E_TOO_BIG; }
+    return 0;
+}
+
+// The smallest number of sectors of ss bytes FAT32 fits in.
+fn min_sectors(ss as i64) as i64 {
+    // 65525 one-sector clusters, their FATs and the reserved area.
+    let is i64 as fat = ((MIN_CLUSTERS + 2) * 4 + ss - 1) / ss;
+    return RSVD + NFATS * fat + MIN_CLUSTERS;
+}
+
+// Zero `n` bytes at byte offset off, through an async ring when there is one
+// (a megabyte per operation instead of a page per system call), `zero` being
+// ZERO_CHUNK bytes of zeros.
+fn _zero(fd as i64, r as *ioring.Ring, have_ring as i64, off as i64, n as i64, zero as *u8) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as c with mut = n - done;
+        if (c > ZERO_CHUNK) { c = ZERO_CHUNK; }
+        if (have_ring == 1) {
+            let is *i64 as e = ioring.sqe(r);
+            ioring.prep(e, ioring.WRITE, fd, cast(i64, zero), c, off + done, 1, 0);
+            ioring.submit(r, 1, 0 - 1);
+            let is [2]i64 as cq;
+            let is i64 as res with mut = 0 - 15;
+            if (ioring.peek(r, &cq[0]) == 1) { res = cq[1]; ioring.seen(r); }
+            if (res < 0) { return res; }
+            if (res != c) { return 0 - 15; }
+        } else {
+            let is i64 as w = blk.write_at(fd, off + done, zero, c);
+            if (w < 0) { return w; }
+        }
+        done = done + c;
+    }
+    return 0;
+}
+
+// Format the device open for writing at fd: nsec sectors of ss bytes, `hidden`
+// the sectors before it on its disk (the BPB says so; 0 for a whole disk),
+// label 11 bytes (padded with spaces by the caller or not: shorter is padded
+// here), serial the volume id. progress(user, done, total) is called as the
+// FATs are zeroed, when not 0. 0, or an errno.
+fn format(fd as i64, ss as i64, nsec as i64, hidden as i64, label as *u8, serial as i64,
+          progress as i64, user as i64) as i64 {
+    let is Geometry as g;
+    let is i64 as pr = plan(&g, ss, nsec);
+    if (pr != 0) { return pr; }
+    let is i64 as zero = sys.mmap(0, ZERO_CHUNK, 3);
+    if (zero <= 0) { return 0 - 5; }
+    let is ioring.Ring as ring;
+    let is i64 as have_ring with mut = 0;
+    if (ioring.init(&ring, 4) == 0) { have_ring = 1; }
+
+    // The structure, zeroed: reserved area, FATs, root cluster.
+    let is i64 as zbytes = (g.data + g.spc) * ss;
+    let is i64 as done with mut = 0;
+    let is i64 as rc with mut = 0;
+    while (done < zbytes && rc == 0) {
+        let is i64 as c with mut = zbytes - done;
+        if (c > 16 * ZERO_CHUNK) { c = 16 * ZERO_CHUNK; }
+        rc = _zero(fd, &ring, have_ring, done, c, cast(*u8, zero));
+        done = done + c;
+        if (progress != 0) { call(cast(fn(i64, i64, i64) as void, progress), user, done, zbytes); }
+    }
+    if (have_ring == 1) { ioring.close(&ring); }
+    if (rc != 0) { sys.munmap(zero, ZERO_CHUNK); return rc; }
+
+    let is *u8 as b = cast(*u8, zero);       // zeros, ss bytes of it reused below
+    // Boot sector.
+    b[0] = cast(u8, 0xEB); b[1] = cast(u8, 0x58); b[2] = cast(u8, 0x90);
+    let is *u8 as oem = "CAUSTIC ";
+    let is i64 as i with mut = 0;
+    while (i < 8) { b[3 + i] = oem[i]; i = i + 1; }
+    put16(b, 11, ss);
+    b[13] = cast(u8, g.spc);
+    put16(b, 14, RSVD);
+    b[16] = cast(u8, NFATS);
+    b[21] = cast(u8, 0xF8);
+    put16(b, 24, 63);
+    put16(b, 26, 255);
+    put32(b, 28, hidden);
+    put32(b, 32, nsec);
+    put32(b, 36, g.fatsz);
+    put32(b, 44, 2);                         // root directory: cluster 2
+    put16(b, 48, 1);                         // FSInfo
+    put16(b, 50, 6);                         // backup boot sector
+    b[64] = cast(u8, 0x80);
+    b[66] = cast(u8, 0x29);
+    put32(b, 67, serial);
+    let is i64 as li with mut = 0;
+    let is i64 as ended with mut = 0;
+    while (li < 11) {
+        if (cast(i64, label) == 0 || label[li] == cast(u8, 0)) { ended = 1; }
+        if (ended == 1) { b[71 + li] = cast(u8, 32); }
+        else {
+            let is i64 as ch with mut = cast(i64, label[li]);
+            if (ch >= 97 && ch <= 122) { ch = ch - 32; }      // labels are upper case
+            b[71 + li] = cast(u8, ch);
+        }
+        li = li + 1;
+    }
+    let is *u8 as fst = "FAT32   ";
+    i = 0;
+    while (i < 8) { b[82 + i] = fst[i]; i = i + 1; }
+    b[510] = cast(u8, 0x55);
+    b[511] = cast(u8, 0xAA);
+    // FSInfo, in the next sector of the buffer.
+    let is *u8 as f = cast(*u8, zero + ss);
+    put32(f, 0, 0x41615252);
+    put32(f, 484, 0x61417272);
+    put32(f, 488, g.clusters - 1);           // all free but the root's
+    put32(f, 492, 3);
+    put32(f, 508, 0xAA550000);
+    rc = blk.write_at(fd, 0, b, 2 * ss);
+    if (rc >= 0) { rc = blk.write_at(fd, 6 * ss, b, 2 * ss); }
+    // The FATs' first sector: the media entry, the end-of-chain marker, and
+    // the root directory's one cluster.
+    if (rc >= 0) {
+        let is *u8 as t = cast(*u8, zero + 2 * ss);
+        put32(t, 0, 0x0FFFFFF8);
+        put32(t, 4, 0x0FFFFFFF);
+        put32(t, 8, 0x0FFFFFFF);
+        rc = blk.write_at(fd, RSVD * ss, t, ss);
+        if (rc >= 0) { rc = blk.write_at(fd, (RSVD + g.fatsz) * ss, t, ss); }
+    }
+    // The label again, as the root directory's volume-label entry: the BPB's
+    // copy is the one tools read first, the entry the one FAT says is the
+    // label (fsck.fat drops a BPB label with no entry behind it).
+    if (rc >= 0) {
+        let is *u8 as e = cast(*u8, zero + 3 * ss);
+        let is i64 as j with mut = 0;
+        while (j < ss) { e[j] = cast(u8, 0); j = j + 1; }
+        j = 0;
+        while (j < 11) { e[j] = b[71 + j]; j = j + 1; }
+        e[11] = cast(u8, 0x08);
+        rc = blk.write_at(fd, g.data * ss, e, ss);
+    }
+    sys.munmap(zero, ZERO_CHUNK);
+    if (rc < 0) { return rc; }
+    return 0;
+}

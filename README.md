@@ -57,14 +57,15 @@ userspace (`git ls-files '*.cst' | xargs cat | wc -l`). x86_64 only.
 - **Userspace** — ring 3 via `iretq`, `SYSCALL`/`SYSRET`, process spawn with fd handoff, channels, shared segments, eventfds, surfaces. The desktop image carries 81 programs (`caustic-mk run profiles` lists them): a shell, 41 coreutils, monitors (`ps`, `top`, `btop`, `htop`, `df`, `free`), editors (`vic`, `pager`, `hexedit`), and the network and audio tools (`ping`, `wget`, `nslookup`, `nc`, `httpd`, `aplay`, `arecord`).
 - **Spawning names the image, never carries it** — a path, or an fd you hold (a file, or a segment for an image that was never on disk). The kernel reads it once into frames that every later spawn of the same program maps instead of copying, so a second terminal costs its data and not its code. Changing a file a process is running from is `E_TXTBSY`.
 - **Desktop** — a compositor that owns the framebuffer and input, a window manager with tags, layouts and a config file, a terminal emulator, a launcher, a file manager and an image viewer — the last three on [caustic-media](https://github.com/Caua726/caustic-media)'s toolkit. The launcher's first page holds the window programs and a Terminal folder the rest; only visible icons are decoded. One palette, dark or light (`look`), colours all of it.
+- **Installer** — `instalar` (a window, or a command) puts the live system on a disk: GPT, one FAT32 partition that is both the EFI system partition and the root, Limine for BIOS and UEFI. The disk then boots alone, its root found by partition GUID. Disks and partitions are a device class (`DEV_BLOCK`), and volumes mount at run time.
 - **Self-hosting** — the Caustic compiler compiles itself *on* causticos, four rounds, byte-identical.
 
 ## What's not there yet
 
 - Audio has no mixer in the kernel: one program holds the stream at a time (the grab stack makes that a takeover rather than a refusal). `soundd` is what makes two programs audible at once.
 - Intel HDA — the audio device real machines actually have — is not written yet; virtio-sound covers the VM.
-- No installer: the live system is volatile by design, and `--persist` is how you get a persistent root.
-- One FAT32 volume at a time — the driver keeps its scratch buffers and FAT cache in module globals, so a second concurrent mount is not yet safe.
+- The installer (`instalar`, [docs/installer.md](docs/installer.md)) takes a whole SATA disk: no NVMe, no encryption, no A/B updates, and nothing kept of what was on the disk.
+- FAT32 is the only filesystem. Volumes mount and unmount at run time, but every FAT32 operation still goes through one filesystem lock.
 - No ASLR, no KPTI (single-trust for now). x86_64 only.
 
 ## Running it

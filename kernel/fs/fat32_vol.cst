@@ -133,6 +133,12 @@ struct Fat32Volume {
     // from the disk again for every entry. Any write to that cluster drops it.
     dir_virt           as i64;
     dir_cluster        as i64;
+
+    // clus_scratch_virt is one cluster, physically contiguous: 2^clus_order
+    // pages (a cluster is 512 B to 512 KiB). Every user of it reads or writes
+    // a whole cluster there; a 4 KiB page under a 32 KiB cluster — what any
+    // disk past 32 GiB formats with — was overrun by the first read.
+    clus_order         as i64;
     is_mounted         as i32;   // 1 if valid, 0 otherwise
 }
 
@@ -183,8 +189,13 @@ fn alloc_dma_page() as i64 {
 // mount. Reported in the kernel breakdown so the FAT cache's footprint is named,
 // not hidden.
 fn dma_cache_bytes() as i64 {
-    return volumes_mounted * 3 * pmm.PAGE_SIZE + runs_held * RUN_BYTES + dirs_held * pmm.PAGE_SIZE;
+    return volumes_mounted * 3 * pmm.PAGE_SIZE + clus_extra_bytes
+         + runs_held * RUN_BYTES + dirs_held * pmm.PAGE_SIZE;
 }
+
+// What the volumes' cluster buffers hold past their first page, for
+// dma_cache_bytes.
+let is i64 as clus_extra_bytes with mut = 0;
 
 // Volumes holding a directory-cluster page, for dma_cache_bytes.
 let is i64 as dirs_held with mut = 0;
@@ -306,9 +317,17 @@ fn ensure_scratch(v as *Fat32Volume) as i32 {
         v.scratch_virt = alloc_dma_page();
         if (v.scratch_virt == 0) { return cast(i32, 0 - 1); }
     }
-    if (v.clus_scratch_virt == 0) {
-        v.clus_scratch_virt = alloc_dma_page();
-        if (v.clus_scratch_virt == 0) { return cast(i32, 0 - 1); }
+    // The cluster buffer waits for the cluster size: mount_read calls this
+    // again once the BPB has given it.
+    if (v.clus_scratch_virt == 0 && v.cluster_size_bytes > 0) {
+        let is i64 as order with mut = 0;
+        while ((pmm.PAGE_SIZE << order) < v.cluster_size_bytes) { order = order + 1; }
+        let is i32 as pfn = pmm.alloc_pages(pmm.ALLOC_BELOW_4G | pmm.ALLOC_ZERO,
+                                            cast(i32, order), pmm.USAGE_KERNEL, cast(i32, 0));
+        if (pfn == pmm.PFN_NONE) { return cast(i32, 0 - 1); }
+        v.clus_scratch_virt = pmm.pfn_to_phys(pfn) + pmm.hhdm;
+        v.clus_order = order;
+        clus_extra_bytes = clus_extra_bytes + ((pmm.PAGE_SIZE << order) - pmm.PAGE_SIZE);
     }
     if (v.fat_cache_virt == 0) {
         v.fat_cache_virt = alloc_dma_page();
@@ -390,7 +409,10 @@ fn mount(dev as *storage.StorageDevice) as *Fat32Volume {
 fn discard(v as *Fat32Volume) as void {
     if (v.is_mounted != 0) { volumes_mounted = volumes_mounted - 1; }
     free_dma_page(v.scratch_virt);
-    free_dma_page(v.clus_scratch_virt);
+    if (v.clus_scratch_virt != 0) {
+        pmm.free_pages(pmm.phys_to_pfn(v.clus_scratch_virt - pmm.hhdm), cast(i32, v.clus_order));
+        clus_extra_bytes = clus_extra_bytes - ((pmm.PAGE_SIZE << v.clus_order) - pmm.PAGE_SIZE);
+    }
     free_dma_page(v.fat_cache_virt);
     if (v.dir_virt != 0) { free_dma_page(v.dir_virt); dirs_held = dirs_held - 1; }
     if (v.run_virt != 0) {
@@ -567,6 +589,10 @@ fn mount_read(v as *Fat32Volume, dev as *storage.StorageDevice) as i64 {
     v.fs_info_sector     = fsi;
     v.volume_id          = read_u32(buf, BPB_VOL_ID);
     v.cluster_size_bytes = bps * spc;
+    if (ensure_scratch(v) != 0) {
+        serial.println("fat32: cluster buffer alloc failed", 34);
+        return 0;
+    }
     v.fat_start_lba      = fat_lba;
     v.data_start_lba     = data_lba;
     v.cluster_count      = ccount;
