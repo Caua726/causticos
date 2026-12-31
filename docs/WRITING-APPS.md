@@ -133,6 +133,18 @@ text in a segment sent just before (`wmp.clip_take()`). Only the focused window
 is given the text, so ask when the user pastes: a window without the focus is
 answered as if the clipboard were empty.
 
+A program that copies more than text keeps the data itself and says only which
+formats it has: `wmp.sel_offer(fd, which, formats)`, `which` the clipboard
+(`SEL_CLIPBOARD`) or the primary selection (`SEL_PRIMARY`), `formats` the
+`DND_*` bits drag and drop uses. When a window pastes, the WM sends
+`MSG_SEL_SEND` (`a` = format, `b` = which) and the program answers with
+`wmp.sel_put`; the segment goes on to the window pasting as it is.
+`wmp.sel_get(fd, which, format)` pastes (format 0 asks only which formats there
+are) and `MSG_SEL_DATA` answers (`a` = format, `b` = bytes, `c` = which | the
+formats << 8, the segment before it). `wmp.sel_watch(fd, 1)` asks for
+`MSG_SEL_CHANGED` on every change. `clip_set` and `clip_get` keep working with
+either: `clip_get` reads the owner's text.
+
 The launcher runs console applications inside `wterm` and passes the selected
 image path literally. This gives `newterm` the terminal control channel it needs
 to request another terminal; window applications are started directly.

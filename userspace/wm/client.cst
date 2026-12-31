@@ -84,6 +84,10 @@ fn win_fill(i as i64, chan as i64, pid as i64, px as i64, py as i64, w as i64, h
     s.wins[i].pend_move = 0;
     s.wins[i].pointer_track = 0;
     s.wins[i].pend_clip = 0 - 1;
+    s.wins[i].sel_want = 0 - 1;
+    s.wins[i].sel_old = 0;
+    s.wins[i].sel_watch = 0;
+    s.wins[i].pend_chg = 0;
     s.wins[i].hello_deadline = sys.time_ns() + s.HELLO_NS;
     win.foreground_update();
     s.wins[i].surf_pend = 0;
@@ -488,6 +492,234 @@ fn dnd_cursor() as i64 {
     return wmp.CURSOR_COPY;
 }
 
+// ---- the selections ----------------------------------------------------------
+//
+// The clipboard (0) and the primary selection (1), wmproto's "the selections".
+// The WM keeps who owns each and what it offers, and who is waiting for what;
+// the data is the owner's, asked of it one format at a time when a window
+// pastes, and its segment handed on as it came — to every window waiting for
+// that format then, the bytes made once. The text an old program sets with
+// MSG_CLIP_SET is the clipboard with no window owning it (clipboard.cst).
+
+let is i64 as SEL_FORMATS with imut = 39;   // DND_FILES | DND_TEXT | DND_PNG | DND_HTML
+
+// What selection w offers now.
+fn sel_formats(w as i64) as i64 {
+    if (s.sel_owner[w] > 0) { return s.sel_fmts[w]; }
+    if (w == wmp.SEL_CLIPBOARD && s.clip_len > 0) { return wmp.DND_TEXT; }
+    return 0;
+}
+
+// Every window following the selections is told w changed (flush_out says it,
+// with the formats it has then: changes in a row are said once).
+fn _sel_changed(w as i64) as void {
+    let is i64 as k with mut = 0;
+    while (k < s.MAX_WIN) {
+        if (s.wins[k].used == 1 && s.wins[k].sel_watch == 1) {
+            s.wins[k].pend_chg = s.wins[k].pend_chg | (1 << w);
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+// Window k's question about w answered with nothing.
+fn _sel_none(k as i64, w as i64) as void {
+    if (s.wins[k].sel_old == 1) { s.wins[k].pend_clip = 0; }
+    else { queue_msg(k, wmp.MSG_SEL_DATA, 0, 0, w | (sel_formats(w) << 8)); }
+    s.wins[k].sel_want = 0 - 1;
+    s.wins[k].sel_old = 0;
+    return;
+}
+
+// Window k given format f of w: n bytes in segment fd, which stays the WM's to
+// close.
+fn _sel_give(k as i64, w as i64, f as i64, fd as i64, n as i64) as void {
+    let is i64 as rc = sys.fd_send(s.wins[k].chan, fd);
+    if (rc != 0) {
+        // It has not taken an object sent to it before: nothing, rather than
+        // no answer.
+        wmp.log_kv(cast(*u8, "wm: selection not handed over rc="), 33, rc);
+        _sel_none(k, w);
+        return;
+    }
+    if (s.wins[k].sel_old == 1) { s.wins[k].pend_clip = n; }
+    else { queue_msg(k, wmp.MSG_SEL_DATA, f, n, w | (sel_formats(w) << 8)); }
+    s.wins[k].sel_want = 0 - 1;
+    s.wins[k].sel_old = 0;
+    return;
+}
+
+// The owner of w asked for what the first window waiting on it wants, unless
+// a question is out to it already.
+fn _sel_ask(w as i64) as void {
+    if (s.sel_ask[w] != 0) { return; }
+    let is i64 as o = s.sel_owner[w] - 1;
+    if (o < 0) { return; }
+    let is i64 as k with mut = 0;
+    while (k < s.MAX_WIN) {
+        if (s.wins[k].used == 1 && s.wins[k].sel_want >= 0 && (s.wins[k].sel_want & 0xFF) == w) {
+            let is i64 as f = s.wins[k].sel_want >> 8;
+            s.sel_ask[w] = f;
+            s.sel_deadline[w] = sys.time_ns() + wmp.SEL_SEND_NS;
+            queue_msg(o, wmp.MSG_SEL_SEND, f, w, 0);
+            return;
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+// Everyone waiting on w answered with nothing, and the question out to its
+// owner forgotten: an answer to it is not taken.
+fn _sel_fail(w as i64) as void {
+    s.sel_ask[w] = 0;
+    let is i64 as k with mut = 0;
+    while (k < s.MAX_WIN) {
+        if (s.wins[k].used == 1 && s.wins[k].sel_want >= 0 && (s.wins[k].sel_want & 0xFF) == w) {
+            _sel_none(k, w);
+        }
+        k = k + 1;
+    }
+    return;
+}
+
+// w has no owner any more: it is empty, or the WM's text.
+fn _sel_unown(w as i64) as void {
+    _sel_fail(w);
+    s.sel_owner[w] = 0;
+    s.sel_fmts[w] = 0;
+    _sel_changed(w);
+    return;
+}
+
+// MSG_SEL_OFFER from window i: a = formats, b = which.
+fn sel_offer(i as i64, m as *i64) as void {
+    let is i64 as w = m[2];
+    if (w != 0 && w != 1) { return; }
+    let is i64 as f = m[1] & SEL_FORMATS;
+    if (f == 0) {
+        if (s.sel_owner[w] == i + 1) { _sel_unown(w); }
+        return;
+    }
+    // A new owner: what was asked of the last will not come. The same owner
+    // offering again (a selection made longer) still answers what is out.
+    if (s.sel_owner[w] != i + 1) { _sel_fail(w); }
+    if (w == wmp.SEL_CLIPBOARD) { clip.clear(); }
+    s.sel_owner[w] = i + 1;
+    s.sel_fmts[w] = f;
+    _sel_changed(w);
+    return;
+}
+
+// MSG_SEL_GET from window i: a = one format (0: which it has), b = which.
+fn sel_get(i as i64, m as *i64) as void {
+    let is i64 as w = m[2];
+    let is i64 as f = m[1];
+    if (w != 0 && w != 1) { queue_msg(i, wmp.MSG_SEL_DATA, 0, 0, w & 0xFF); return; }
+    // A question asked again is forgotten; one asked as MSG_CLIP_GET still
+    // gets its (empty) MSG_CLIP_DATA, which cannot be taken for this answer.
+    if (s.wins[i].sel_want >= 0) {
+        if (s.wins[i].sel_old == 1) { s.wins[i].pend_clip = 0; }
+        s.wins[i].sel_want = 0 - 1;
+        s.wins[i].sel_old = 0;
+    }
+    if (f == 0) { queue_msg(i, wmp.MSG_SEL_DATA, 0, 0, w | (sel_formats(w) << 8)); return; }
+    if (i != s.focused) {
+        sys.write_serial(cast(*u8, "wm: selection: refused - not the focused window\n"), 48);
+        _sel_none(i, w);
+        return;
+    }
+    if ((f & (f - 1)) != 0 || (f & sel_formats(w)) == 0) { _sel_none(i, w); return; }
+    if (s.sel_owner[w] == 0) {
+        // The WM's own text.
+        let is i64 as fd = clip.copy_out();
+        if (fd < 0) { _sel_none(i, w); return; }
+        _sel_give(i, w, f, fd, s.clip_len);
+        sys.close(fd);
+        return;
+    }
+    s.wins[i].sel_want = w | (f << 8);
+    _sel_ask(w);
+    return;
+}
+
+// MSG_CLIP_GET from window i: the clipboard's text, the WM's or its owner's.
+fn sel_get_text(i as i64) as void {
+    if (s.sel_owner[0] == 0) { clip.get_for(i); return; }
+    if (s.wins[i].pend_clip >= 0 || (s.wins[i].sel_want >= 0 && s.wins[i].sel_old == 1)) { return; }
+    s.wins[i].sel_want = 0 - 1;              // a question of the new kind forgotten
+    if (i != s.focused) {
+        sys.write_serial(cast(*u8, "wm: clipboard: refused - not the focused window\n"), 48);
+        s.wins[i].pend_clip = 0;
+        return;
+    }
+    if ((s.sel_fmts[0] & wmp.DND_TEXT) == 0) { s.wins[i].pend_clip = 0; return; }
+    s.wins[i].sel_want = wmp.SEL_CLIPBOARD | (wmp.DND_TEXT << 8);
+    s.wins[i].sel_old = 1;
+    _sel_ask(wmp.SEL_CLIPBOARD);
+    return;
+}
+
+// MSG_CLIP_SET from window i: the WM's text is the clipboard now, whoever
+// owned it.
+fn sel_set_text(i as i64, n as i64) as void {
+    clip.set_from(i, n);
+    if (s.sel_owner[0] > 0) { _sel_fail(0); s.sel_owner[0] = 0; s.sel_fmts[0] = 0; }
+    _sel_changed(0);
+    return;
+}
+
+// MSG_SEL_PUT from window i: a = format, b = bytes, c = which.
+fn sel_put(i as i64, m as *i64) as void {
+    let is i64 as fd with mut = 0 - 1;
+    if (m[2] > 0) { fd = sys.fd_recv(s.wins[i].chan); }
+    let is i64 as w = m[3];
+    if ((w != 0 && w != 1) || s.sel_owner[w] != i + 1 || s.sel_ask[w] == 0 || m[1] != s.sel_ask[w]) {
+        if (fd >= 0) { sys.close(fd); }
+        return;
+    }
+    let is i64 as f = s.sel_ask[w];
+    s.sel_ask[w] = 0;
+    let is i64 as k with mut = 0;
+    while (k < s.MAX_WIN) {
+        if (s.wins[k].used == 1 && s.wins[k].sel_want == (w | (f << 8))) {
+            if (fd < 0) { _sel_none(k, w); }
+            else { _sel_give(k, w, f, fd, m[2]); }
+        }
+        k = k + 1;
+    }
+    if (fd >= 0) { sys.close(fd); }
+    _sel_ask(w);                             // the next format someone waits for
+    return;
+}
+
+// Each pass: an owner that does not answer in time gives nothing.
+fn sel_check(now as i64) as void {
+    let is i64 as w with mut = 0;
+    while (w < 2) {
+        if (s.sel_ask[w] != 0 && now > s.sel_deadline[w]) {
+            wmp.log_kv(cast(*u8, "wm: selection: the owner did not answer, which="), 47, w);
+            _sel_fail(w);
+        }
+        w = w + 1;
+    }
+    return;
+}
+
+// Window i is going: what it owned is empty, what it waited for forgotten.
+fn sel_forget(i as i64) as void {
+    s.wins[i].sel_want = 0 - 1;
+    s.wins[i].sel_watch = 0;
+    s.wins[i].pend_chg = 0;
+    let is i64 as w with mut = 0;
+    while (w < 2) {
+        if (s.sel_owner[w] == i + 1) { _sel_unown(w); }
+        w = w + 1;
+    }
+    return;
+}
+
 fn spawn_client_path(cpath as *u8, cname as *u8, cnlen as i64,
                      swal_from as i64, run as *u8, run_len as i64, scratch as i64) as void {
     spawn_client_args(cpath, cname, cnlen, swal_from, run, run_len, cast(*u8, 0), 0, scratch);
@@ -694,6 +926,7 @@ fn reap_window(i as i64, do_wait as i64) as void {
     if (s.wins[i].used == 0) { return; }
     if (s.wins[i].closing == 1) { return; }
     dnd_forget(i);
+    sel_forget(i);
     // What belongs to it: a popup goes with it (its program is told), a dialog
     // stays as a window of its own.
     let is i64 as k with mut = 0;
@@ -1159,9 +1392,17 @@ fn handle_msg(i as i64, m as *i64) as void {
         wmp.log_kv(cast(*u8, "wm: kill for the user, pid="), 27, m[1]);
         queue_msg(i, wmp.MSG_KILL_RES, m[1], krc, m[2]);
     } else if (m[0] == wmp.MSG_CLIP_SET) {
-        clip.set_from(i, m[1]);
+        sel_set_text(i, m[1]);
     } else if (m[0] == wmp.MSG_CLIP_GET) {
-        clip.get_for(i);
+        sel_get_text(i);
+    } else if (m[0] == wmp.MSG_SEL_OFFER) {
+        sel_offer(i, m);
+    } else if (m[0] == wmp.MSG_SEL_GET) {
+        sel_get(i, m);
+    } else if (m[0] == wmp.MSG_SEL_PUT) {
+        sel_put(i, m);
+    } else if (m[0] == wmp.MSG_SEL_WATCH) {
+        s.wins[i].sel_watch = m[1] == 1;
     }
     return;
 }
@@ -1238,7 +1479,7 @@ fn queue_msg(i as i64, mtype as i64, a as i64, b as i64, c as i64) as void {
 fn has_output(i as i64) as i64 {
     if (s.outq_n[i] > 0 || s.wins[i].pend_close == 1 || s.wins[i].pend_resize_w > 0
         || s.wins[i].pend_focus >= 0 || s.wins[i].pend_clip >= 0 || s.wins[i].pend_move == 1
-        || s.wins[i].pend_dnd == 1 || s.wins[i].pend_state == 1) { return 1; }
+        || s.wins[i].pend_dnd == 1 || s.wins[i].pend_state == 1 || s.wins[i].pend_chg != 0) { return 1; }
     return 0;
 }
 
@@ -1279,6 +1520,15 @@ fn flush_out(i as i64) as void {
         wmp.msg_send(s.wins[i].chan, wmp.MSG_CLIP_DATA, s.wins[i].pend_clip, 0, 0);
         s.wins[i].pend_clip = 0 - 1;
         room = room - 1;
+    }
+    let is i64 as w with mut = 0;
+    while (w < 2 && room > 0) {
+        if ((s.wins[i].pend_chg & (1 << w)) != 0) {
+            wmp.msg_send(s.wins[i].chan, wmp.MSG_SEL_CHANGED, sel_formats(w), w, 0);
+            s.wins[i].pend_chg = s.wins[i].pend_chg & (3 - (1 << w));
+            room = room - 1;
+        }
+        w = w + 1;
     }
     while (room > 0 && s.outq_n[i] > 0) {
         let is i64 as base = (i * s.OUTQ + s.outq_head[i]) * 4;

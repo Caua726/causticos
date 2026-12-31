@@ -195,6 +195,7 @@ DRIVEN=(
     "runallwait|scripts/test-runall.sh|delayed nonzero verdict"
     "ahcitwo|scripts/test-ahci-two.sh|both ports of one controller, and a second controller"
     "clipfocus|scripts/test-clip-focus.sh|a window in the background asks for the clipboard"
+    "clipformats|scripts/test-clip-formats.sh|every format both ways, the primary apart"
     "powerbtn|scripts/test-power-button.sh|the button, with the desktop, the boot shell and nobody listening"
     "ttyhold|scripts/test-tty-hold.sh|a program that reads neither its stdin nor its terminal"
     "snapdesk|scripts/test-snap-desk.sh|a snapped window leaves the background alive"
