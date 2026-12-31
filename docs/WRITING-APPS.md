@@ -333,6 +333,19 @@ the mixer's reported sample rate and channel count; `write(id, pcm, bytes)`
 feeds PCM with backpressure, `drain(id)` waits for playback, and `close(id)`
 releases the voice.
 
+The **master volume** is soundd's too, one for the whole mix: `master(vol,
+mute)` sets it (0..100, mute 0 or 1) and `subscribe()` asks for an
+`SEV_MASTER` (a = volume, b = mute) now and after every change, whoever made
+it. Neither needs a stream, so a program that only controls the volume never
+opens one. A program with its own loop reads `SEV_MASTER` off `ctl_fd()`; one
+without waits in `told()`, which also hands over one that `drain()` or
+`close()` read while waiting for their answer. soundd sends the next
+`SEV_MASTER` only once everything before it was read, so a slow subscriber is
+owed the latest value and never let go for it; answers left unread still are. The curve is cubic (50% is -18 dB, 100% changes no sample), and
+soundd keeps the choice in `/var/sound` (`volume=NN`, `mute=0|1`; `/etc/sound`
+is the default under it) — it is the only writer of that file.
+`scripts/test-volume.sh` measures each setting in what the converter played.
+
 `aplay FILE.wav` and `aplay URL` use this path by default. A missing mixer
 channel is an error, not a reason to take the hardware silently.
 

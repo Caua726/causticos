@@ -310,6 +310,20 @@ for dates past its last listed transition. After refreshing it, run
 `scripts/gen-tzt.py` so the `tzt` self-test checks the new data against
 CPython's `zoneinfo`.
 
+### Volume
+
+The speaker left of the clock shows soundd's master volume: three waves, two,
+one, or a cross for muted (or all the way down); grey with a question mark when
+no mixer is running. Clicking it opens the volume above it: the percentage, a
+slider (press anywhere on it and drag; it follows until the button comes up)
+and a Mute / Unmute button. A click elsewhere or Esc closes it; while it is
+open the arrows move it by 5 and M mutes. The wheel over the speaker or the
+popup moves it 5 a notch, and a middle click on the speaker mutes or unmutes.
+A keyboard's Volume Up, Volume Down and Mute keys work wherever the focus is.
+The volume is kept in `/var/sound`, so it survives a reboot on a persistent
+root, and any program that changes it (a settings window) moves the speaker
+too.
+
 ### Desktop keyboard shortcuts
 
 | Shortcut | Action |
@@ -332,6 +346,7 @@ CPython's `zoneinfo`.
 | `Super+Shift+1`…`9` | Move the focused window to tag 1–9. |
 | `Super+Ctrl+1`…`9` | Toggle tag 1–9 in the current view. |
 | `Super+Shift+Q` | Power off after pressing the chord twice within four seconds. |
+| Volume Up / Volume Down / Mute | Change the master volume by 5, or mute and unmute it. |
 
 The taskbar's layout badge spells out `FLOAT`, `TILE`, or `MONOCLE`; click it
 to cycle. Back in `FLOAT`, windows that tile or monocle arranged return to the
