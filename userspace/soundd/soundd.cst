@@ -101,6 +101,11 @@ let is i64 as buffer_frames with mut = 0;
 // reserved for CLIENT_LIMIT and never move; client_cap slots are committed.
 let is *i64 as cl_fd with mut = cast(*i64, 0);       // 0 = free
 let is *i64 as cl_live with mut = cast(*i64, 0);
+// A WRITE whose header was read and whose stream had no room for it: the
+// header kept (4 words a client in cl_hdr), its PCM left in the channel, and
+// nothing more read from that client until the stream has room. 1 = held.
+let is *i64 as cl_held with mut = cast(*i64, 0);
+let is *i64 as cl_hdr with mut = cast(*i64, 0);
 let is *i64 as pollbuf with mut = cast(*i64, 0);     // (POLL_FIXED + cap) * 3 words
 let is i64 as client_cap with mut = 0;
 
@@ -141,13 +146,15 @@ fn clients_grow() as i64 {
     let is i64 as ncap = client_cap + CLIENT_CHUNK;
     if (_table_grow(cast(i64, cl_fd), client_cap, ncap) != 0) { return 0 - 1; }
     if (_table_grow(cast(i64, cl_live), client_cap, ncap) != 0) { return 0 - 1; }
+    if (_table_grow(cast(i64, cl_held), client_cap, ncap) != 0) { return 0 - 1; }
+    if (_table_grow(cast(i64, cl_hdr), client_cap * 4, ncap * 4) != 0) { return 0 - 1; }
     let is i64 as rw = sys.PROT_READ | sys.PROT_WRITE;
     let is i64 as phad with mut = _pages((POLL_FIXED + client_cap) * 24);
     if (client_cap == 0) { phad = 0; }
     let is i64 as pneed = _pages((POLL_FIXED + ncap) * 24);
     if (pneed > phad && sys.commit(cast(i64, pollbuf) + phad, pneed - phad, rw) != 0) { return 0 - 1; }
     let is i64 as i with mut = client_cap;
-    while (i < ncap) { cl_fd[i] = 0; cl_live[i] = 0; i = i + 1; }
+    while (i < ncap) { cl_fd[i] = 0; cl_live[i] = 0; cl_held[i] = 0; i = i + 1; }
     client_cap = ncap;
     return 0;
 }
@@ -157,8 +164,11 @@ fn clients_init() as i64 {
     let is i64 as rw = sys.PROT_READ | sys.PROT_WRITE;
     cl_fd = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     cl_live = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
+    cl_held = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
+    cl_hdr = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 32), rw));
     pollbuf = cast(*i64, sys.reserve(0, _pages((POLL_FIXED + CLIENT_LIMIT) * 24), rw));
-    if (cast(i64, cl_fd) <= 0 || cast(i64, cl_live) <= 0 || cast(i64, pollbuf) <= 0) { return 0 - 1; }
+    if (cast(i64, cl_fd) <= 0 || cast(i64, cl_live) <= 0 || cast(i64, pollbuf) <= 0
+        || cast(i64, cl_held) <= 0 || cast(i64, cl_hdr) <= 0) { return 0 - 1; }
     return clients_grow();
 }
 
@@ -406,6 +416,7 @@ fn client_drop(cslot as i64) as void {
     if (cl_fd[cslot] > 0) { sys.close(cl_fd[cslot]); }
     cl_fd[cslot] = 0;
     cl_live[cslot] = 0;
+    cl_held[cslot] = 0;
     return;
 }
 
@@ -436,6 +447,7 @@ fn admit(fd as i64) as void {
     }
     cl_fd[slot] = fd;
     cl_live[slot] = 1;
+    cl_held[slot] = 0;
     say("soundd: client "); say(num(slot)); say(" joined\n");
     return;
 }
@@ -450,11 +462,26 @@ fn take_parked(gate as i64) as void {
     return;
 }
 
-// One message. Returns 0, or -1 when the client is gone.
+// Whether a held WRITE can be taken now: its stream has room for it, or is
+// gone (and its PCM is read and dropped, as for any stream not open).
+fn held_fits(cslot as i64) as i64 {
+    let is *i64 as h = cast(*i64, cast(i64, cl_hdr) + cslot * 32);
+    let is i64 as s = stream_find(cslot, h[1]);
+    if (s < 0) { return 1; }
+    if (h[3] / 4 <= stage_room(s)) { return 1; }
+    return 0;
+}
+
+// One message — the header read now, or the one held. Returns 0, or -1 when
+// the client is gone.
 fn handle(cslot as i64) as i64 {
     let is i64 as fd = cl_fd[cslot];
     let is [4]i64 as m;
-    if (sp.recv(fd, cast(*i64, &m[0])) < 0) { return 0 - 1; }
+    let is *i64 as h = cast(*i64, cast(i64, cl_hdr) + cslot * 32);
+    if (cl_held[cslot] == 1) {
+        m[0] = h[0]; m[1] = h[1]; m[2] = h[2]; m[3] = h[3];
+        cl_held[cslot] = 0;
+    } else if (sp.recv(fd, cast(*i64, &m[0])) < 0) { return 0 - 1; }
     let is i64 as mtype = m[0];
     let is i64 as id = m[1];
 
@@ -491,12 +518,22 @@ fn handle(cslot as i64) as i64 {
         // stay in step: a payload this reader will not take is a stream it can
         // never resynchronise.
         if (n < 0 || n > sp.SND_MAX_PAYLOAD) { return 0 - 1; }
+        // No room in this stream for it: the header kept, the PCM left in the
+        // channel, and the client not read again until there is room (the
+        // main loop). Room is a stream's, not a client's: a client with two
+        // streams, one full, used to be read for the other's sake, and the
+        // full one's next message was cut to what fitted.
+        if (s >= 0 && n / 4 > stage_room(s)) {
+            h[0] = m[0]; h[1] = m[1]; h[2] = m[2]; h[3] = m[3];
+            cl_held[cslot] = 1;
+            return 0;
+        }
         if (sp.read_all(fd, cast(*u8, &rxbuf[0]), n) < 0) { return 0 - 1; }
         if (s < 0) { return 0; }                          // writing to a stream that is not open: dropped, not fatal
         let is i64 as frames = n / 4;
         if (frames > stage_room(s)) {
-            // Unreachable while the poll set only offers a client room for a
-            // whole message. Counted rather than clamped, because clamping is
+            // Unreachable while a WRITE that does not fit is held (above).
+            // Counted rather than clamped, because clamping is
             // how the audio went missing in the first place and a silent drop
             // is the one outcome this must never have again.
             st_lost[s] = st_lost[s] + (frames - stage_room(s));
@@ -616,34 +653,15 @@ fn main(argc as i64, argv as *u8) as i32 {
         let is i64 as c with mut = 0;
         while (c < client_cap) {
             if (cl_live[c] != 0) {
-                // A client whose every stream is full is not polled: its
-                // channel fills, and its write blocks. That IS the flow
-                // control — see sndproto's header.
-                // Room for a WHOLE message, not merely some room. Reading one
-                // that does not fit means keeping what fits and dropping the
-                // rest — silently, since the client has already been told the
-                // write succeeded. That is what the backpressure in this
-                // protocol exists to prevent: a message left unread fills the
-                // channel and blocks the client, which is the truth. Asking
-                // for it and throwing half away is a lie that sounds like a
-                // starving mixer, and it cost both clients a third of their
-                // audio before anyone counted the frames.
-                let is i64 as room with mut = 0;
-                let is i64 as s2 with mut = 0;
-                while (s2 < stream_cap) {
-                    if (st_client[s2] == c + 1
-                        && stage_room(s2) >= sp.SND_MAX_PAYLOAD / 4) { room = 1; }
-                    s2 = s2 + 1;
-                }
-                // A client with no stream open yet still has to be heard: that
-                // is where its OPEN is going to come from.
-                let is i64 as has with mut = 0;
-                let is i64 as s3 with mut = 0;
-                while (s3 < stream_cap) {
-                    if (st_client[s3] == c + 1) { has = 1; }
-                    s3 = s3 + 1;
-                }
-                if (room != 0 || has == 0) {
+                // A client with a WRITE held for want of room is not polled:
+                // its channel fills, and its write blocks. That IS the flow
+                // control — see sndproto's header. Only a header is read
+                // before room is known, never PCM that would not fit:
+                // keeping what fits and dropping the rest is a lie the
+                // client cannot hear, since it was told the write succeeded,
+                // and it cost two clients a third of their audio before
+                // anyone counted the frames.
+                if (cl_held[c] == 0) {
                     pollbuf[n * 3 + 0] = cl_fd[c];
                     pollbuf[n * 3 + 1] = sys.POLL_READABLE;
                     pollbuf[n * 3 + 2] = 0;
@@ -687,6 +705,16 @@ fn main(argc as i64, argv as *u8) as i32 {
             }
         }
         take_parked(gate);
+
+        // Held writes whose stream has room now, the mix having taken some:
+        // taken, and the client polled again from the next turn.
+        let is i64 as hc with mut = 0;
+        while (hc < client_cap) {
+            if (cl_live[hc] != 0 && cl_held[hc] == 1 && held_fits(hc) == 1) {
+                if (handle(hc) < 0) { client_drop(hc); }
+            }
+            hc = hc + 1;
+        }
 
         let is i64 as e with mut = first_client;
         while (e < n) {
