@@ -121,6 +121,10 @@ bin  netsnoop
 bin  soundd
 bin  aplay
 bin  arecord
+# The master volume and mute soundd starts with. /var/sound — written by soundd
+# whenever they change (the taskbar's speaker, a settings window) — is the
+# user's choice over this; both are `volume=0..100` and `mute=0|1` lines.
+text /etc/sound volume=100\nmute=0\n
 
 # the keyboard. A layout is a text file in /etc/keymaps; /etc/keymap names the
 # image's default, and /var/keymap (written by `keymap set`) the user's choice

@@ -1,0 +1,239 @@
+// wm/sound.cst — the master volume, as the taskbar shows and changes it.
+//
+// The volume is soundd's (lib/sndproto: SREQ_MASTER, SREQ_SUBSCRIBE,
+// SEV_MASTER); the WM is a client of soundd that never opens a stream. It
+// reaches soundd the one way any program does: the gate the compositor
+// handed it as KEY_SOUND, the same one it hands every window.
+//
+// NOTHING HERE WAITS ON SOUNDD. The WM is the desktop's input path, and a
+// mixer that is slow, wedged or gone must cost it a grey speaker and nothing
+// more. So the client end is parked at the gate and the greeting taken when
+// the poll says it is there (sndcli.park, then attach), a request is written
+// only when the channel has room for all of it, and soundd's channel is one
+// more entry in the WM's poll set rather than something read in a loop.
+//
+// WHAT THE SPEAKER SHOWS is what the user last asked for, at once — a slider
+// that waited for the mixer's answer to move would lag the pointer — and the
+// mixer's own word otherwise. While a drag sends 40, 45, 50, the answers 40
+// and 45 arrive after the pointer has moved on; taken as the truth they would
+// pull the slider back. An answer that is not what was last sent is held
+// until requests have stopped for SETTLE_NS, and then the mixer's state is
+// what is shown, whoever changed it.
+
+use "state.cst" as s;
+use "damage.cst" as dmg;
+use "../lib/sndcli/sndcli.cst" as snd;
+use "../lib/sndproto/sndproto.cst" as sp;
+use "../lib/wmproto/wmproto.cst" as wmp;
+use "std/os/causticos.cst" as sys;
+
+let is i64 as ST_GONE    with imut = 0;   // no mixer: no gate, refused, or it went away
+let is i64 as ST_PARKING with imut = 1;   // the gate's slot was taken: park again at retry_at
+let is i64 as ST_GREET   with imut = 2;   // parked, the greeting not read yet
+let is i64 as ST_READY   with imut = 3;   // a client, subscribed
+
+let is i64 as RETRY_NS  with imut = 100000000;
+let is i64 as SETTLE_NS with imut = 300000000;
+let is i64 as STEP      with imut = 5;    // a wheel notch, a volume key
+
+let is i64 as st with mut = 0;
+let is i64 as pend_fd with mut = 0 - 1;   // the parked end, until it is attached
+let is i64 as retry_at with mut = 0;
+
+// The mixer's word (known once the first SEV_MASTER came) and what is shown.
+let is i64 as known with mut = 0;
+let is i64 as srv_vol with mut = 0;
+let is i64 as srv_mute with mut = 0;
+let is i64 as vol with mut = 0;
+let is i64 as mute with mut = 0;
+
+// A request not written yet (the channel had no room), and the last written.
+let is i64 as want_pending with mut = 0;
+let is i64 as want_vol with mut = 0;
+let is i64 as want_mute with mut = 0;
+let is i64 as sent_vol with mut = 0 - 1;
+let is i64 as sent_mute with mut = 0 - 1;
+let is i64 as sent_ns with mut = 0;
+
+let is [32]u8 as acc;
+let is i64 as fill with mut = 0;
+
+fn available() as i64 {
+    if (st == ST_READY && known == 1) { return 1; }
+    return 0;
+}
+fn volume() as i64 { return vol; }
+fn muted() as i64 { return mute; }
+
+// The speaker and, when it is open, the popup show something new.
+fn _changed() as void {
+    s.deco_dirty = 1;
+    dmg.dmg_taskbar();
+    if (s.context_open == 1 && s.context_kind == 4) { s.context_paint_dirty = 1; }
+    return;
+}
+
+fn _gone(why as *u8, n as i64) as void {
+    if (pend_fd >= 0) { sys.close(pend_fd); pend_fd = 0 - 1; }
+    st = ST_GONE;
+    known = 0;
+    want_pending = 0;
+    sys.write_serial(why, n);
+    _changed();
+    return;
+}
+
+fn _park() as void {
+    let is i64 as r = snd.park();
+    if (r >= 0) { pend_fd = r; st = ST_GREET; return; }
+    if (r == sys.E_AGAIN) { st = ST_PARKING; retry_at = sys.time_ns() + RETRY_NS; return; }
+    _gone(cast(*u8, "wm: soundd is not running, volume unavailable\n"), 46);
+    return;
+}
+
+// At start: a client through the gate, if there is one.
+fn start() as void {
+    if (snd.gate() < 0) {
+        st = ST_GONE;
+        sys.write_serial(cast(*u8, "wm: no soundd, volume unavailable\n"), 34);
+        return;
+    }
+    _park();
+    return;
+}
+
+// The channel the poll set should watch for soundd, or -1.
+fn poll_fd() as i64 {
+    if (st == ST_GREET) { return pend_fd; }
+    if (st == ST_READY) { return snd.ctl_fd(); }
+    return 0 - 1;
+}
+
+fn _take(v as i64, m as i64) as void {
+    let is i64 as first = 1 - known;
+    known = 1;
+    srv_vol = v;
+    srv_mute = m;
+    let is i64 as now = sys.time_ns();
+    // Ours, the last one written; or nothing of ours outstanding: the truth.
+    // An older answer in the middle of a drag waits for tick() to settle.
+    let is i64 as settled with mut = 0;
+    if (want_pending == 0 && (now - sent_ns >= SETTLE_NS || (v == sent_vol && m == sent_mute))) { settled = 1; }
+    if (first == 1 || settled == 1) {
+        if (first == 1 || vol != v || mute != m) {
+            vol = v;
+            mute = m;
+            _changed();
+        }
+    }
+    return;
+}
+
+// soundd's channel polled with `got`.
+fn service(got as i64) as void {
+    if (st == ST_GREET) {
+        if ((got & (sys.POLL_READABLE | sys.POLL_CLOSED | sys.POLL_ERROR)) == 0) { return; }
+        let is i64 as fd = pend_fd;
+        pend_fd = 0 - 1;
+        let is i64 as rc = snd.attach(fd);
+        if (rc != 0) {
+            sys.close(fd);
+            _gone(cast(*u8, "wm: soundd did not greet, volume unavailable\n"), 45);
+            return;
+        }
+        st = ST_READY;
+        fill = 0;
+        if (snd.subscribe() != 0) {
+            _gone(cast(*u8, "wm: soundd took no subscription, volume unavailable\n"), 52);
+            return;
+        }
+        sys.write_serial(cast(*u8, "wm: volume from soundd\n"), 23);
+        return;
+    }
+    if (st != ST_READY) { return; }
+    if ((got & sys.POLL_READABLE) != 0) {
+        let is i64 as guard with mut = 0;
+        while (guard < 64) {
+            let is [4]i64 as m;
+            let is i64 as r = wmp.msg_read(snd.ctl_fd(), &fill, cast(*u8, &acc[0]), &m[0]);
+            if (r < 0) { _gone(cast(*u8, "wm: soundd went away, volume unavailable\n"), 41); return; }
+            if (r == 1 && m[0] == sp.SEV_MASTER) { _take(m[2], m[3]); }
+            let is [3]i64 as pe;
+            pe[0] = snd.ctl_fd(); pe[1] = sys.POLL_READABLE; pe[2] = 0;
+            sys.poll(&pe[0], 1, 0);
+            if ((pe[2] & sys.POLL_READABLE) == 0) { break; }
+            guard = guard + 1;
+        }
+        return;
+    }
+    if ((got & (sys.POLL_CLOSED | sys.POLL_ERROR)) != 0) {
+        _gone(cast(*u8, "wm: soundd went away, volume unavailable\n"), 41);
+    }
+    return;
+}
+
+// Write the request if the channel takes all 32 bytes of it now.
+fn _flush(now as i64) as void {
+    if (want_pending == 0 || st != ST_READY) { return; }
+    let is [4]i64 as ci;
+    if (sys.chan_info(snd.ctl_fd(), cast(*i64, &ci[0])) != 0) { return; }
+    if (ci[3] != 0) { _gone(cast(*u8, "wm: soundd went away, volume unavailable\n"), 41); return; }
+    if (ci[2] < sp.SND_HDR_BYTES) { return; }
+    if (snd.master(want_vol, want_mute) != 0) {
+        _gone(cast(*u8, "wm: soundd went away, volume unavailable\n"), 41);
+        return;
+    }
+    want_pending = 0;
+    sent_vol = want_vol;
+    sent_mute = want_mute;
+    sent_ns = now;
+    return;
+}
+
+// Every pass of the WM's loop: park again when the slot was taken, write
+// what waited for room, and once requests have stopped, show the mixer's
+// word if it differs from what is shown.
+fn tick(now as i64) as void {
+    if (st == ST_PARKING && now >= retry_at) { _park(); }
+    _flush(now);
+    if (st == ST_READY && known == 1 && want_pending == 0 && now - sent_ns >= SETTLE_NS
+        && (vol != srv_vol || mute != srv_mute)) {
+        vol = srv_vol;
+        mute = srv_mute;
+        _changed();
+    }
+    return;
+}
+
+// The user asked for (v, m): shown at once, sent as soon as it fits.
+fn set(v as i64, m as i64) as void {
+    if (available() == 0) { return; }
+    let is i64 as nv with mut = v;
+    if (nv < 0) { nv = 0; }
+    if (nv > sp.SND_VOLUME_MAX) { nv = sp.SND_VOLUME_MAX; }
+    let is i64 as nm with mut = 0;
+    if (m != 0) { nm = 1; }
+    if (nv == vol && nm == mute) { return; }
+    vol = nv;
+    mute = nm;
+    want_vol = nv;
+    want_mute = nm;
+    want_pending = 1;
+    _changed();
+    _flush(sys.time_ns());
+    return;
+}
+
+// Louder or quieter by `steps` STEPs. Turning it up is wanting to hear it,
+// so it also unmutes, as the volume keys do everywhere else.
+fn step(steps as i64) as void {
+    let is i64 as m with mut = mute;
+    if (steps > 0) { m = 0; }
+    set(vol + steps * STEP, m);
+    return;
+}
+
+fn toggle_mute() as void {
+    set(vol, 1 - mute);
+    return;
+}
