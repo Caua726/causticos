@@ -55,6 +55,9 @@ bin shell
 # all, which means they were compiled a hundred times and run zero.
 bin kabi
 bin animt
+# mastert sets soundd's master volume as another client would (the taskbar's
+# speaker follows it) and plays tones under it: scripts/test-volume.sh.
+bin mastert
 
 # guess is a game, and it is here for what it proves rather than for the game:
 # it reads keystrokes from fd 0 one byte at a time, so it is the end-to-end
