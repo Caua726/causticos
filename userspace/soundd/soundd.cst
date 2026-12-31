@@ -6,6 +6,8 @@
 // What soundd decides, and the kernel deliberately does not:
 //
 //   - whose samples are summed, and how loud each one is
+//   - how loud the whole mix is, and whether it is heard at all (the master
+//     volume and mute, kept in /var/sound)
 //   - what happens when a sum runs past full scale
 //   - what a client that stops feeding sounds like (silence, not a hole)
 //
@@ -106,6 +108,8 @@ let is *i64 as cl_live with mut = cast(*i64, 0);
 // nothing more read from that client until the stream has room. 1 = held.
 let is *i64 as cl_held with mut = cast(*i64, 0);
 let is *i64 as cl_hdr with mut = cast(*i64, 0);
+let is *i64 as cl_sub with mut = cast(*i64, 0);      // 1 = told the master volume (SREQ_SUBSCRIBE)
+let is *i64 as cl_mpend with mut = cast(*i64, 0);    // 1 = owed an SEV_MASTER (master_flush)
 let is *i64 as pollbuf with mut = cast(*i64, 0);     // (POLL_FIXED + cap) * 3 words
 let is i64 as client_cap with mut = 0;
 
@@ -148,13 +152,18 @@ fn clients_grow() as i64 {
     if (_table_grow(cast(i64, cl_live), client_cap, ncap) != 0) { return 0 - 1; }
     if (_table_grow(cast(i64, cl_held), client_cap, ncap) != 0) { return 0 - 1; }
     if (_table_grow(cast(i64, cl_hdr), client_cap * 4, ncap * 4) != 0) { return 0 - 1; }
+    if (_table_grow(cast(i64, cl_sub), client_cap, ncap) != 0) { return 0 - 1; }
+    if (_table_grow(cast(i64, cl_mpend), client_cap, ncap) != 0) { return 0 - 1; }
     let is i64 as rw = sys.PROT_READ | sys.PROT_WRITE;
     let is i64 as phad with mut = _pages((POLL_FIXED + client_cap) * 24);
     if (client_cap == 0) { phad = 0; }
     let is i64 as pneed = _pages((POLL_FIXED + ncap) * 24);
     if (pneed > phad && sys.commit(cast(i64, pollbuf) + phad, pneed - phad, rw) != 0) { return 0 - 1; }
     let is i64 as i with mut = client_cap;
-    while (i < ncap) { cl_fd[i] = 0; cl_live[i] = 0; cl_held[i] = 0; i = i + 1; }
+    while (i < ncap) {
+        cl_fd[i] = 0; cl_live[i] = 0; cl_held[i] = 0; cl_sub[i] = 0; cl_mpend[i] = 0;
+        i = i + 1;
+    }
     client_cap = ncap;
     return 0;
 }
@@ -166,9 +175,12 @@ fn clients_init() as i64 {
     cl_live = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     cl_held = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     cl_hdr = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 32), rw));
+    cl_sub = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
+    cl_mpend = cast(*i64, sys.reserve(0, _pages(CLIENT_LIMIT * 8), rw));
     pollbuf = cast(*i64, sys.reserve(0, _pages((POLL_FIXED + CLIENT_LIMIT) * 24), rw));
     if (cast(i64, cl_fd) <= 0 || cast(i64, cl_live) <= 0 || cast(i64, pollbuf) <= 0
-        || cast(i64, cl_held) <= 0 || cast(i64, cl_hdr) <= 0) { return 0 - 1; }
+        || cast(i64, cl_held) <= 0 || cast(i64, cl_hdr) <= 0
+        || cast(i64, cl_sub) <= 0 || cast(i64, cl_mpend) <= 0) { return 0 - 1; }
     return clients_grow();
 }
 
@@ -255,6 +267,195 @@ fn say(m as *u8) as void {
 }
 
 // ============================================================
+// The master volume
+//
+// One volume and one mute over the whole mix, set by any client
+// (SREQ_MASTER) and told to every subscriber (SEV_MASTER). It is policy, so it
+// is here and not in the kernel: the converter plays what is in the ring, and
+// what is in the ring is soundd's to decide.
+//
+// THE CURVE IS CUBIC: amplitude = (volume / 100)^3. Loudness is heard on a
+// logarithmic scale, and a slider that is linear in amplitude spends its whole
+// travel at the top — half way is only 6 dB down, and everything a person
+// would choose sits in the last fifth. The cube is the curve PulseAudio puts
+// under its percentage: 50% is -18 dB, 10% is -60 dB, and 100% is exactly
+// what the clients sent, so a full volume changes no sample. Q16 rather than
+// SND_UNITY's Q8, because the bottom of the slider is a thousandth of full
+// scale and 8 bits of fraction would round the lowest fifth of it to silence.
+//
+// KEPT IN /var/sound, written by nobody else — whole, then renamed over, so a
+// reader never sees half of it. /etc/sound is the image's default under it.
+// A drag on a slider is dozens of changes a second, so the file is written
+// once the value has held still for SAVE_DELAY_NS, not once per change: the
+// mixer has a period to fill, and a write on every step would put the disk
+// on its path for nothing but intermediate values.
+// ============================================================
+
+let is i64 as MASTER_ONE with imut = 65536;          // Q16 unity
+let is i64 as SAVE_DELAY_NS with imut = 400000000;
+
+let is i64 as master_vol with mut = 0;               // 0..SND_VOLUME_MAX (set in main)
+let is i64 as master_mute with mut = 0;              // 0 | 1
+let is i64 as master_q with mut = 0;                 // what a sample is multiplied by, Q16: 0 when muted
+let is i64 as mpend_n with mut = 0;                  // subscribers owed an SEV_MASTER
+let is i64 as save_due with mut = 0;                 // time_ns() to write /var/sound at; 0 = nothing to write
+
+fn master_apply() as void {
+    if (master_mute != 0) { master_q = 0; return; }
+    let is i64 as v = master_vol;
+    master_q = v * v * v * MASTER_ONE / (sp.SND_VOLUME_MAX * sp.SND_VOLUME_MAX * sp.SND_VOLUME_MAX);
+    return;
+}
+
+// "volume=NN\nmute=0|1\n" — what a person reading the file expects to see.
+// Unknown lines are ignored and a value out of range is clamped, so a file
+// written by hand cannot make the mixer louder than full scale. 1 when the
+// text named a volume or a mute, 0 when it said nothing this understands.
+fn master_parse(t as *u8, n as i64) as i64 {
+    let is i64 as found with mut = 0;
+    let is i64 as pos with mut = 0;
+    while (pos < n) {
+        let is i64 as st = pos;
+        while (pos < n && t[pos] != cast(u8, 10)) { pos = pos + 1; }
+        let is i64 as en = pos;
+        pos = pos + 1;
+        // key '=' digits
+        let is i64 as eq with mut = st;
+        while (eq < en && t[eq] != cast(u8, 61)) { eq = eq + 1; }
+        if (eq < en) {
+            let is i64 as v with mut = 0;
+            let is i64 as digits with mut = 0;
+            let is i64 as k with mut = eq + 1;
+            while (k < en && t[k] >= cast(u8, 48) && t[k] <= cast(u8, 57) && digits < 9) {
+                v = v * 10 + cast(i64, t[k]) - 48;
+                digits = digits + 1;
+                k = k + 1;
+            }
+            let is i64 as kl = eq - st;
+            if (digits > 0 && kl == 6 && t[st] == cast(u8, 118) && t[st + 1] == cast(u8, 111)
+                && t[st + 2] == cast(u8, 108) && t[st + 3] == cast(u8, 117)
+                && t[st + 4] == cast(u8, 109) && t[st + 5] == cast(u8, 101)) {          // "volume"
+                if (v > sp.SND_VOLUME_MAX) { v = sp.SND_VOLUME_MAX; }
+                master_vol = v;
+                found = 1;
+            }
+            if (digits > 0 && kl == 4 && t[st] == cast(u8, 109) && t[st + 1] == cast(u8, 117)
+                && t[st + 2] == cast(u8, 116) && t[st + 3] == cast(u8, 101)) {          // "mute"
+                master_mute = 0;
+                if (v != 0) { master_mute = 1; }
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+// 1 when `path` was read and said something, 0 when it is missing or empty.
+fn master_load_from(path as *u8) as i64 {
+    let is i64 as fd = sys.open_read(path);
+    if (fd < 0) { return 0; }
+    let is [256]u8 as buf;
+    let is i64 as n with mut = 0;
+    while (n < 256) {
+        let is i64 as r = sys.read(fd, cast(*u8, cast(i64, &buf[0]) + n), 256 - n);
+        if (r <= 0) { break; }
+        n = n + r;
+    }
+    sys.close(fd);
+    if (n <= 0) { return 0; }
+    return master_parse(cast(*u8, &buf[0]), n);
+}
+
+fn master_load() as void {
+    master_vol = sp.SND_VOLUME_MAX;
+    master_mute = 0;
+    let is *u8 as from with mut = cast(*u8, "/var/sound");
+    if (master_load_from(cast(*u8, "/var/sound")) == 0) {
+        from = cast(*u8, "/etc/sound");
+        if (master_load_from(cast(*u8, "/etc/sound")) == 0) { from = cast(*u8, "nothing: the default"); }
+    }
+    master_apply();
+    say("soundd: volume "); say(num(master_vol));
+    if (master_mute != 0) { say(", muted"); }
+    say(" (from "); say(from); say(")\n");
+    return;
+}
+
+let is [32]u8 as savebuf;
+
+fn master_save() as void {
+    let is i64 as n with mut = 0;
+    let is *u8 as k1 = cast(*u8, "volume=");
+    let is i64 as i with mut = 0;
+    while (k1[i] != cast(u8, 0)) { savebuf[n] = k1[i]; n = n + 1; i = i + 1; }
+    let is *u8 as d = num(master_vol);
+    i = 0;
+    while (d[i] != cast(u8, 0)) { savebuf[n] = d[i]; n = n + 1; i = i + 1; }
+    savebuf[n] = cast(u8, 10); n = n + 1;
+    let is *u8 as k2 = cast(*u8, "mute=");
+    i = 0;
+    while (k2[i] != cast(u8, 0)) { savebuf[n] = k2[i]; n = n + 1; i = i + 1; }
+    savebuf[n] = cast(u8, 48 + master_mute); n = n + 1;
+    savebuf[n] = cast(u8, 10); n = n + 1;
+    // /var may not exist on a fresh disk; "already exists" is as good.
+    sys.mkdir("/var");
+    let is i64 as fd = sys.open_write("/var/sound.new");
+    if (fd < 0) {
+        say("soundd: cannot write /var/sound.new: "); say(sys.err_text(fd)); say("\n");
+        return;
+    }
+    let is i64 as w = sys.write(fd, cast(*u8, &savebuf[0]), n);
+    let is i64 as cr = cast(i64, sys.close(fd));
+    if (w != n || cr != 0) {
+        sys.unlink("/var/sound.new");
+        say("soundd: cannot write /var/sound.new\n");
+        return;
+    }
+    let is i64 as rr = cast(i64, sys.rename("/var/sound.new", "/var/sound"));
+    if (rr != 0) {
+        sys.unlink("/var/sound.new");
+        say("soundd: cannot replace /var/sound: "); say(sys.err_text(rr)); say("\n");
+        return;
+    }
+    say("soundd: kept volume "); say(num(master_vol));
+    if (master_mute != 0) { say(", muted"); }
+    say(" in /var/sound\n");
+    return;
+}
+
+// Owed an SEV_MASTER: one subscriber (cslot), or every one (-1).
+fn master_owe(cslot as i64) as void {
+    let is i64 as c with mut = 0;
+    while (c < client_cap) {
+        if (cl_live[c] != 0 && cl_sub[c] != 0 && (cslot < 0 || c == cslot) && cl_mpend[c] == 0) {
+            cl_mpend[c] = 1;
+            mpend_n = mpend_n + 1;
+        }
+        c = c + 1;
+    }
+    return;
+}
+
+// What a client asked for. Everyone subscribed is told the result, even when
+// nothing moved: the sender may be showing a value that was never applied.
+fn master_set(vol as i64, mute as i64) as void {
+    let is i64 as v with mut = vol;
+    if (v < 0) { v = 0; }
+    if (v > sp.SND_VOLUME_MAX) { v = sp.SND_VOLUME_MAX; }
+    let is i64 as m with mut = 0;
+    if (mute != 0) { m = 1; }
+    if (v != master_vol || m != master_mute) {
+        master_vol = v;
+        master_mute = m;
+        master_apply();
+        save_due = sys.time_ns() + SAVE_DELAY_NS;
+        if (save_due == 0) { save_due = 1; }
+    }
+    master_owe(0 - 1);
+    return;
+}
+
+// ============================================================
 // The control page
 // ============================================================
 
@@ -303,7 +504,7 @@ fn stage_put(s as i64, src as *u8, frames as i64) as void {
 // ============================================================
 // The mix
 //
-// Sum, with per-stream gain, and CLAMP. Clamping rather than wrapping is not
+// Sum, with per-stream gain under the master volume, and CLAMP. Clamping rather than wrapping is not
 // a detail: a sum that wraps turns a loud passage into full-scale noise in
 // both directions, which is the single most recognisable sound of a broken
 // mixer. Clamping distorts a peak; wrapping destroys the whole passage.
@@ -330,8 +531,14 @@ fn mix_period(frames as i64, at as i64) as void {
         if (st_client[s] != 0) {
             let is i64 as have with mut = stage_avail(s);
             if (have > frames) { have = frames; }
-            let is i64 as g = st_gain[s];
+            // The stream's gain (Q8) under the master volume (Q16), in Q16.
+            // A stream that comes out at nothing — muted, or turned all the
+            // way down — still has its samples taken, at the same pace: muted
+            // audio goes on playing, unheard, and a client's write does not
+            // stall because nobody can hear it.
+            let is i64 as g = st_gain[s] * master_q / sp.SND_UNITY;
             let is i64 as i with mut = 0;
+            if (g == 0) { i = have; }
             while (i < have) {
                 let is i64 as spos = (st_head[s] + i) % STAGE_FRAMES;
                 let is i64 as dpos = (at + i) % buffer_frames;
@@ -339,7 +546,7 @@ fn mix_period(frames as i64, at as i64) as void {
                 let is *i16 as dst = cast(*i16, ring + dpos * 4);
                 let is i64 as c with mut = 0;
                 while (c < 2) {
-                    let is i64 as v = cast(i64, dst[c]) + (cast(i64, src[c]) * g) / sp.SND_UNITY;
+                    let is i64 as v = cast(i64, dst[c]) + (cast(i64, src[c]) * g) / MASTER_ONE;
                     let is i64 as cl with mut = v;
                     if (cl > 32767) { cl = 32767; }
                     if (cl < 0 - 32768) { cl = 0 - 32768; }
@@ -417,6 +624,9 @@ fn client_drop(cslot as i64) as void {
     cl_fd[cslot] = 0;
     cl_live[cslot] = 0;
     cl_held[cslot] = 0;
+    cl_sub[cslot] = 0;
+    if (cl_mpend[cslot] != 0) { mpend_n = mpend_n - 1; }
+    cl_mpend[cslot] = 0;
     return;
 }
 
@@ -448,6 +658,8 @@ fn admit(fd as i64) as void {
     cl_fd[slot] = fd;
     cl_live[slot] = 1;
     cl_held[slot] = 0;
+    cl_sub[slot] = 0;
+    cl_mpend[slot] = 0;
     say("soundd: client "); say(num(slot)); say(" joined\n");
     return;
 }
@@ -488,6 +700,40 @@ fn reply(cslot as i64, mtype as i64, id as i64, a as i64, b as i64) as i64 {
     return 0;
 }
 
+// What subscribers are owed, through reply() like every other word soundd
+// says to a client. A volume is a state, not an event: what a subscriber
+// needs is the latest one, so the debt is a flag, not a queue, and it is paid
+// only when the subscriber has read everything sent to it before — its
+// channel empty toward it. So at most one SEV_MASTER is ever unread in a
+// channel: a subscriber that is slow, or busy, or reading only answers for a
+// while, is never let go for a volume nobody asked it to keep up with, and it
+// gets the value that holds once it has caught up. What it HAS asked for is
+// another matter: the answers it leaves unread are what reply() lets it go
+// for, with one slot of the channel at most taken by the notice.
+fn master_flush() as void {
+    if (mpend_n <= 0) { mpend_n = 0; return; }
+    let is i64 as c with mut = 0;
+    while (c < client_cap) {
+        if (cl_mpend[c] != 0) {
+            if (cl_live[c] == 0) {
+                cl_mpend[c] = 0;
+                mpend_n = mpend_n - 1;
+            } else {
+                let is [4]i64 as ci;                     // == sys.CHAN_INFO_WORDS
+                if (sys.chan_info(cl_fd[c], cast(*i64, &ci[0])) != 0 || ci[3] != 0) {
+                    client_drop(c);                      // gone: its debt with it
+                } else if (ci[2] == ci[0]) {
+                    cl_mpend[c] = 0;
+                    mpend_n = mpend_n - 1;
+                    if (reply(c, sp.SEV_MASTER, 0, master_vol, master_mute) < 0) { client_drop(c); }
+                }
+            }
+        }
+        c = c + 1;
+    }
+    return;
+}
+
 // One message — the header read now, or the one held. Returns 0, or -1 when
 // the client is gone.
 fn handle(cslot as i64) as i64 {
@@ -521,6 +767,16 @@ fn handle(cslot as i64) as i64 {
         // is quietly playing one client is indistinguishable from one playing
         // two, right up until you measure the amplitude.
         say("soundd: stream open, "); say(num(voices())); say(" voices\n");
+        return 0;
+    }
+
+    if (mtype == sp.SREQ_MASTER) {
+        master_set(m[2], m[3]);
+        return 0;
+    }
+    if (mtype == sp.SREQ_SUBSCRIBE) {
+        cl_sub[cslot] = 1;
+        master_owe(cslot);
         return 0;
     }
 
@@ -636,6 +892,7 @@ fn main(argc as i64, argv as *u8) as i32 {
     }
     ring = map + ctl(sys.AUDIO_W_DATA_OFFSET);
 
+    master_load();
     if (clients_init() != 0) { say("soundd: no memory for the client table\n"); return cast(i32, 1); }
     if (streams_init() != 0) { say("soundd: no memory for the stream table\n"); return cast(i32, 1); }
 
@@ -740,6 +997,14 @@ fn main(argc as i64, argv as *u8) as i32 {
                 }
             }
             e = e + 1;
+        }
+
+        // The master volume: what subscribers are owed, and the file once
+        // the value has held still.
+        master_flush();
+        if (save_due != 0 && sys.time_ns() >= save_due) {
+            save_due = 0;
+            master_save();
         }
 
         // A stream that asked to be told when it ran dry, and has.
