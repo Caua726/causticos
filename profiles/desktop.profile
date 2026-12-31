@@ -51,3 +51,4 @@ bin  files
 bin  imgview
 bin  thumbgen
 bin  wallpaper
+bin  config
