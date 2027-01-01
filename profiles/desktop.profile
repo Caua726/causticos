@@ -1,6 +1,7 @@
 # desktop — the default. The system as it actually is: compositor, window
 # manager, terminal, launcher, the tools, and the programs on caustic-media's
-# toolkit (the file manager and the image viewer) with their fonts.
+# toolkit (the file manager, the image viewer and the text editor) with their
+# fonts.
 #
 # /init is the COMPOSITOR, not the window manager. The compositor is the
 # mechanism half — it owns the framebuffer and the input devices and hands the
@@ -46,9 +47,11 @@ file assets/fonts/NotoSans-BoldItalic.ttf  /fonts/NotoSans-BoldItalic.ttf
 file assets/fonts/NotoSansMono-Regular.ttf /fonts/NotoSansMono-Regular.ttf
 file assets/fonts/OFL.txt                  /fonts/OFL.txt
 
-# The programs on caustic-media's toolkit (userspace/apps/).
+# The programs on caustic-media's toolkit (userspace/apps/): the file manager,
+# the image viewer, the text editor.
 bin  files
 bin  imgview
+bin  texto
 bin  thumbgen
 bin  wallpaper
 bin  config
