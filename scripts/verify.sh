@@ -70,7 +70,8 @@ usage: caustic-mk run verify -- [options]
   --live-only      only the live gate (no disk)
   --persist-only   only the persist gate (AHCI + FAT32 writes)
   --smoke-only     only the smoke gate (the in-kernel test gauntlet)
-  --uefi-only      only the uefi gate (the live ISO through OVMF, at 128M)
+  --uefi-only      only the uefi gate (the live ISO through OVMF, at the desktop
+                   profile's memory, 128M at least)
   --nohpet-only    only the nohpet gate (the smoke boot with no HPET)
   --interaction-only only the real shell interaction gate (ps, pipes, Ctrl+C)
   --install-only   only the install gate (live ISO onto a disk, then the disk
@@ -158,7 +159,12 @@ SMOKE_FAIL_PATTERN="$FAIL_PATTERN|FAIL"
 # The live ISO again, through UEFI firmware instead of the BIOS: a different
 # loader path in Limine, a different memory map, and on this one the bootloader
 # hands over the firmware's boot-services memory — some 45 MB the kernel must
-# take back. 128M is the memory UEFI needs (scripts/qemu-args.sh says why).
+# take back. 128M is the floor UEFI needs (scripts/qemu-args.sh says why); the
+# desktop profile's own `memory` line raises it, as `run --uefi` does
+# (scripts/qemu.sh), because the root the ISO carries is that profile's.
+UEFI_MEM=128
+UEFI_WANT="$("$PY" scripts/mkroot.py --profile desktop --print-memory 2>/dev/null || true)"
+if [ -n "$UEFI_WANT" ] && [ "$UEFI_WANT" -gt "$UEFI_MEM" ]; then UEFI_MEM="$UEFI_WANT"; fi
 UEFI_MARKERS=("${LIVE_MARKERS[@]}")
 # The smoke boot again with no HPET: every smoke has to pass on the clock that
 # replaces it, and the kernel has to say which clock that is.
@@ -228,7 +234,7 @@ run_one() {   # run_one <gate> <smp> <index>
     fi
     local iso="$WORK/$gate.iso"
     local firmware=bios mem="" hpet=on
-    if [ "$gate" = uefi ]; then iso="$WORK/live.iso"; firmware=uefi; mem=128M; fi
+    if [ "$gate" = uefi ]; then iso="$WORK/live.iso"; firmware=uefi; mem="${UEFI_MEM}M"; fi
     if [ "$gate" = nohpet ]; then iso="$WORK/smoke.iso"; hpet=off; fi
 
     # A port per run. The machine forwards a host port to the guest's httpd, and
