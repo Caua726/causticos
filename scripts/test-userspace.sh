@@ -200,6 +200,7 @@ DRIVEN=(
     "ttyhold|scripts/test-tty-hold.sh|a program that reads neither its stdin nor its terminal"
     "snapdesk|scripts/test-snap-desk.sh|a snapped window leaves the background alive"
     "alpha|scripts/test-alpha.sh|a window with alpha blends; one without is drawn as before"
+    "scale|scripts/test-scale.sh|the scale changed while running: windows keep their size, the desktop grows"
 )
 # The one that needs the internet, only when asked for: a default run has to
 # give the same answer on a machine with no route out.
