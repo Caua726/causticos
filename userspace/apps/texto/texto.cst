@@ -1,0 +1,1210 @@
+// apps/texto/texto.cst — the text editor, on caustic-media's toolkit.
+//
+//   texto [FILE]
+//
+// One file a window, in colour as its language is written (ui.syntax): the
+// language found from the file's name, its "#!" line, or chosen in View →
+// Language. A file that is not there yet is started empty under its name and
+// made when saved.
+//
+//   Ctrl+N, Ctrl+O        a new file; one opened (the file chooser)
+//   Ctrl+S, Ctrl+Shift+S  saved; saved under another name
+//   Ctrl+W                closed — asking first when it has changes
+//   Ctrl+Z, Ctrl+Y        undone, redone; Ctrl+X, C, V, A as everywhere
+//   Ctrl+F, Ctrl+H        the find bar; with replacing. F3, Shift+F3: the
+//                         next match, the one before; Escape puts it away
+//   Ctrl+G                a line gone to
+//   the right button      the text's own menu: undo, cut, copy, paste
+//
+// How the work is done:
+//
+//   - The text is the text view's (ui/textview): a gap buffer under it, its
+//     paragraphs laid out only where they are seen, kept laid out as it is
+//     edited, so a file of megabytes opens and scrolls as a small one does.
+//     The colours are asked of a paragraph when it comes into view, and an
+//     edit asks again only of the lines it touched and those after it until
+//     one ends as it did (a comment opened colours what follows).
+//   - Changes are the text view's undo steps: "changed" is where undoing has
+//     the text against where it had it when saved — undone back to the saved
+//     text, the file is unchanged again.
+//   - Saving writes the whole text beside the file, FILE.new, and renames it
+//     over the file: a reader, or a crash, meets the old file or the new,
+//     never part of one. A file written with CR LF is saved with CR LF.
+//   - What is not text — a NUL in it, or bytes that are not UTF-8 — is not
+//     opened: shown and saved, it would be changed. It is said instead.
+use "std/mem.cst" as mem;
+use "std/env.cst" as env;
+use "std/time.cst" as time;
+use "std/os/causticos.cst" as cos;
+use "caustic-media/ui/ui.cst" as ui;
+use "caustic-media/math/math.cst" as math;
+use "caustic-media/input/keys.cst" as keys;
+use "caustic-media/sys/file.cst" as file;
+use "../look/look.cst" as look;
+
+// CausticOS takes paths of at most 255 bytes.
+let is i64 as PM with imut = 256;
+
+// The largest file opened: what it costs is about three times this — the
+// file read, the text view's buffer and its room to edit in.
+let is i64 as MAX_FILE with imut = 33554432;
+
+// The menus' items.
+let is i64 as M_NEW      with imut = 1;
+let is i64 as M_OPEN     with imut = 2;
+let is i64 as M_SAVE     with imut = 3;
+let is i64 as M_SAVE_AS  with imut = 4;
+let is i64 as M_CLOSE    with imut = 5;
+let is i64 as M_UNDO     with imut = 6;
+let is i64 as M_REDO     with imut = 7;
+let is i64 as M_CUT      with imut = 8;
+let is i64 as M_COPY     with imut = 9;
+let is i64 as M_PASTE    with imut = 10;
+let is i64 as M_ALL      with imut = 11;
+let is i64 as M_FIND     with imut = 12;
+let is i64 as M_REPLACE  with imut = 13;
+let is i64 as M_GOTO     with imut = 14;
+let is i64 as M_WRAP     with imut = 15;
+let is i64 as M_NEXT     with imut = 16;
+let is i64 as M_PREV     with imut = 17;
+let is i64 as M_LANG_AUTO with imut = 100;
+let is i64 as M_LANG     with imut = 200;   // + the language, 0 for plain text
+
+// What waits on the question about changes, or on the name to save to.
+let is i64 as P_NONE  with imut = 0;
+let is i64 as P_CLOSE with imut = 1;
+let is i64 as P_NEW   with imut = 2;
+let is i64 as P_OPEN  with imut = 3;
+
+struct Editor {
+    a        as *ui.app.App;
+    hs       as *ui.host.Host;
+    win      as i64;
+    t        as *ui.tree.Tree;
+    r        as *ui.router.Router;
+    bar      as i64;     // the title bar
+    tv       as i64;
+    findbar  as i64;
+    find_e   as i64;
+    repl_row as i64;
+    repl_e   as i64;
+    case_c   as i64;
+    sb       as i64;     // the status bar
+    pos_l    as i64;
+    lang_l   as i64;
+    mod_l    as i64;
+    edit_m   as i64;
+    wrap_i   as i64;
+    auto_i   as i64;
+    path     as [256]u8;
+    pn       as i64;     // 0: not saved anywhere yet
+    saved    as i64;     // the text view's edit state when last saved
+    lang     as i64;
+    forced   as i64;     // the language chosen in the menu, not found
+    crlf     as i64;
+    pending  as i64;
+    asking   as ui.dialog.Ref;
+    chooser  as ui.dialog.Ref;
+    going    as ui.dialog.Ref;
+    problem  as ui.dialog.Ref;
+    goto_e   as i64;
+    retitle  as i64;     // the timer that titles the window again, 0 for none
+    found    as i64;     // the range showing the match found, 0 for none
+    told     as i64;     // what the title last said: changed or not
+}
+
+let is ui.program.Program as prog with mut;
+let is Editor as ed with mut;
+let is [64]i64 as lang_items with mut;   // View → Language's, by language
+
+fn _slen(s as *u8) as i64 {
+    if (cast(i64, s) == 0) { return 0; }
+    let is i64 as n with mut = 0;
+    while (s[n] != cast(u8, 0)) { n = n + 1; }
+    return n;
+}
+
+// n bytes of s at at of out: where they end.
+fn _put(out as *u8, at as i64, s as *u8, n as i64) as i64 {
+    mem.memcpy(cast(*u8, cast(i64, out) + at), s, n);
+    return at + n;
+}
+
+fn _puts(out as *u8, at as i64, s as *u8) as i64 { return _put(out, at, s, _slen(s)); }
+
+// v in decimal at out: how many digits.
+fn _digits(v as i64, out as *u8) as i64 {
+    let is [24]u8 as tmp;
+    let is i64 as n with mut = 0;
+    let is i64 as x with mut = v;
+    if (x < 0) { x = 0; }
+    if (x == 0) {
+        out[0] = cast(u8, 48);
+        return 1;
+    }
+    while (x > 0) {
+        tmp[n] = cast(u8, 48 + x % 10);
+        x = x / 10;
+        n = n + 1;
+    }
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        out[i] = tmp[n - 1 - i];
+        i = i + 1;
+    }
+    return n;
+}
+
+fn _path() as *u8 { return cast(*u8, &ed.path[0]); }
+
+// Where the name starts in the path: after its last '/'.
+fn _base(p as *u8, n as i64) as i64 {
+    let is i64 as b with mut = n;
+    while (b > 0 && p[b - 1] != cast(u8, 47)) { b = b - 1; }
+    return b;
+}
+
+// The selection, its start and its end, whichever way it was made: 1 when it
+// is not empty.
+fn _sel(lo as *i64, hi as *i64) as i32 {
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    let is i32 as some = ui.textview.selection(ed.t, ed.tv, &a, &b);
+    if (a > b) {
+        let is i64 as x = a;
+        a = b;
+        b = x;
+    }
+    *lo = a;
+    *hi = b;
+    return some;
+}
+
+fn _dirty() as i32 { return cast(i32, ui.textview.edit_state(ed.t, ed.tv) != ed.saved); }
+
+// A message box over the window.
+fn tell(title as *u8, tn as i64, say as *u8) as void {
+    if (ui.dialog.ref_valid(&ed.problem) == 1) { ui.dialog.dispose(&ed.problem); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(ed.t);
+    let is i64 as w = ui.dialog.message(dt, ui.dialog.ERROR, title, tn, say, _slen(say), ui.dialog.OK_ONLY);
+    ed.problem = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+}
+
+// "what “name”": a title naming the file at p, n bytes.
+fn _about(out as *u8, what as *u8, p as *u8, n as i64) as i64 {
+    let is i64 as b = _base(p, n);
+    let is i64 as m with mut = n - b;
+    if (m > 160) { m = 160; }
+    let is i64 as k with mut = _puts(out, 0, what);
+    k = _puts(out, k, " \xe2\x80\x9c");
+    k = _put(out, k, cast(*u8, cast(i64, p) + b), m);
+    return _puts(out, k, "\xe2\x80\x9d");
+}
+
+fn flash(s as *u8) as void {
+    ui.statusbar.flash(ed.t, ed.sb, s, _slen(s), 3000, time.now_ms());
+}
+
+// --- The title and the status bar ---
+
+// The window titled for its file: "name — texto", a bullet first while it has
+// changes; its folder under it.
+fn retitle() as void {
+    let is [320]u8 as buf;
+    let is *u8 as tp = cast(*u8, &buf[0]);
+    let is i64 as n with mut = 0;
+    if (_dirty() == 1) { n = _puts(tp, n, "\xe2\x80\xa2 "); }
+    if (ed.pn > 0) {
+        let is i64 as b = _base(_path(), ed.pn);
+        let is i64 as m with mut = ed.pn - b;
+        if (m > 200) { m = 200; }
+        n = _put(tp, n, cast(*u8, &ed.path[b]), m);
+    } else {
+        n = _puts(tp, n, "Untitled");
+    }
+    n = _puts(tp, n, " \xe2\x80\x94 texto");
+    ui.app.set_title(ed.a, ed.win, tp, n);
+    ui.titlebar.set_title(ed.t, ed.bar, tp, n);
+    let is i64 as b2 = _base(_path(), ed.pn);
+    if (ed.pn > 0 && b2 > 1) {
+        ui.titlebar.set_subtitle(ed.t, ed.bar, _path(), b2 - 1);
+    } else if (ed.pn > 0) {
+        ui.titlebar.set_subtitle(ed.t, ed.bar, "/", 1);
+    } else {
+        ui.titlebar.set_subtitle(ed.t, ed.bar, "", 0);
+    }
+    ed.told = cast(i64, _dirty());
+}
+
+fn _retitle_now(user as *u8) as void {
+    ed.retitle = 0;
+    retitle();
+}
+
+// Titled again from the loop, not from inside an edit's signal: the title bar
+// changed while the window is being painted would miss the frame.
+fn retitle_soon() as void {
+    if (ed.retitle != 0) { return; }
+    ed.retitle = ui.timer.add(ui.app.timers(ed.a), time.now_ms(), 0, 0, fn_ptr(_retitle_now), cast(*u8, 0));
+}
+
+// Line and column of the caret — and how much is chosen — the language, and
+// whether there are changes.
+fn status() as void {
+    let is [96]u8 as buf;
+    let is *u8 as s = cast(*u8, &buf[0]);
+    let is i64 as c = ui.textview.caret(ed.t, ed.tv);
+    let is i64 as n with mut = _puts(s, 0, "Ln ");
+    n = n + _digits(ui.textview.paragraph_of(ed.t, ed.tv, c) + 1, cast(*u8, &buf[n]));
+    n = _puts(s, n, ", Col ");
+    n = n + _digits(ui.textview.column(ed.t, ed.tv, c) + 1, cast(*u8, &buf[n]));
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    if (_sel(&a, &b) == 1) {
+        n = _puts(s, n, " (");
+        n = n + _digits(b - a, cast(*u8, &buf[n]));
+        n = _puts(s, n, " selected)");
+    }
+    ui.label.set_text(ed.t, ed.pos_l, s, n);
+    if (ed.lang > 0) {
+        ui.label.set_text(ed.t, ed.lang_l, ui.syntax.name(ed.lang), ui.syntax.name_length(ed.lang));
+    } else {
+        ui.label.set_text(ed.t, ed.lang_l, "Plain text", 10);
+    }
+    _edit_enabled();
+    if (_dirty() == 1) {
+        ui.label.set_text(ed.t, ed.mod_l, "Modified", 8);
+    } else {
+        ui.label.set_text(ed.t, ed.mod_l, "", 0);
+    }
+}
+
+fn _changed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    status();
+    if (cast(i64, _dirty()) != ed.told) { retitle_soon(); }
+}
+
+fn _moved(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { status(); }
+
+// --- The language ---
+
+// The language checked in View → Language: the one in use, or Automatic.
+fn _check_language() as void {
+    if (ed.forced == 0) {
+        ui.menu.set_checked(ed.t, ed.auto_i, 1);
+        return;
+    }
+    let is i64 as it = lang_items[ed.lang];
+    if (it != 0) { ui.menu.set_checked(ed.t, it, 1); }
+}
+
+// The text view's styles: the classes of source text (ui.syntax's, by their
+// number), then the match the find bar found, over them as a selection is.
+let is i64 as MATCH with imut = 24;
+
+fn _styles() as void {
+    let is [25]ui.textview.TextStyle as st;
+    ui.syntax.styles(cast(*ui.textview.TextStyle, &st));
+    st[MATCH] = ui.textview.text_style();
+    st[MATCH].bg_role = ui.textview.ROLE_SELECTION;
+    ui.textview.set_styles(ed.t, ed.tv, cast(*ui.textview.TextStyle, &st), MATCH + 1);
+}
+
+fn set_language(l as i64) as void {
+    ed.lang = l;
+    ui.syntax.attach(ed.t, ed.tv, l);
+    _styles();
+    _check_language();
+    status();
+}
+
+// The language found for the file — its path and how its text starts — unless
+// one was chosen.
+fn detect() as void {
+    if (ed.forced == 1) { return; }
+    let is i64 as n with mut = ui.textview.length(ed.t, ed.tv);
+    if (n > 512) { n = 512; }
+    let is *u8 as head = ui.textview.text(ed.t, ed.tv);
+    set_language(ui.syntax.detect(_path(), ed.pn, head, n));
+}
+
+// --- Reading and writing ---
+
+// Whether the n bytes at s are text: no NUL, and UTF-8 all through.
+fn is_text(s as *u8, n as i64) as i32 {
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        let is i64 as c = cast(i64, s[i]);
+        if (c == 0) { return 0; }
+        if (c < 128) {
+            i = i + 1;
+        } else {
+            let is i64 as k with mut = 0;
+            let is i64 as least with mut = 0;
+            let is i64 as v with mut = 0;
+            if (c >= 194 && c <= 223) { k = 1; least = 128; v = c & 31; }
+            else if (c >= 224 && c <= 239) { k = 2; least = 2048; v = c & 15; }
+            else if (c >= 240 && c <= 244) { k = 3; least = 65536; v = c & 7; }
+            else { return 0; }
+            if (i + k >= n) { return 0; }
+            let is i64 as j with mut = 1;
+            while (j <= k) {
+                let is i64 as d = cast(i64, s[i + j]);
+                if ((d & 192) != 128) { return 0; }
+                v = v * 64 + (d & 63);
+                j = j + 1;
+            }
+            if (v < least || v > 1114111 || (v >= 55296 && v <= 57343)) { return 0; }
+            i = i + k + 1;
+        }
+    }
+    return 1;
+}
+
+// Whether its lines end in CR LF: every line feed after a CR.
+fn _crlf(s as *u8, n as i64) as i64 {
+    let is i64 as lf with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (s[i] == cast(u8, 10)) {
+            if (i == 0 || s[i - 1] != cast(u8, 13)) { return 0; }
+            lf = lf + 1;
+        }
+        i = i + 1;
+    }
+    return cast(i64, lf > 0);
+}
+
+// The editor empty: a new file, not saved anywhere, or (pn > 0) to be made at
+// p when it is.
+fn blank(p as *u8, pn as i64) as void {
+    ui.textview.set_text(ed.t, ed.tv, "", 0);
+    ed.pn = pn;
+    if (pn > 0) { mem.memcpy(_path(), p, pn); }
+    ed.path[pn] = cast(u8, 0);
+    ed.crlf = 0;
+    ed.forced = 0;
+    ed.saved = ui.textview.edit_state(ed.t, ed.tv);
+    detect();
+    retitle();
+    status();
+}
+
+// The file at p, n bytes, opened in place of what is there: 1, or 0 when it
+// could not be (said why). A path that is not there yet, when missing is 1,
+// is a new file of that name.
+fn load(p as *u8, n as i64, missing as i32) as i32 {
+    let is [256]u8 as whole;
+    let is [256]u8 as given;
+    if (n <= 0 || n > 255) {
+        tell("This path is too long", 21, "A whole path is at most 255 bytes here.");
+        return 0;
+    }
+    mem.memcpy(cast(*u8, &given[0]), p, n);
+    given[n] = cast(u8, 0);
+    let is i64 as wn = file.whole(cast(*u8, &given[0]), cast(*u8, &whole[0]));
+    if (wn <= 0 || wn > 255) {
+        tell("This path is too long", 21, "A whole path is at most 255 bytes here.");
+        return 0;
+    }
+    let is *u8 as wp = cast(*u8, &whole[0]);
+    let is [200]u8 as title;
+    let is *u8 as tp = cast(*u8, &title[0]);
+    let is file.Info as info;
+    if (file.stat(wp, &info) == 0 || info.kind == file.NONE) {
+        if (missing == 1) {
+            blank(wp, wn);
+            return 1;
+        }
+        tell(tp, _about(tp, "Cannot open", wp, wn), "There is nothing at this path.");
+        return 0;
+    }
+    if (info.kind == file.DIR) {
+        tell(tp, _about(tp, "Cannot open", wp, wn), "It is a folder.");
+        return 0;
+    }
+    if (info.size > MAX_FILE) {
+        tell(tp, _about(tp, "Too large to edit:", wp, wn), "Files of up to 32 MB are opened here.");
+        return 0;
+    }
+    let is i64 as cap = info.size + 1;
+    let is *u8 as buf = mem.core.mmap_anon(cap);
+    if (cast(i64, buf) <= 0) {
+        tell(tp, _about(tp, "Cannot open", wp, wn), "There is not memory enough for it.");
+        return 0;
+    }
+    let is i64 as fd = cos.open_read(wp);
+    if (fd < 0) {
+        mem.core.munmap(buf, cap);
+        tell(tp, _about(tp, "Cannot open", wp, wn), cos.err_text(fd));
+        return 0;
+    }
+    let is i64 as got with mut = 0;
+    let is i64 as err with mut = 0;
+    while (got < info.size) {
+        let is i64 as k = cos.read(fd, cast(*u8, cast(i64, buf) + got), info.size - got);
+        if (k < 0) { err = k; }
+        if (k <= 0) { break; }
+        got = got + k;
+    }
+    cos.close(fd);
+    if (err < 0) {
+        mem.core.munmap(buf, cap);
+        tell(tp, _about(tp, "Cannot read", wp, wn), cos.err_text(err));
+        return 0;
+    }
+    if (is_text(buf, got) == 0) {
+        mem.core.munmap(buf, cap);
+        tell(tp, _about(tp, "Not text:", wp, wn),
+             "It has bytes that are not text \xe2\x80\x94 a program, a picture, an archive \xe2\x80\x94 and shown here and saved it would be changed. hexedit, in a terminal, opens it as it is.");
+        return 0;
+    }
+    if (ui.textview.set_text(ed.t, ed.tv, buf, got) == 0) {
+        mem.core.munmap(buf, cap);
+        tell(tp, _about(tp, "Cannot open", wp, wn), "There is not memory enough for it.");
+        return 0;
+    }
+    ed.crlf = _crlf(buf, got);
+    mem.core.munmap(buf, cap);
+    mem.memcpy(_path(), wp, wn);
+    ed.path[wn] = cast(u8, 0);
+    ed.pn = wn;
+    ed.forced = 0;
+    ed.saved = ui.textview.edit_state(ed.t, ed.tv);
+    ui.textview.select(ed.t, ed.tv, 0, 0);
+    detect();
+    retitle();
+    status();
+    return 1;
+}
+
+// n bytes at s to fd, whole: 0, or the error.
+fn _write_all(fd as i64, s as *u8, n as i64) as i64 {
+    let is i64 as done with mut = 0;
+    while (done < n) {
+        let is i64 as w = cos.write(fd, cast(*u8, cast(i64, s) + done), n - done);
+        if (w < 0) { return w; }
+        if (w == 0) { return cos.E_IO; }
+        done = done + w;
+    }
+    return 0;
+}
+
+// The text, its line feeds as CR LF, to fd a slice at a time: 0, or the error.
+fn _write_crlf(fd as i64, s as *u8, n as i64) as i64 {
+    let is [16384]u8 as out;
+    let is i64 as k with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n) {
+        if (k >= 16382) {
+            let is i64 as rc = _write_all(fd, cast(*u8, &out[0]), k);
+            if (rc < 0) { return rc; }
+            k = 0;
+        }
+        if (s[i] == cast(u8, 10)) {
+            out[k] = cast(u8, 13);
+            k = k + 1;
+        }
+        out[k] = s[i];
+        k = k + 1;
+        i = i + 1;
+    }
+    if (k > 0) { return _write_all(fd, cast(*u8, &out[0]), k); }
+    return 0;
+}
+
+// The text saved as the file at p, n bytes, whole: written to p.new, then
+// renamed over p. 1, or 0 with the file as it was (said why).
+fn save_to(p as *u8, n as i64) as i32 {
+    let is [200]u8 as title;
+    let is *u8 as tp = cast(*u8, &title[0]);
+    if (n <= 0 || n + 4 > 255) {
+        tell("This path is too long", 21, "A whole path is at most 255 bytes here, and saving takes 4 more beside it.");
+        return 0;
+    }
+    let is [256]u8 as dst;
+    let is [256]u8 as tmp;
+    mem.memcpy(cast(*u8, &dst[0]), p, n);
+    dst[n] = cast(u8, 0);
+    mem.memcpy(cast(*u8, &tmp[0]), p, n);
+    _put(cast(*u8, &tmp[0]), n, ".new", 4);
+    tmp[n + 4] = cast(u8, 0);
+    let is *u8 as dp = cast(*u8, &dst[0]);
+    let is *u8 as np = cast(*u8, &tmp[0]);
+    let is i64 as fd = cos.open_write(np);
+    if (fd < 0) {
+        tell(tp, _about(tp, "Not saved:", dp, n), cos.err_text(fd));
+        return 0;
+    }
+    let is *u8 as s = ui.textview.text(ed.t, ed.tv);
+    let is i64 as len = ui.textview.length(ed.t, ed.tv);
+    let is i64 as rc with mut = 0;
+    if (ed.crlf == 1) {
+        rc = _write_crlf(fd, s, len);
+    } else {
+        rc = _write_all(fd, s, len);
+    }
+    let is i64 as cr = cast(i64, cos.close(fd));
+    if (rc == 0 && cr < 0) { rc = cr; }
+    if (rc < 0) {
+        cos.unlink(np);
+        tell(tp, _about(tp, "Not saved:", dp, n), cos.err_text(rc));
+        return 0;
+    }
+    let is i64 as rr = cast(i64, cos.rename(np, dp));
+    if (rr < 0) {
+        cos.unlink(np);
+        tell(tp, _about(tp, "Not saved:", dp, n), cos.err_text(rr));
+        return 0;
+    }
+    mem.memcpy(_path(), dp, n);
+    ed.path[n] = cast(u8, 0);
+    ed.pn = n;
+    ed.saved = ui.textview.edit_state(ed.t, ed.tv);
+    detect();
+    retitle();
+    status();
+    flash("Saved");
+    return 1;
+}
+
+// --- What waits on an answer ---
+
+// What was waiting done: the window closed, a new file, another opened.
+fn proceed() as void {
+    let is i64 as p = ed.pending;
+    ed.pending = P_NONE;
+    if (p == P_CLOSE) { ui.app.window_close(ed.a, ed.win); }
+    if (p == P_NEW) { blank("", 0); }
+    if (p == P_OPEN) { open_chooser(); }
+}
+
+fn _asked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer == ui.dialog.NO) {
+        proceed();
+        return;
+    }
+    if (answer == ui.dialog.YES) {
+        if (ed.pn == 0) {
+            save_as();
+            return;
+        }
+        if (save_to(_path(), ed.pn) == 1) { proceed(); } else { ed.pending = P_NONE; }
+        return;
+    }
+    ed.pending = P_NONE;
+}
+
+// pending done — once the changes are saved, or let go, as the user says; at
+// once when there are none.
+fn then(pending as i64) as void {
+    ed.pending = pending;
+    if (_dirty() == 0) {
+        proceed();
+        return;
+    }
+    if (ui.dialog.ref_valid(&ed.asking) == 1) {
+        if (ui.dialog.is_shown(ed.asking.t, ed.asking.w) == 1) { return; }
+        ui.dialog.dispose(&ed.asking);
+    }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(ed.t);
+    let is [220]u8 as q;
+    let is *u8 as qp = cast(*u8, &q[0]);
+    let is i64 as qn with mut = 0;
+    if (ed.pn > 0) {
+        qn = _about(qp, "Save the changes to", _path(), ed.pn);
+        qn = _puts(qp, qn, "?");
+    } else {
+        qn = _puts(qp, 0, "Save the new file?");
+    }
+    let is i64 as w = ui.dialog.create(dt, qp, qn);
+    let is i64 as box = ui.dialog.content(dt, w);
+    let is i64 as say = ui.label(dt, box, "If it is not saved, what was changed is lost.");
+    ui.label.set_wrap(dt, say, 1);
+    ui.layout.set_min_size(dt, say, 340.0, 0.0);
+    ui.dialog.add_button(dt, w, "_Don\xe2\x80\x99t save", 14, ui.dialog.NO);
+    ui.dialog.add_button(dt, w, "_Cancel", 7, ui.dialog.CANCEL);
+    ui.dialog.add_button(dt, w, "_Save", 5, ui.dialog.YES);
+    ui.dialog.set_default_response(dt, w, ui.dialog.YES);
+    ui.on(dt, w, ui.signal.ACTIVATED, fn_ptr(_asked));
+    ed.asking = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+}
+
+// The platform asks to close the window — its close button, the window
+// manager: kept open while the changes are asked about.
+fn _closing(user as *u8, h as i64) as i32 {
+    if (h != ed.win || _dirty() == 0) { return 1; }
+    then(P_CLOSE);
+    return 0;
+}
+
+// --- The file chooser ---
+
+// The folder the chooser starts in: the file's, or the top.
+fn _chooser_at(dt as *ui.tree.Tree, fc as i64) as void {
+    let is i64 as b = _base(_path(), ed.pn);
+    if (ed.pn > 0 && b > 1) {
+        if (ui.filechooser.set_folder(dt, fc, _path(), b - 1) == 1) { return; }
+    }
+    ui.filechooser.set_folder(dt, fc, "/", 1);
+}
+
+fn _opened(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer != ui.dialog.OK) { return; }
+    let is [256]u8 as p;
+    let is i64 as n = ui.filechooser.chosen(ed.chooser.t, ed.chooser.w, cast(*u8, &p[0]), 256);
+    if (n > 0 && n < 256) { load(cast(*u8, &p[0]), n, 0); }
+}
+
+fn open_chooser() as void {
+    if (ui.dialog.ref_valid(&ed.chooser) == 1) { ui.dialog.dispose(&ed.chooser); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(ed.t);
+    let is i64 as fc = ui.file_chooser(dt, ui.filechooser.OPEN, "Open a file");
+    if (fc == 0) { return; }
+    _chooser_at(dt, fc);
+    ui.file_filter(dt, fc, "All files", "");
+    ui.on(dt, fc, ui.signal.ACTIVATED, fn_ptr(_opened));
+    ed.chooser = ui.dialog.ref(dt, fc);
+    ui.dialog.show(dt, ui.router.of(dt), fc, 1);
+}
+
+fn _saved_as(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer != ui.dialog.OK) {
+        ed.pending = P_NONE;
+        return;
+    }
+    let is [256]u8 as p;
+    let is i64 as n = ui.filechooser.chosen(ed.chooser.t, ed.chooser.w, cast(*u8, &p[0]), 256);
+    if (n <= 0 || n >= 256 || save_to(cast(*u8, &p[0]), n) == 0) {
+        ed.pending = P_NONE;
+        return;
+    }
+    proceed();
+}
+
+fn save_as() as void {
+    if (ui.dialog.ref_valid(&ed.chooser) == 1) { ui.dialog.dispose(&ed.chooser); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(ed.t);
+    let is i64 as fc = ui.file_chooser(dt, ui.filechooser.SAVE, "Save as");
+    if (fc == 0) { return; }
+    _chooser_at(dt, fc);
+    if (ed.pn > 0) {
+        let is i64 as b = _base(_path(), ed.pn);
+        ui.filechooser.set_name(dt, fc, cast(*u8, &ed.path[b]), ed.pn - b);
+    } else {
+        ui.filechooser.set_name(dt, fc, "Untitled.txt", 12);
+    }
+    ui.on(dt, fc, ui.signal.ACTIVATED, fn_ptr(_saved_as));
+    ed.chooser = ui.dialog.ref(dt, fc);
+    ui.dialog.show(dt, ui.router.of(dt), fc, 1);
+}
+
+fn save() as void {
+    if (ed.pn == 0) {
+        save_as();
+        return;
+    }
+    save_to(_path(), ed.pn);
+}
+
+// --- Finding and replacing ---
+
+fn _lower(c as i64) as i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+// Whether the nn bytes of needle are at i of s, n bytes; fold for any case
+// (of ASCII's letters).
+fn _match_at(s as *u8, n as i64, i as i64, needle as *u8, nn as i64, fold as i32) as i32 {
+    if (i < 0 || i + nn > n) { return 0; }
+    let is i64 as k with mut = 0;
+    if (fold == 0) { return cast(i32, mem.memcmp(cast(*u8, cast(i64, s) + i), needle, nn) == 0); }
+    while (k < nn) {
+        if (_lower(cast(i64, s[i + k])) != _lower(cast(i64, needle[k]))) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// The first match at from or after it (dir 1), or before it (dir -1), going
+// round the text's end; -1 for none.
+fn _search(s as *u8, n as i64, needle as *u8, nn as i64, from as i64, dir as i64, fold as i32) as i64 {
+    if (nn <= 0 || nn > n) { return 0 - 1; }
+    let is i64 as last = n - nn;
+    let is i64 as i with mut = from;
+    if (i < 0) { i = last; }
+    if (i > last) {
+        if (dir > 0) { i = 0; } else { i = last; }
+    }
+    let is i64 as steps with mut = 0;
+    let is u8 as c0 = needle[0];
+    let is i64 as l0 = _lower(cast(i64, c0));
+    while (steps <= last) {
+        let is i64 as c = cast(i64, s[i]);
+        if (c == cast(i64, c0) || (fold == 1 && _lower(c) == l0)) {
+            if (_match_at(s, n, i, needle, nn, fold) == 1) { return i; }
+        }
+        i = i + dir;
+        if (i > last) { i = 0; }
+        if (i < 0) { i = last; }
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+fn _fold() as i32 { return cast(i32, ui.check.state(ed.t, ed.case_c) != ui.check.ON); }
+
+// The next match of what is typed in the find bar (dir 1), or the one before
+// (-1), chosen; from the selection's end, or start. again: the match chosen now
+// may be the one found (a search as it is typed).
+fn find(dir as i64, again as i32) as i32 {
+    let is *u8 as needle = ui.entry.text(ed.t, ed.find_e);
+    let is i64 as nn = ui.entry.length(ed.t, ed.find_e);
+    if (nn <= 0) { return 0; }
+    let is *u8 as s = ui.textview.text(ed.t, ed.tv);
+    let is i64 as n = ui.textview.length(ed.t, ed.tv);
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    _sel(&a, &b);
+    let is i64 as from with mut = b;
+    if (again == 1) { from = a; }
+    if (dir < 0) { from = a - 1; }
+    let is i64 as at = _search(s, n, needle, nn, from, dir, _fold());
+    if (at < 0) {
+        _mark(0, 0);
+        flash("Not found");
+        return 0;
+    }
+    ui.textview.select(ed.t, ed.tv, at, at + nn);
+    _mark(at, at + nn);
+    return 1;
+}
+
+// The match shown as found while the focus is in the find bar, where the
+// text's own selection is not drawn.
+fn _mark(a as i64, b as i64) as void {
+    if (ed.found != 0) { ui.textview.remove_range(ed.t, ed.tv, ed.found); }
+    ed.found = 0;
+    if (b > a) { ed.found = ui.textview.add_range(ed.t, ed.tv, a, b, MATCH); }
+}
+
+// The selection, when it is a match, made what is typed to replace it with;
+// then the next one found.
+fn replace_one() as void {
+    let is *u8 as needle = ui.entry.text(ed.t, ed.find_e);
+    let is i64 as nn = ui.entry.length(ed.t, ed.find_e);
+    if (nn <= 0) { return; }
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    _sel(&a, &b);
+    let is *u8 as s = ui.textview.text(ed.t, ed.tv);
+    let is i64 as n = ui.textview.length(ed.t, ed.tv);
+    if (b - a == nn && _match_at(s, n, a, needle, nn, _fold()) == 1) {
+        ui.textview.replace(ed.t, ed.tv, a, nn, ui.entry.text(ed.t, ed.repl_e), ui.entry.length(ed.t, ed.repl_e));
+    }
+    find(1, 0);
+}
+
+// Every match replaced, as one change to undo: what lies from the first to the
+// end of the last made again with the replacements in it.
+fn replace_all() as void {
+    let is *u8 as needle = ui.entry.text(ed.t, ed.find_e);
+    let is i64 as nn = ui.entry.length(ed.t, ed.find_e);
+    if (nn <= 0) { return; }
+    let is *u8 as rs = ui.entry.text(ed.t, ed.repl_e);
+    let is i64 as rn = ui.entry.length(ed.t, ed.repl_e);
+    let is *u8 as s = ui.textview.text(ed.t, ed.tv);
+    let is i64 as n = ui.textview.length(ed.t, ed.tv);
+    let is i32 as fold = _fold();
+    let is i64 as first with mut = 0 - 1;
+    let is i64 as last with mut = 0;
+    let is i64 as k with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i + nn <= n) {
+        if (_match_at(s, n, i, needle, nn, fold) == 1) {
+            if (first < 0) { first = i; }
+            last = i + nn;
+            k = k + 1;
+            i = i + nn;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (k == 0) {
+        flash("Not found");
+        return;
+    }
+    let is i64 as size = (last - first) + k * (rn - nn);
+    let is i64 as cap with mut = size;
+    if (cap < 1) { cap = 1; }
+    let is *u8 as out = mem.core.mmap_anon(cap);
+    if (cast(i64, out) <= 0) {
+        tell("Not replaced", 12, "There is not memory enough for it.");
+        return;
+    }
+    let is i64 as o with mut = 0;
+    i = first;
+    while (i < last) {
+        if (_match_at(s, n, i, needle, nn, fold) == 1) {
+            if (rn > 0) { mem.memcpy(cast(*u8, cast(i64, out) + o), rs, rn); }
+            o = o + rn;
+            i = i + nn;
+        } else {
+            out[o] = s[i];
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    ui.textview.replace(ed.t, ed.tv, first, last - first, out, o);
+    mem.core.munmap(out, cap);
+    let is [64]u8 as msg;
+    let is *u8 as mp = cast(*u8, &msg[0]);
+    let is i64 as m with mut = _digits(k, mp);
+    m = _puts(mp, m, " replaced");
+    msg[m] = cast(u8, 0);
+    flash(mp);
+}
+
+// The find bar shown — with replacing, or not — its entry focused and what is
+// chosen in the text, when it is one line, put in it.
+fn show_find(replacing as i32) as void {
+    ui.tree.set_visible(ed.t, ed.findbar, 1);
+    ui.tree.set_visible(ed.t, ed.repl_row, replacing);
+    let is i64 as a with mut = 0;
+    let is i64 as b with mut = 0;
+    if (_sel(&a, &b) == 1 && b - a < 200) {
+        let is *u8 as s = ui.textview.text(ed.t, ed.tv);
+        let is i64 as i with mut = a;
+        while (i < b && s[i] != cast(u8, 10)) { i = i + 1; }
+        if (i == b) { ui.entry.set_text(ed.t, ed.find_e, cast(*u8, cast(i64, s) + a), b - a); }
+    }
+    ui.router.focus(ed.t, ed.r, ed.find_e, 1);
+}
+
+fn hide_find() as void {
+    _mark(0, 0);
+    ui.tree.set_visible(ed.t, ed.findbar, 0);
+    ui.router.focus(ed.t, ed.r, ed.tv, 0);
+}
+
+fn _find_typed(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { find(1, 1); }
+fn _find_entered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { find(1, 0); }
+fn _next_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { find(1, 0); }
+fn _prev_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { find(0 - 1, 0); }
+fn _replace_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { replace_one(); }
+fn _replace_entered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { replace_one(); }
+fn _all_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { replace_all(); }
+fn _hide_clicked(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void { hide_find(); }
+
+// --- Going to a line ---
+
+fn _went(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    let is i64 as answer = *cast(*i64, arg);
+    if (answer != ui.dialog.OK) { return; }
+    let is *u8 as s = ui.entry.text(ed.going.t, ed.goto_e);
+    let is i64 as n = ui.entry.length(ed.going.t, ed.goto_e);
+    // "line" or "line:column".
+    let is i64 as line with mut = 0;
+    let is i64 as col with mut = 0;
+    let is i64 as i with mut = 0;
+    while (i < n && s[i] == cast(u8, 32)) { i = i + 1; }
+    let is i64 as st = i;
+    while (i < n && s[i] >= cast(u8, 48) && s[i] <= cast(u8, 57) && line < 100000000) {
+        line = line * 10 + cast(i64, s[i]) - 48;
+        i = i + 1;
+    }
+    if (i == st) {
+        flash("Not a line number");
+        return;
+    }
+    if (i < n && (s[i] == cast(u8, 58) || s[i] == cast(u8, 44))) {
+        i = i + 1;
+        while (i < n && s[i] >= cast(u8, 48) && s[i] <= cast(u8, 57) && col < 100000000) {
+            col = col * 10 + cast(i64, s[i]) - 48;
+            i = i + 1;
+        }
+    }
+    let is i64 as count = ui.textview.paragraphs(ed.t, ed.tv);
+    if (line < 1) { line = 1; }
+    if (line > count) { line = count; }
+    let is i64 as ps = ui.textview.paragraph_start(ed.t, ed.tv, line - 1);
+    let is i64 as pe = ui.textview.paragraph_end(ed.t, ed.tv, line - 1);
+    // The column counted in characters, as the status bar says it.
+    let is i64 as at with mut = ps;
+    let is *u8 as txt = ui.textview.text(ed.t, ed.tv);
+    let is i64 as k with mut = 1;
+    while (k < col && at < pe) {
+        at = at + 1;
+        while (at < pe && (txt[at] & cast(u8, 192)) == cast(u8, 128)) { at = at + 1; }
+        k = k + 1;
+    }
+    ui.router.focus(ed.t, ed.r, ed.tv, 0);
+    ui.textview.select(ed.t, ed.tv, at, at);
+}
+
+fn _goto_entered(t as *ui.tree.Tree, w as i64, arg as *u8, user as *u8) as void {
+    if (ui.dialog.ref_valid(&ed.going) == 1) { ui.dialog.respond(ed.going.t, ed.going.w, ui.dialog.OK); }
+}
+
+fn go_to_line() as void {
+    if (ui.dialog.ref_valid(&ed.going) == 1) { ui.dialog.dispose(&ed.going); }
+    let is *ui.tree.Tree as dt = ui.dialog.window_tree(ed.t);
+    let is i64 as w = ui.dialog.create(dt, "Go to line", 10);
+    let is i64 as box = ui.dialog.content(dt, w);
+    let is [80]u8 as hint;
+    let is *u8 as hp = cast(*u8, &hint[0]);
+    let is i64 as hn with mut = _puts(hp, 0, "Line, 1 to ");
+    hn = hn + _digits(ui.textview.paragraphs(ed.t, ed.tv), cast(*u8, &hint[hn]));
+    hn = _puts(hp, hn, " \xe2\x80\x94 or line:column");
+    hint[hn] = cast(u8, 0);
+    ui.label(dt, box, hp);
+    ed.goto_e = ui.entry.create(dt, box);
+    ui.entry.set_max_length(dt, ed.goto_e, 24);
+    ui.layout.set_min_size(dt, ed.goto_e, 260.0, 0.0);
+    let is [32]u8 as now;
+    let is i64 as c = ui.textview.caret(ed.t, ed.tv);
+    let is i64 as k = _digits(ui.textview.paragraph_of(ed.t, ed.tv, c) + 1, cast(*u8, &now[0]));
+    ui.entry.set_text(dt, ed.goto_e, cast(*u8, &now[0]), k);
+    ui.dialog.add_button(dt, w, "_Cancel", 7, ui.dialog.CANCEL);
+    ui.dialog.add_button(dt, w, "_Go", 3, ui.dialog.OK);
+    ui.dialog.set_default_response(dt, w, ui.dialog.OK);
+    ui.on(dt, w, ui.signal.ACTIVATED, fn_ptr(_went));
+    ui.on(dt, ed.goto_e, ui.signal.ACTIVATED, fn_ptr(_goto_entered));
+    ed.going = ui.dialog.ref(dt, w);
+    ui.dialog.show(dt, ui.router.of(dt), w, 1);
+    ui.router.focus(dt, ui.router.of(dt), ed.goto_e, 1);
+}
+
+// --- The menus and the keys ---
+
+fn _edit(id as i64) as void {
+    ui.textview.act(ed.t, ed.tv, id);
+    ui.router.focus(ed.t, ed.r, ed.tv, 0);
+}
+
+fn act(id as i64) as void {
+    if (id == M_NEW) { then(P_NEW); }
+    if (id == M_OPEN) { then(P_OPEN); }
+    if (id == M_SAVE) { save(); }
+    if (id == M_SAVE_AS) { save_as(); }
+    if (id == M_CLOSE) { then(P_CLOSE); }
+    if (id == M_UNDO) { _edit(ui.textedit.UNDO); }
+    if (id == M_REDO) { _edit(ui.textedit.REDO); }
+    if (id == M_CUT) { _edit(ui.textedit.CUT); }
+    if (id == M_COPY) { _edit(ui.textedit.COPY); }
+    if (id == M_PASTE) { _edit(ui.textedit.PASTE); }
+    if (id == M_ALL) { _edit(ui.textedit.SELECT_ALL); }
+    if (id == M_FIND) { show_find(0); }
+    if (id == M_REPLACE) { show_find(1); }
+    if (id == M_GOTO) { go_to_line(); }
+    if (id == M_NEXT) { find(1, 0); }
+    if (id == M_PREV) { find(0 - 1, 0); }
+    if (id == M_LANG_AUTO) {
+        ed.forced = 0;
+        detect();
+    }
+    if (id >= M_LANG && id <= M_LANG + ui.syntax.count()) {
+        ed.forced = 1;
+        set_language(id - M_LANG);
+    }
+}
+
+fn _menu_chosen(t as *ui.tree.Tree, m as i64, arg as *u8, user as *u8) as void {
+    let is i64 as id = *cast(*i64, arg);
+    if (id == M_WRAP) {
+        if (ui.menu.checked(t, ed.wrap_i) == 1) {
+            ui.textview.set_wrap(ed.t, ed.tv, ui.textview.WRAP_WORD);
+        } else {
+            ui.textview.set_wrap(ed.t, ed.tv, ui.textview.WRAP_NONE);
+        }
+        return;
+    }
+    act(id);
+}
+
+// The Edit menu's items enabled as the text view can do them now.
+let is [8]i64 as edit_items with mut;
+
+fn _edit_enabled() as void {
+    let is i64 as k with mut = 1;
+    while (k <= 7) {
+        if (edit_items[k] != 0) { ui.tree.set_enabled(ed.t, edit_items[k], ui.textview.can(ed.t, ed.tv, k)); }
+        k = k + 1;
+    }
+}
+
+fn _item(m as i64, s as *u8, id as i64, k as i32, mods as i32) as i64 {
+    let is i64 as it = ui.menu_item(ed.t, m, s, id);
+    if (k != 0) { ui.menu.set_accel(ed.t, it, k, mods); }
+    return it;
+}
+
+fn _k_new(user as *u8) as void { act(M_NEW); }
+fn _k_open(user as *u8) as void { act(M_OPEN); }
+fn _k_save(user as *u8) as void { act(M_SAVE); }
+fn _k_save_as(user as *u8) as void { act(M_SAVE_AS); }
+fn _k_close(user as *u8) as void { act(M_CLOSE); }
+fn _k_find(user as *u8) as void { act(M_FIND); }
+fn _k_replace(user as *u8) as void { act(M_REPLACE); }
+fn _k_goto(user as *u8) as void { act(M_GOTO); }
+fn _k_next(user as *u8) as void { act(M_NEXT); }
+fn _k_prev(user as *u8) as void { act(M_PREV); }
+fn _k_escape(user as *u8) as void { hide_find(); }
+
+fn _short(k as i32, mods as i32, cb as ui.router.ShortcutFn) as void {
+    ui.router.add_shortcut(ed.r, k, mods, cb, cast(*u8, 0));
+}
+
+// --- The window ---
+
+fn _small_button(parent as i64, s as *u8, cb as ui.tree.SignalFn) as i64 {
+    let is i64 as b = ui.button(ed.t, parent, s);
+    ui.on(ed.t, b, ui.signal.CLICKED, cb);
+    return b;
+}
+
+fn build() as void {
+    let is *ui.tree.Tree as t = ed.t;
+    // The window's own title bar, the menus at its start.
+    let is i64 as deco = ui.decoration.create(t, ui.tree.root(t));
+    ui.app.set_decoration(ed.a, ed.win, deco);
+    ed.bar = ui.decoration.header_of(t, deco);
+    ui.titlebar.set_buttons(t, ed.bar, ui.titlebar.BTN_ALL);
+    let is i64 as col = ui.decoration.content_of(t, deco);
+    let is i64 as mb = ui.menubar.create(t, ui.titlebar.start(t, ed.bar));
+
+    let is i64 as fm = ui.menu.create(t);
+    _item(fm, "_New", M_NEW, keys.N, keys.MOD_CONTROL);
+    _item(fm, "_Open\xe2\x80\xa6", M_OPEN, keys.O, keys.MOD_CONTROL);
+    ui.menu.add_separator(t, fm);
+    _item(fm, "_Save", M_SAVE, keys.S, keys.MOD_CONTROL);
+    _item(fm, "Save _as\xe2\x80\xa6", M_SAVE_AS, keys.S, keys.MOD_CONTROL | keys.MOD_SHIFT);
+    ui.menu.add_separator(t, fm);
+    _item(fm, "_Close", M_CLOSE, keys.W, keys.MOD_CONTROL);
+    ui.on(t, fm, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.menu_title(t, mb, "_File", fm);
+
+    ed.edit_m = ui.menu.create(t);
+    let is i64 as em = ed.edit_m;
+    edit_items[ui.textedit.UNDO] = _item(em, "_Undo", M_UNDO, keys.Z, keys.MOD_CONTROL);
+    edit_items[ui.textedit.REDO] = _item(em, "_Redo", M_REDO, keys.Y, keys.MOD_CONTROL);
+    ui.menu.add_separator(t, em);
+    edit_items[ui.textedit.CUT] = _item(em, "Cu_t", M_CUT, keys.X, keys.MOD_CONTROL);
+    edit_items[ui.textedit.COPY] = _item(em, "_Copy", M_COPY, keys.C, keys.MOD_CONTROL);
+    edit_items[ui.textedit.PASTE] = _item(em, "_Paste", M_PASTE, keys.V, keys.MOD_CONTROL);
+    edit_items[ui.textedit.SELECT_ALL] = _item(em, "Select _all", M_ALL, keys.A, keys.MOD_CONTROL);
+    ui.menu.add_separator(t, em);
+    _item(em, "_Find\xe2\x80\xa6", M_FIND, keys.F, keys.MOD_CONTROL);
+    _item(em, "Find _next", M_NEXT, keys.F3, 0);
+    _item(em, "Find pre_vious", M_PREV, keys.F3, keys.MOD_SHIFT);
+    _item(em, "_Replace\xe2\x80\xa6", M_REPLACE, keys.H, keys.MOD_CONTROL);
+    _item(em, "_Go to line\xe2\x80\xa6", M_GOTO, keys.G, keys.MOD_CONTROL);
+    ui.on(t, em, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.menu_title(t, mb, "_Edit", em);
+
+    let is i64 as vm = ui.menu.create(t);
+    ed.wrap_i = ui.menu_check(t, vm, "_Wrap lines", M_WRAP, 1);
+    let is i64 as lm = ui.submenu(t, vm, "_Language");
+    ed.auto_i = ui.menu_radio(t, lm, "_Automatic", M_LANG_AUTO, 1, 1);
+    ui.menu.add_separator(t, lm);
+    lang_items[0] = ui.menu_radio(t, lm, "Plain text", M_LANG, 1, 0);
+    let is i64 as l with mut = 1;
+    while (l <= ui.syntax.count() && l < 64) {
+        lang_items[l] = ui.menu.add_radio(t, lm, ui.syntax.name(l), ui.syntax.name_length(l), M_LANG + l, 1, 0);
+        l = l + 1;
+    }
+    ui.on(t, vm, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.on(t, lm, ui.signal.ACTIVATED, fn_ptr(_menu_chosen));
+    ui.menu_title(t, mb, "_View", vm);
+    ui.menubar.bind(t, ed.r, mb);
+
+    // The text.
+    let is i64 as area = ui.scroll.create(t, col);
+    ui.layout.set_stretch(t, area, 1.0, 1.0);
+    ed.tv = ui.textview.create(t, area);
+    ui.layout.set_margin(t, ed.tv, 10.0, 6.0, 10.0, 6.0);
+    let is *ui.style.Theme as th = ui.tree.theme(t);
+    ui.textview.set_font(t, ed.tv, th.fonts.mono, th.fonts.mono_body.size);
+    ui.on(t, ed.tv, ui.signal.CHANGED, fn_ptr(_changed));
+    ui.on(t, ed.tv, ui.signal.SELECTION_CHANGED, fn_ptr(_moved));
+
+    // The find bar, hidden until asked for.
+    ed.findbar = ui.box.create(t, col, ui.box.COLUMN);
+    ui.box.set_spacing(t, ed.findbar, 6.0);
+    ui.box.set_padding(t, ed.findbar, 8.0, 6.0, 8.0, 6.0);
+    let is i64 as row = ui.box.create(t, ed.findbar, ui.box.ROW);
+    ui.box.set_spacing(t, row, 6.0);
+    ed.find_e = ui.entry.create(t, row);
+    ui.entry.set_placeholder(t, ed.find_e, "Find", 4);
+    ui.layout.set_min_size(t, ed.find_e, 280.0, 0.0);
+    ui.on(t, ed.find_e, ui.signal.CHANGED, fn_ptr(_find_typed));
+    ui.on(t, ed.find_e, ui.signal.ACTIVATED, fn_ptr(_find_entered));
+    _small_button(row, "_Previous", fn_ptr(_prev_clicked));
+    _small_button(row, "_Next", fn_ptr(_next_clicked));
+    ed.case_c = ui.check(t, row, "_Match case");
+    let is i64 as gap = ui.box.create(t, row, ui.box.ROW);
+    ui.layout.set_stretch(t, gap, 1.0, 0.0);
+    _small_button(row, "Close", fn_ptr(_hide_clicked));
+    ed.repl_row = ui.box.create(t, ed.findbar, ui.box.ROW);
+    ui.box.set_spacing(t, ed.repl_row, 6.0);
+    ed.repl_e = ui.entry.create(t, ed.repl_row);
+    ui.entry.set_placeholder(t, ed.repl_e, "Replace with", 12);
+    ui.layout.set_min_size(t, ed.repl_e, 280.0, 0.0);
+    ui.on(t, ed.repl_e, ui.signal.ACTIVATED, fn_ptr(_replace_entered));
+    _small_button(ed.repl_row, "_Replace", fn_ptr(_replace_clicked));
+    _small_button(ed.repl_row, "Replace _all", fn_ptr(_all_clicked));
+    ui.tree.set_visible(t, ed.findbar, 0);
+
+    // Along the foot: what was done, then where the caret is, the language,
+    // whether there are changes.
+    ed.sb = ui.statusbar.create(t, col);
+    let is i64 as perm = ui.statusbar.permanent(t, ed.sb);
+    ui.box.set_spacing(t, perm, 18.0);
+    ed.mod_l = ui.label(t, perm, "");
+    ed.lang_l = ui.label(t, perm, "");
+    ed.pos_l = ui.label(t, perm, "");
+
+    _short(keys.N, keys.MOD_CONTROL, fn_ptr(_k_new));
+    _short(keys.O, keys.MOD_CONTROL, fn_ptr(_k_open));
+    _short(keys.S, keys.MOD_CONTROL, fn_ptr(_k_save));
+    _short(keys.S, keys.MOD_CONTROL | keys.MOD_SHIFT, fn_ptr(_k_save_as));
+    _short(keys.W, keys.MOD_CONTROL, fn_ptr(_k_close));
+    _short(keys.F, keys.MOD_CONTROL, fn_ptr(_k_find));
+    _short(keys.H, keys.MOD_CONTROL, fn_ptr(_k_replace));
+    _short(keys.G, keys.MOD_CONTROL, fn_ptr(_k_goto));
+    _short(keys.F3, 0, fn_ptr(_k_next));
+    _short(keys.F3, keys.MOD_SHIFT, fn_ptr(_k_prev));
+    ui.router.add_shortcut_for(ed.r, ed.findbar, keys.ESCAPE, 0, fn_ptr(_k_escape), cast(*u8, 0));
+}
+
+fn main(argc as i64, argv as *u8) as i32 {
+    env.init(argc, argv);
+    if (ui.program.open(&prog, cast(*u8, 0)) == 0) {
+        cos.write(2, "texto: no fonts on this system\n", 31);
+        return 1;
+    }
+    ed.a = ui.program.app(&prog);
+    ed.hs = ui.program.host(&prog);
+    look.follow(ed.a, ed.hs, 0, 0);
+    ed.win = ui.app.window_open(ed.a, 860.0, 600.0);
+    ed.t = ui.app.tree(ed.a, ed.win);
+    ed.r = ui.app.router(ed.a, ed.win);
+    build();
+    ui.host.set_on_close(ed.hs, fn_ptr(_closing), cast(*u8, 0));
+    let is i32 as opened with mut = 0;
+    if (env.argc() > 1) {
+        let is *u8 as p = env.argv(1);
+        opened = load(p, _slen(p), 1);
+    }
+    if (opened == 0) { blank("", 0); }
+    ui.router.focus(ed.t, ed.r, ed.tv, 0);
+    ui.program.run(&prog);
+    ui.program.close(&prog);
+    return 0;
+}
